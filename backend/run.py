@@ -2,24 +2,30 @@ import socket
 import sys
 import uvicorn
 from app.core.config import settings
-from app.core.logger import log_event
+from app.core.logger import configure_logging, log_event, shutdown_logging
 
 
-def is_port_in_use(host: str, port: int) -> bool:
+def is_ipv4_port_available(host: str, port: int) -> bool:
+    bind_ip = "127.0.0.1" if host == "localhost" else host
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.5)
-        return sock.connect_ex((host, port)) == 0
+        try:
+            sock.bind((bind_ip, port))
+            return True
+        except OSError:
+            return False
 
 
 def main() -> None:
-    if is_port_in_use(settings.host, settings.port):
+    configure_logging()
+    if not is_ipv4_port_available(settings.host, settings.port):
         log_event(
             "CRITICAL",
             "runner",
             "port_conflict",
-            f"A porta {settings.port} em {settings.host} já está em uso por outro processo.",
+            f"A porta IPv4 {settings.port} em {settings.host} já está ocupada.",
             data={"host": settings.host, "port": settings.port},
         )
+        shutdown_logging()
         sys.exit(1)
 
     try:
@@ -36,9 +42,10 @@ def main() -> None:
             "CRITICAL",
             "runner",
             "startup_failure",
-            f"Falha crítica ao iniciar o servidor Uvicorn: {exc}",
+            f"Falha crítica ao iniciar o servidor Uvicorn: {type(exc).__name__}",
             exc_info=True,
         )
+        shutdown_logging()
         sys.exit(1)
 
 

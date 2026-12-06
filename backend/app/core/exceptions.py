@@ -27,13 +27,13 @@ class ConfigurationError(NexaBackendError):
 
 class ServiceUnavailableError(NexaBackendError):
     def __init__(self, service_name: str, message: str | None = None):
-        msg = message or f"O serviço '{service_name}' não está disponível ou não foi implementado."
+        msg = message or f"O serviço '{service_name}' está indisponível ou desabilitado."
         super().__init__("SERVICE_UNAVAILABLE", msg, status.HTTP_503_SERVICE_UNAVAILABLE, {"service": service_name})
 
 
 class MetricsCollectionError(NexaBackendError):
     def __init__(self, message: str = "Falha ao coletar métricas reais do hardware."):
-        super().__init__("METRICS_COLLECTION_ERROR", message, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        super().__init__("METRICS_COLLECTION_ERROR", message, status.HTTP_503_SERVICE_UNAVAILABLE)
 
 
 def _error_response(status_code: int, code: str, message: str, details: dict | None = None) -> JSONResponse:
@@ -58,30 +58,34 @@ def register_exception_handlers(app: FastAPI) -> None:
             "exceptions",
             exc.code.lower(),
             exc.message,
-            data={"path": request.url.path, "details": exc.details},
+            data={"route": request.url.path, "details": exc.details},
         )
         return _error_response(exc.status_code, exc.code, exc.message, exc.details)
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        sanitized_errors = [
+            {"loc": [str(part) for part in err.get("loc", [])], "msg": err.get("msg", "Valor inválido")}
+            for err in exc.errors()
+        ]
         log_event(
             "WARNING",
             "exceptions",
             "validation_error",
             "Dados de entrada inválidos na requisição.",
-            data={"path": request.url.path},
+            data={"route": request.url.path},
         )
         return _error_response(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             "INVALID_INPUT",
             "Os dados enviados na requisição são inválidos.",
-            {"errors": exc.errors()},
+            {"errors": sanitized_errors},
         )
 
     @app.exception_handler(StarletteHTTPException)
     async def handle_http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
         code = "NOT_FOUND" if exc.status_code == 404 else "HTTP_ERROR"
-        message = "O recurso solicitado não existe." if exc.status_code == 404 else str(exc.detail)
+        message = "O recurso solicitado não existe." if exc.status_code == 404 else "Erro na requisição HTTP."
         return _error_response(exc.status_code, code, message)
 
     @app.exception_handler(Exception)
@@ -91,7 +95,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             "exceptions",
             "unhandled_exception",
             f"Erro interno inesperado: {type(exc).__name__}",
-            data={"path": request.url.path},
+            data={"route": request.url.path},
             exc_info=True,
         )
         return _error_response(

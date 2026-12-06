@@ -1,60 +1,38 @@
-# Nexa AI Player — Backend Local (v0.3.0)
+# Nexa AI Player — Backend Local (Fase 03.1)
 
-Núcleo de processamento local em Python para o **Nexa AI Player**, independente da interface gráfica, responsável por monitoramento real de hardware, gerenciamento centralizado de serviços e base estrutural para os futuros motores de visão, simulação e agentes.
+Núcleo de processamento local em **Python 3.11 + FastAPI + Uvicorn**, projetado para operar exclusivamente na interface local IPv4 (`127.0.0.1` / `localhost`) com baixo consumo de recursos (hardware alvo: Intel Core i5-9300H, 8 GB RAM, GTX 1650).
 
-## Arquitetura Implementada
+## Requisitos de Ambiente
+- **Python 3.11.x** (obrigatório; versões distintas são bloqueadas pelos scripts de setup/verificação)
+- Dependências travadas em `requirements-lock.txt`
 
-```text
-backend/
-├── app/
-│   ├── api/            # Roteamento e endpoints versionados (/api/v1)
-│   ├── core/           # Configurações (Pydantic Settings), logs JSON e exceções globais
-│   ├── schemas/        # Contratos de entrada/saída e modelos Pydantic
-│   ├── services/       # Registro de estados dos módulos e coleta real via psutil
-│   └── main.py         # Fábrica da aplicação FastAPI e ciclo de vida (lifespan)
-├── tests/              # Suíte automatizada (Pytest + HTTPX)
-├── run.py              # Ponto de entrada Uvicorn com verificação de conflito de porta
-├── .env.example        # Modelo de variáveis de ambiente
-├── requirements.txt    # Dependências mínimas de execução
-├── requirements-dev.txt# Dependências de testes e lint (Pytest, HTTPX, Ruff)
-└── requirements-lock.txt# Versões exatas congeladas
-```
+## Configuração e Execução
 
-## Instalação e Execução (via Bun na raiz do projeto)
-
-1. **Criar ambiente virtual e instalar dependências:**
+1. **Criar o ambiente virtual e instalar dependências congeladas:**
    ```bash
    bun run backend:setup
    ```
-2. **Validar ambiente e dependências:**
+2. **Validar integridade do ambiente:**
    ```bash
    bun run backend:check
    ```
 3. **Iniciar o servidor local (`http://127.0.0.1:8765`):**
    ```bash
-   bun run backend:dev
+   bun run backend:start
    ```
-4. **Executar lint e testes automatizados:**
+4. **Executar linter e testes automatizados (23 testes):**
    ```bash
    bun run backend:lint
    bun run backend:test
    ```
+5. **Executar teste de estabilidade contínua (15 minutos):**
+   ```bash
+   backend/.venv/Scripts/python.exe backend/scripts/stability_test.py 900
+   ```
 
-## Endpoints Disponíveis
-
-| Método | Rota | Descrição |
-| :--- | :--- | :--- |
-| `GET` | `/` | Identificação do backend, versão e links da documentação |
-| `GET` | `/api/v1/health` | Estado de saúde, uptime e resumo dos serviços |
-| `GET` | `/api/v1/system/info` | Dados estáticos de SO, CPU, Python e status da GPU |
-| `GET` | `/api/v1/system/metrics` | Métricas reais em tempo real de CPU, RAM e processo |
-| `GET` | `/api/v1/services` | Estado operacional dos 10 módulos internos |
-| `GET` | `/docs` | Documentação interativa Swagger UI |
-| `GET` | `/openapi.json` | Especificação OpenAPI 3.x |
-
-## Segurança e Limitações Conhecidas
-
-* **Isolamento de rede:** O servidor valida e restringe o bind estritamente a interfaces de loopback (`127.0.0.1`, `localhost`, `::1`).
-* **CORS:** Nenhum CORS irrestrito está habilitado nesta fase.
-* **Autenticação IPC:** A comunicação autenticada entre o desktop Tauri/Rust e o backend Python será implementada na **Fase 04**.
-* **GPU (GTX 1650):** O monitoramento avançado via NVML/CUDA não faz parte desta fase (planejado para a **Fase 05**), sendo retornado explicitamente como `NOT_IMPLEMENTED`.
+## Endpoints Disponíveis (`/api/v1`)
+- `GET /` — Identidade, versão (`0.3.1`), ambiente e URLs de documentação OpenAPI (`/docs`, `/openapi.json`).
+- `GET /api/v1/health` — Saúde operacional (`healthy` ou `degraded`), uptime e resumo dos 10 serviços.
+- `GET /api/v1/system/info` — Informações reais de SO, CPU, runtime Python e status explicito de GPU (`NOT_IMPLEMENTED` até Fase 05).
+- `GET /api/v1/system/metrics` — Métricas reais de CPU, RAM e processo servidas via cache periódico (`sample_age_seconds`, `is_stale`, `sample_sequence`).
+- `GET /api/v1/services` — Estado em tempo real dos 10 serviços internos do sistema.

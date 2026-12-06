@@ -1,7 +1,9 @@
+import asyncio
+import contextlib
 import os
 import platform
-import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import psutil
 from app.core.config import settings
@@ -10,6 +12,7 @@ from app.core.logger import log_event
 from app.schemas.system import (
     BackendRuntimeMetrics,
     CPUMetrics,
+    CacheSampleMetadata,
     GPUImplementationStatus,
     OSInfo,
     ProcessMetrics,
@@ -23,25 +26,214 @@ from app.schemas.system import (
 from app.services.service_registry import service_registry
 
 
+@dataclass(slots=True)
+class _CachedSample:
+    sequence: int
+    collected_at_utc: datetime
+    collected_monotonic: float
+    cpu: CPUMetrics
+    ram: RAMMetrics
+    process: ProcessMetrics
+    warnings: list[str]
+
+
 class HardwareMonitorService:
     def __init__(self) -> None:
         self._start_monotonic = time.monotonic()
-        self._process = psutil.Process(os.getpid())
-        # Primeira leitura para calibrar o delta sem bloquear requisições
-        psutil.cpu_percent(interval=None)
-        self._process.cpu_percent(interval=None)
-
-    def reset_uptime(self) -> None:
-        self._start_monotonic = time.monotonic()
+        self._process: psutil.Process | None = None
+        self._cached_sample: _CachedSample | None = None
+        self._sample_lock = asyncio.Lock()
+        self._sampler_task: asyncio.Task[None] | None = None
+        self._running = False
+        self._consecutive_failures = 0
 
     @property
     def uptime_seconds(self) -> float:
         return round(max(0.0, time.monotonic() - self._start_monotonic), 3)
 
+    @property
+    def is_sampler_running(self) -> bool:
+        return self._running and self._sampler_task is not None and not self._sampler_task.done()
+
     def _ensure_enabled(self) -> None:
         svc = service_registry.get("hardware_monitoring")
         if not settings.enable_hardware_monitoring or (svc and svc.status == ServiceStatus.DISABLED):
-            raise ServiceUnavailableError("hardware_monitoring", "O serviço de monitoramento de hardware está desabilitado.")
+            raise ServiceUnavailableError(
+                "hardware_monitoring",
+                "O serviço de monitoramento de hardware está desabilitado.",
+            )
+
+    def _prime_cpu_counters(self) -> None:
+        if self._process is None:
+            self._process = psutil.Process(os.getpid())
+        psutil.cpu_percent(interval=None)
+        psutil.cpu_percent(interval=None, percpu=True)
+        self._process.cpu_percent(interval=None)
+
+    def _read_raw_sample(self, sequence: int) -> _CachedSample:
+        if self._process is None:
+            self._process = psutil.Process(os.getpid())
+
+        cpu_percent = min(100.0, max(0.0, float(psutil.cpu_percent(interval=None))))
+        per_core = [min(100.0, max(0.0, float(val))) for val in psutil.cpu_percent(interval=None, percpu=True)]
+
+        freq = psutil.cpu_freq()
+        current_freq = round(freq.current, 2) if freq and freq.current is not None else None
+        min_freq = round(freq.min, 2) if freq and freq.min is not None else None
+        max_freq = round(freq.max, 2) if freq and freq.max is not None else None
+
+        vm = psutil.virtual_memory()
+        bytes_per_mb = 1024 * 1024
+
+        mem_info = self._process.memory_info()
+        proc_rss_mb = round(mem_info.rss / bytes_per_mb, 2)
+        proc_cpu = round(max(0.0, float(self._process.cpu_percent(interval=None))), 2)
+
+        warnings: list[str] = []
+        if cpu_percent > settings.max_cpu_percent_threshold:
+            warnings.append(
+                f"Uso total de CPU ({cpu_percent}%) acima do limite ({settings.max_cpu_percent_threshold}%)."
+            )
+        if vm.percent > settings.max_ram_percent_threshold:
+            warnings.append(
+                f"Uso total de RAM ({vm.percent}%) acima do limite ({settings.max_ram_percent_threshold}%)."
+            )
+
+        return _CachedSample(
+            sequence=sequence,
+            collected_at_utc=datetime.now(timezone.utc),
+            collected_monotonic=time.monotonic(),
+            cpu=CPUMetrics(
+                usage_percent=round(cpu_percent, 2),
+                current_freq_mhz=current_freq,
+                min_freq_mhz=min_freq,
+                max_freq_mhz=max_freq,
+                per_core_percent=per_core,
+            ),
+            ram=RAMMetrics(
+                total_bytes=vm.total,
+                used_bytes=vm.used,
+                available_bytes=vm.available,
+                total_mb=round(vm.total / bytes_per_mb, 2),
+                used_mb=round(vm.used / bytes_per_mb, 2),
+                available_mb=round(vm.available / bytes_per_mb, 2),
+                usage_percent=round(float(vm.percent), 2),
+            ),
+            process=ProcessMetrics(
+                pid=self._process.pid,
+                memory_rss_bytes=mem_info.rss,
+                memory_rss_mb=proc_rss_mb,
+                threads_count=self._process.num_threads(),
+                cpu_percent=proc_cpu,
+            ),
+            warnings=warnings,
+        )
+    async def collect_sample_once(self, force: bool = False) -> _CachedSample:
+        self._ensure_enabled()
+        async with self._sample_lock:
+            now_mono = time.monotonic()
+            if (
+                not force
+                and self._cached_sample is not None
+                and (now_mono - self._cached_sample.collected_monotonic) < settings.monitoring_interval_seconds
+            ):
+                return self._cached_sample
+
+            next_seq = 1 if self._cached_sample is None else self._cached_sample.sequence + 1
+            try:
+                sample = await asyncio.to_thread(self._read_raw_sample, next_seq)
+                self._cached_sample = sample
+
+                if self._consecutive_failures > 0:
+                    self._consecutive_failures = 0
+                    log_event("INFO", "hardware_monitor", "collection_recovered", "Coleta de hardware recuperada.")
+
+                if sample.warnings:
+                    service_registry.set_status(
+                        "hardware_monitoring",
+                        ServiceStatus.DEGRADED,
+                        "; ".join(sample.warnings),
+                    )
+                else:
+                    service_registry.set_status(
+                        "hardware_monitoring",
+                        ServiceStatus.RUNNING,
+                        "Monitoramento periódico ativo",
+                    )
+                return sample
+            except Exception as exc:
+                self._consecutive_failures += 1
+                target_status = ServiceStatus.DEGRADED if self._cached_sample is not None else ServiceStatus.ERROR
+                service_registry.set_status(
+                    "hardware_monitoring",
+                    target_status,
+                    f"Falha na coleta de hardware ({self._consecutive_failures}x): {type(exc).__name__}",
+                )
+                log_event(
+                    "ERROR",
+                    "hardware_monitor",
+                    "sample_collection_failed",
+                    f"Erro ao amostrar hardware: {type(exc).__name__}",
+                    data={
+                        "consecutive_failures": self._consecutive_failures,
+                        "has_cached_sample": self._cached_sample is not None,
+                    },
+                    exc_info=True,
+                )
+                if self._cached_sample is not None:
+                    return self._cached_sample
+                raise MetricsCollectionError("Falha ao coletar métricas reais do hardware.") from exc
+
+    async def _sampler_loop(self) -> None:
+        while self._running:
+            try:
+                await asyncio.sleep(settings.monitoring_interval_seconds)
+                if not self._running:
+                    break
+                await self.collect_sample_once(force=True)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                continue
+
+    async def start(self) -> None:
+        self._start_monotonic = time.monotonic()
+        if not settings.enable_hardware_monitoring:
+            service_registry.set_status("hardware_monitoring", ServiceStatus.DISABLED, "Desabilitado via configuração")
+            return
+
+        if self.is_sampler_running:
+            return
+
+        service_registry.set_status(
+            "hardware_monitoring",
+            ServiceStatus.INITIALIZING,
+            "Calibrando sensores de hardware",
+        )
+        self._prime_cpu_counters()
+        self._running = True
+        await self.collect_sample_once(force=True)
+        self._sampler_task = asyncio.create_task(self._sampler_loop(), name="nexa-hardware-sampler")
+
+    async def stop(self) -> None:
+        self._running = False
+        task = self._sampler_task
+        self._sampler_task = None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+        if settings.enable_hardware_monitoring:
+            svc = service_registry.get("hardware_monitoring")
+            if svc and svc.implemented:
+                service_registry.set_status("hardware_monitoring", ServiceStatus.STOPPED, "Monitoramento encerrado")
+
+    def reset_state_for_tests(self) -> None:
+        self._cached_sample = None
+        self._consecutive_failures = 0
+        self._running = False
+        self._sampler_task = None
 
     def get_system_info(self) -> SystemInfoResponse:
         self._ensure_enabled()
@@ -65,81 +257,62 @@ class HardwareMonitorService:
                 python=PythonRuntimeInfo(
                     version=platform.python_version(),
                     implementation=platform.python_implementation(),
-                    executable=sys.executable,
                 ),
                 gpu=GPUImplementationStatus(),
                 collected_at=datetime.now(timezone.utc),
             )
-        except Exception as exc:
-            log_event("ERROR", "hardware_monitor", "system_info_error", str(exc), exc_info=True)
-            raise MetricsCollectionError("Não foi possível obter as informações estáticas do sistema.") from exc
-
-    def get_system_metrics(self) -> SystemMetricsResponse:
-        self._ensure_enabled()
-        try:
-            cpu_percent = float(psutil.cpu_percent(interval=None))
-            per_core = [float(val) for val in psutil.cpu_percent(interval=None, percpu=True)]
-
-            freq = psutil.cpu_freq()
-            current_freq = round(freq.current, 2) if freq and freq.current is not None else None
-            min_freq = round(freq.min, 2) if freq and freq.min is not None else None
-            max_freq = round(freq.max, 2) if freq and freq.max is not None else None
-
-            vm = psutil.virtual_memory()
-            bytes_per_mb = 1024 * 1024
-
-            mem_info = self._process.memory_info()
-            proc_rss_mb = round(mem_info.rss / bytes_per_mb, 2)
-            proc_cpu = round(float(self._process.cpu_percent(interval=None)), 2)
-
-            warnings: list[str] = []
-            if cpu_percent > settings.max_cpu_percent_threshold:
-                warnings.append(f"Uso total de CPU ({cpu_percent}%) acima do limite ({settings.max_cpu_percent_threshold}%).")
-            if vm.percent > settings.max_ram_percent_threshold:
-                warnings.append(f"Uso total de RAM ({vm.percent}%) acima do limite ({settings.max_ram_percent_threshold}%).")
-
-            backend_svc = service_registry.get("backend")
-            backend_status = backend_svc.status if backend_svc else ServiceStatus.RUNNING
-
-            return SystemMetricsResponse(
-                timestamp=datetime.now(timezone.utc),
-                cpu=CPUMetrics(
-                    usage_percent=round(cpu_percent, 2),
-                    current_freq_mhz=current_freq,
-                    min_freq_mhz=min_freq,
-                    max_freq_mhz=max_freq,
-                    per_core_percent=per_core,
-                ),
-                ram=RAMMetrics(
-                    total_bytes=vm.total,
-                    used_bytes=vm.used,
-                    available_bytes=vm.available,
-                    total_mb=round(vm.total / bytes_per_mb, 2),
-                    used_mb=round(vm.used / bytes_per_mb, 2),
-                    available_mb=round(vm.available / bytes_per_mb, 2),
-                    usage_percent=round(float(vm.percent), 2),
-                ),
-                process=ProcessMetrics(
-                    pid=self._process.pid,
-                    memory_rss_bytes=mem_info.rss,
-                    memory_rss_mb=proc_rss_mb,
-                    threads_count=self._process.num_threads(),
-                    cpu_percent=proc_cpu,
-                ),
-                backend=BackendRuntimeMetrics(
-                    status=backend_status,
-                    uptime_seconds=self.uptime_seconds,
-                    within_limits=len(warnings) == 0,
-                    warnings=warnings,
-                ),
-                gpu=GPUImplementationStatus(),
-            )
         except ServiceUnavailableError:
             raise
         except Exception as exc:
-            log_event("ERROR", "hardware_monitor", "metrics_collection_error", str(exc), exc_info=True)
-            raise MetricsCollectionError("Falha ao coletar métricas em tempo real do hardware.") from exc
+            service_registry.set_status("hardware_monitoring", ServiceStatus.ERROR, "Falha ao ler informações estáticas")
+            log_event("ERROR", "hardware_monitor", "system_info_error", str(exc), exc_info=True)
+            raise MetricsCollectionError("Não foi possível obter as informações estáticas do sistema.") from exc
+
+    async def get_system_metrics(self) -> SystemMetricsResponse:
+        self._ensure_enabled()
+        sample = self._cached_sample
+        if sample is None:
+            sample = await self.collect_sample_once(force=True)
+
+        age_seconds = round(max(0.0, time.monotonic() - sample.collected_monotonic), 3)
+        is_stale = age_seconds > settings.stale_threshold_seconds
+
+        warnings = list(sample.warnings)
+        if is_stale:
+            warnings.append(
+                f"Amostra em cache desatualizada ({age_seconds}s > limite de {settings.stale_threshold_seconds}s)."
+            )
+            svc = service_registry.get("hardware_monitoring")
+            if svc and svc.status == ServiceStatus.RUNNING:
+                service_registry.set_status(
+                    "hardware_monitoring",
+                    ServiceStatus.DEGRADED,
+                    f"Amostra desatualizada ({age_seconds}s)",
+                )
+
+        backend_svc = service_registry.get("backend")
+        backend_status = backend_svc.status if backend_svc else ServiceStatus.RUNNING
+
+        return SystemMetricsResponse(
+            timestamp=datetime.now(timezone.utc),
+            cache=CacheSampleMetadata(
+                sample_sequence=sample.sequence,
+                collected_at=sample.collected_at_utc,
+                sample_age_seconds=age_seconds,
+                sampling_interval_seconds=settings.monitoring_interval_seconds,
+                is_stale=is_stale,
+            ),
+            cpu=sample.cpu,
+            ram=sample.ram,
+            process=sample.process,
+            backend=BackendRuntimeMetrics(
+                status=backend_status,
+                uptime_seconds=self.uptime_seconds,
+                within_limits=len(warnings) == 0,
+                warnings=warnings,
+            ),
+            gpu=GPUImplementationStatus(),
+        )
 
 
 hardware_monitor = HardwareMonitorService()
-
