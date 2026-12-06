@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-storage-read-all"
+description = "Enables the storage_read_all command without any pre-configured scope."
+commands.allow = ["storage_read_all"]
+
+[[permission]]
+identifier = "deny-storage-read-all"
+description = "Denies the storage_read_all command without any pre-configured scope."
+commands.deny = ["storage_read_all"]
