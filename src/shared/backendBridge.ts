@@ -127,7 +127,7 @@ export function createDisconnectedSnapshot(): BackendBridgeSnapshot {
     managedPid: null,
     instanceId: null,
     backendVersion: null,
-    expectedVersion: "0.4.1",
+    expectedVersion: "0.4.2",
     host: "127.0.0.1",
     port: 8765,
     httpLatencyMs: null,

@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        
         Arc, Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -17,10 +17,11 @@ use tauri::{AppHandle, Emitter};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
-    sync::{Mutex as AsyncMutex, Notify},
+    sync::{oneshot, Mutex as AsyncMutex},
     task::JoinHandle,
     time::{sleep, timeout},
 };
+use tokio_util::sync::CancellationToken;
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
@@ -152,7 +153,6 @@ pub struct HealthResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[allow(dead_code)]
 pub struct SystemInformation {
     pub os: Value,
     pub processor: Value,
@@ -173,7 +173,6 @@ pub struct HardwareMetrics {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct ServiceDescriptor {
     pub name: String,
     pub display_name: String,
@@ -184,6 +183,11 @@ pub struct ServiceDescriptor {
     #[serde(default)]
     pub details: Option<String>,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServicesListResponse {
+    pub services: Vec<ServiceDescriptor>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TelemetryPacket {
@@ -283,35 +287,7 @@ pub fn parse_and_validate_heartbeat(
     Ok(hb)
 }
 
-struct SessionCancel {
-    cancelled: AtomicBool,
-    notify: Notify,
-}
-
-impl SessionCancel {
-    fn new() -> Self {
-        Self {
-            cancelled: AtomicBool::new(false),
-            notify: Notify::new(),
-        }
-    }
-
-    fn trigger(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.notify.notify_waiters();
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
-    }
-
-    async fn notified(&self) {
-        if self.is_cancelled() {
-            return;
-        }
-        self.notify.notified().await;
-    }
-}
+type SessionCancel = CancellationToken;
 
 struct SessionContext {
     session_id: u64,
@@ -331,7 +307,7 @@ impl SessionContext {
             child: None,
             pid: None,
             instance_id: None,
-            cancel: Arc::new(SessionCancel::new()),
+            cancel: Arc::new(CancellationToken::new()),
             task_handles: Vec::new(),
         }
     }
@@ -452,7 +428,7 @@ struct InnerBridge {
 impl Drop for InnerBridge {
     fn drop(&mut self) {
         if let Some(mut session) = self.active_session.take() {
-            session.cancel.trigger();
+            session.cancel.cancel();
             for h in session.task_handles.drain(..) {
                 h.abort();
             }
@@ -634,7 +610,7 @@ impl BackendBridge {
         Some(snap)
     }
 
-    fn fail_session_with_issue(
+    async fn fail_and_cleanup_session(
         &self,
         app: Option<&AppHandle>,
         session_id: u64,
@@ -648,19 +624,47 @@ impl BackendBridge {
             "ERROR",
             &format!("[{}] {}: {}", issue.code, issue.title, issue.detail),
         );
-        let _ = self.set_session_state(
-            app,
-            Some(session_id),
-            ConnectionState::Error,
-            Some(issue.clone()),
-        );
+
+        let failed_session = {
+            let mut guard = self.inner.lock().unwrap();
+            let matches_session = guard
+                .active_session
+                .as_ref()
+                .map(|s| s.session_id == session_id)
+                .unwrap_or(false);
+            if matches_session {
+                guard.state = ConnectionState::Error;
+                guard.ws_connected = false;
+                guard.backend_version = None;
+                guard.http_latency_ms = None;
+                guard.last_telemetry_at = None;
+                guard.last_error = Some(issue.clone());
+                guard.last_updated_ms = now_epoch_ms();
+                let snap = Self::build_snapshot_locked(
+                    &guard,
+                    self.port,
+                    self.timing.telemetry_stale_after,
+                );
+                let taken = guard.active_session.take();
+                drop(guard);
+                self.emit_snapshot(app, &snap);
+                taken
+            } else {
+                None
+            }
+        };
+
+        if let Some(session) = failed_session {
+            self.teardown_session(app, session).await;
+        }
+
         issue
     }
 
     async fn teardown_session(&self, app: Option<&AppHandle>, mut session: SessionContext) {
         let sid = session.session_id;
         let tok = session.token.clone();
-        session.cancel.trigger();
+        session.cancel.cancel();
 
         if let Some(pid) = session.pid {
             let shutdown_url = format!("http://{}:{}/api/v1/system/shutdown", BACKEND_HOST, self.port);
@@ -675,24 +679,40 @@ impl BackendBridge {
 
             if let Some(mut child) = session.child.take() {
                 match timeout(Duration::from_secs(2), child.wait()).await {
-                    Ok(_) => {
+                    Ok(Ok(status)) => {
                         self.push_session_log(
                             app,
                             Some(&tok),
                             "rust.orchestrator",
                             "INFO",
-                            &format!("Sessão #{sid} (PID {pid}) encerrada graciosamente."),
+                            &format!("Sessao #{sid} (PID {pid}) encerrada graciosamente ({status})."),
                         );
+                    }
+                    Ok(Err(wait_err)) => {
+                        self.push_session_log(
+                            app,
+                            Some(&tok),
+                            "rust.orchestrator",
+                            "ERROR",
+                            &format!("Falha ao confirmar encerramento da sessao #{sid} (PID {pid}): {wait_err}"),
+                        );
+                        let _ = child.kill().await;
+                        let _ = timeout(Duration::from_secs(2), child.wait()).await;
                     }
                     Err(_) => {
                         let _ = child.kill().await;
-                        let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                        let kill_confirmed = timeout(Duration::from_secs(2), child.wait()).await;
+                        let confirm_msg = match kill_confirmed {
+                            Ok(Ok(status)) => format!("confirmado ({status})"),
+                            Ok(Err(e)) => format!("erro ao aguardar termino ({e})"),
+                            Err(_) => "timeout ao confirmar termino do processo".into(),
+                        };
                         self.push_session_log(
                             app,
                             Some(&tok),
                             "rust.orchestrator",
                             "WARN",
-                            &format!("Sessão #{sid} (PID {pid}) finalizada forçadamente após timeout."),
+                            &format!("Sessao #{sid} (PID {pid}) finalizada forcadamente apos timeout ({confirm_msg})."),
                         );
                     }
                 }
@@ -702,8 +722,18 @@ impl BackendBridge {
             let _ = timeout(Duration::from_secs(1), child.wait()).await;
         }
 
-        for handle in session.task_handles.drain(..) {
-            let _ = timeout(Duration::from_secs(2), handle).await;
+        for mut handle in session.task_handles.drain(..) {
+            if timeout(Duration::from_secs(2), &mut handle).await.is_err() {
+                handle.abort();
+                let _ = handle.await;
+                self.push_session_log(
+                    app,
+                    Some(&tok),
+                    "rust.orchestrator",
+                    "WARN",
+                    &format!("Tarefa assincrona residual da sessao #{sid} cancelada forcadamente apos timeout."),
+                );
+            }
         }
     }
     pub async fn start_managed(
@@ -782,7 +812,7 @@ impl BackendBridge {
 
         if is_local_port_in_use(self.port) {
             let issue = self.diagnose_port_conflict().await;
-            return Err(self.fail_session_with_issue(app, session_id, &token, issue));
+            return Err(self.fail_and_cleanup_session(app, session_id, &token, issue).await);
         }
 
         if cancel_arc.is_cancelled() {
@@ -791,7 +821,7 @@ impl BackendBridge {
 
         let (python_exe, run_script) = match resolve_backend_paths() {
             Ok(paths) => paths,
-            Err(issue) => return Err(self.fail_session_with_issue(app, session_id, &token, issue)),
+            Err(issue) => return Err(self.fail_and_cleanup_session(app, session_id, &token, issue).await),
         };
 
         let mut cmd = Command::new(&python_exe);
@@ -820,7 +850,7 @@ impl BackendBridge {
                     detail: format!("Não foi possível executar '{}': {}", python_exe.display(), err),
                     action_hint: "Verifique permissões e integridade do ambiente 'backend/.venv'.".into(),
                 };
-                return Err(self.fail_session_with_issue(app, session_id, &token, issue));
+                return Err(self.fail_and_cleanup_session(app, session_id, &token, issue).await);
             }
         };
         let pid = child.id();
@@ -835,7 +865,7 @@ impl BackendBridge {
                 let mut lines = BufReader::new(stdout).lines();
                 loop {
                     tokio::select! {
-                        _ = cancel_clone.notified() => break,
+                        _ = cancel_clone.cancelled() => break,
                         res = lines.next_line() => {
                             match res {
                                 Ok(Some(line)) => {
@@ -858,7 +888,7 @@ impl BackendBridge {
                 let mut lines = BufReader::new(stderr).lines();
                 loop {
                     tokio::select! {
-                        _ = cancel_clone.notified() => break,
+                        _ = cancel_clone.cancelled() => break,
                         res = lines.next_line() => {
                             match res {
                                 Ok(Some(line)) => {
@@ -918,7 +948,7 @@ impl BackendBridge {
                     detail: "O processo filho terminou antes de responder ao healthcheck autenticado.".into(),
                     action_hint: "Inspecione os logs 'python.stderr' na Central de Diagnóstico.".into(),
                 };
-                return Err(self.fail_session_with_issue(app, session_id, &token, issue));
+                return Err(self.fail_and_cleanup_session(app, session_id, &token, issue).await);
             }
 
             let t0 = Instant::now();
@@ -938,16 +968,14 @@ impl BackendBridge {
                         detail: "O servidor na porta 8765 rejeitou o token efêmero da sessão.".into(),
                         action_hint: "Verifique se há outra instância ocupando a porta 8765.".into(),
                     };
-                    return Err(self.fail_session_with_issue(app, session_id, &token, issue));
+                    return Err(self.fail_and_cleanup_session(app, session_id, &token, issue).await);
                 }
 
                 if resp.status().is_success() {
                     match resp.json::<HealthResponse>().await {
                         Ok(payload) => {
                             if let Err(issue) = validate_backend_version(&payload.version) {
-                                return Err(self.fail_session_with_issue(
-                                    app, session_id, &token, issue,
-                                ));
+                                return Err(self.fail_and_cleanup_session(app, session_id, &token, issue).await);
                             }
                             if payload.protocol_version.trim() != EXPECTED_PROTOCOL_VERSION {
                                 let issue = BackendDiagnosticIssue {
@@ -960,9 +988,7 @@ impl BackendBridge {
                                     ),
                                     action_hint: "Sincronize backend e aplicativo desktop.".into(),
                                 };
-                                return Err(self.fail_session_with_issue(
-                                    app, session_id, &token, issue,
-                                ));
+                                return Err(self.fail_and_cleanup_session(app, session_id, &token, issue).await);
                             }
                             if let Some(expected_pid) = pid {
                                 if payload.pid != expected_pid && !cfg!(windows) {
@@ -976,9 +1002,7 @@ impl BackendBridge {
                                         ),
                                         action_hint: "Encerre instâncias antigas e reinicie o backend.".into(),
                                     };
-                                    return Err(self.fail_session_with_issue(
-                                        app, session_id, &token, issue,
-                                    ));
+                                    return Err(self.fail_and_cleanup_session(app, session_id, &token, issue).await);
                                 }
                             }
                             verified_health = Some((payload, latency));
@@ -992,16 +1016,14 @@ impl BackendBridge {
                                 detail: format!("Resposta incompatível de /api/v1/health: {parse_err}"),
                                 action_hint: "Verifique a integridade do código do backend Python.".into(),
                             };
-                            return Err(self.fail_session_with_issue(
-                                app, session_id, &token, issue,
-                            ));
+                            return Err(self.fail_and_cleanup_session(app, session_id, &token, issue).await);
                         }
                     }
                 }
             }
 
             tokio::select! {
-                _ = cancel_arc.notified() => return Ok(self.snapshot()),
+                _ = cancel_arc.cancelled() => return Ok(self.snapshot()),
                 _ = sleep(Duration::from_millis(200)) => {}
             }
         }
@@ -1018,11 +1040,12 @@ impl BackendBridge {
                     ),
                     action_hint: "Verifique logs Python ou execute 'bun run backend:check'.".into(),
                 };
-                return Err(self.fail_session_with_issue(app, session_id, &token, issue));
+                return Err(self.fail_and_cleanup_session(app, session_id, &token, issue).await);
             }
         };
 
         let ws_bridge = self.clone();
+        let (ws_ready_tx, ws_ready_rx) = oneshot::channel::<Result<(), BackendDiagnosticIssue>>();
         let ws_app = app.cloned();
         let ws_token = token.clone();
         let ws_instance_id = health_data.instance_id.clone();
@@ -1030,41 +1053,63 @@ impl BackendBridge {
 
         let ws_handle = tokio::spawn(async move {
             ws_bridge
-                .run_ws_supervisor(ws_app, session_id, ws_token, ws_instance_id, Some(health_data.pid), ws_cancel)
+                .run_ws_supervisor(
+                    ws_app,
+                    session_id,
+                    ws_token,
+                    ws_instance_id,
+                    Some(health_data.pid),
+                    ws_cancel,
+                    Some(ws_ready_tx),
+                )
                 .await;
         });
 
-        let final_snap = {
+        {
             let mut guard = self.inner.lock().unwrap();
             if let Some(ref mut sess) = guard.active_session {
                 if sess.session_id == session_id {
-                    sess.instance_id = Some(health_data.instance_id.clone()); sess.pid = Some(health_data.pid); sess.pid = Some(health_data.pid);
+                    sess.instance_id = Some(health_data.instance_id.clone());
+                    sess.pid = Some(health_data.pid);
                     sess.task_handles.push(ws_handle);
-                    guard.state = ConnectionState::Connected;
                     guard.backend_version = Some(health_data.version.clone());
                     guard.http_latency_ms = Some(latency_ms);
-                    guard.last_error = None;
                     guard.last_updated_ms = now_epoch_ms();
                 }
             }
-            Self::build_snapshot_locked(&guard, self.port, self.timing.telemetry_stale_after)
-        };
+        }
 
-        self.emit_snapshot(app, &final_snap);
+        match timeout(self.timing.connect_timeout, ws_ready_rx).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(issue))) => {
+                return Err(self.fail_and_cleanup_session(app, session_id, &token, issue).await);
+            }
+            Ok(Err(_)) | Err(_) => {
+                let issue = BackendDiagnosticIssue {
+                    code: "WS_HANDSHAKE_TIMEOUT".into(),
+                    severity: "error".into(),
+                    title: "Falha ao estabelecer stream WebSocket".into(),
+                    detail: "O canal de telemetria em tempo real nao concluiu o handshake dentro do limite.".into(),
+                    action_hint: "Verifique bloqueios locais ou reinicie o backend Python.".into(),
+                };
+                return Err(self.fail_and_cleanup_session(app, session_id, &token, issue).await);
+            }
+        }
+
+        let final_snap = self.snapshot();
         self.push_session_log(
             app,
             Some(&token),
             "rust.orchestrator",
             "INFO",
             &format!(
-                "Sessão #{session_id} conectada: PID {:?}, v{}, instância {} ({}ms).",
-                pid, health_data.version, health_data.instance_id, latency_ms
+                "Sessao #{session_id} conectada: PID {}, v{}, instancia {} ({}ms).",
+                health_data.pid, health_data.version, health_data.instance_id, latency_ms
             ),
         );
 
         Ok(final_snap)
     }
-
     async fn diagnose_port_conflict(&self) -> BackendDiagnosticIssue {
         let root_url = format!("http://{}:{}/", BACKEND_HOST, self.port);
         if let Ok(resp) = self.http.get(&root_url).send().await {
@@ -1101,6 +1146,7 @@ impl BackendBridge {
         expected_instance_id: String,
         expected_pid: Option<u32>,
         cancel: Arc<SessionCancel>,
+        mut initial_ready: Option<oneshot::Sender<Result<(), BackendDiagnosticIssue>>>,
     ) {
         let ws_url = format!("ws://{}:{}/api/v1/ws/telemetry", BACKEND_HOST, self.port);
         let mut ping_seq: u64 = 1;
@@ -1164,6 +1210,7 @@ impl BackendBridge {
                     };
                     if let Some(snap) = snap_opt {
                         self.emit_snapshot(app.as_ref(), &snap);
+                        if let Some(tx) = initial_ready.take() { let _ = tx.send(Ok(())); }
                     } else {
                         break;
                     }
@@ -1192,7 +1239,7 @@ impl BackendBridge {
                         }
 
                         tokio::select! {
-                            _ = cancel.notified() => {
+                            _ = cancel.cancelled() => {
                                 let _ = write.close().await;
                                 return;
                             }
@@ -1326,12 +1373,7 @@ impl BackendBridge {
                     }
                     if let Some(ref issue) = disconnect_issue {
                         if issue.is_permanent() {
-                            self.fail_session_with_issue(
-                                app.as_ref(),
-                                session_id,
-                                &token,
-                                issue.clone(),
-                            );
+                            if let Some(tx) = initial_ready.take() { let _ = tx.send(Err(issue.clone())); } else { self.fail_and_cleanup_session(app.as_ref(), session_id, &token, issue.clone()).await; }
                             return;
                         }
                     }
@@ -1346,7 +1388,7 @@ impl BackendBridge {
                             detail: format!("Handshake recusado pelo servidor: {msg}"),
                             action_hint: "Reinicie o backend para renovar o token efêmero da sessão.".into(),
                         };
-                        self.fail_session_with_issue(app.as_ref(), session_id, &token, issue);
+                        if let Some(tx) = initial_ready.take() { let _ = tx.send(Err(issue.clone())); } else { self.fail_and_cleanup_session(app.as_ref(), session_id, &token, issue).await; }
                         return;
                     }
                 }
@@ -1436,7 +1478,7 @@ impl BackendBridge {
             );
 
             tokio::select! {
-                _ = cancel.notified() => break,
+                _ = cancel.cancelled() => break,
                 _ = sleep(Duration::from_millis(backoff_ms)) => {}
             }
         }
@@ -1502,7 +1544,7 @@ impl BackendBridge {
                 .ok_or_else(|| BackendDiagnosticIssue {
                     code: "NOT_CONNECTED".into(),
                     severity: "warning".into(),
-                    title: "Backend não está conectado".into(),
+                    title: "Backend nao esta conectado".into(),
                     detail: "Inicie o backend local antes de consultar endpoints.".into(),
                     action_hint: "Clique em Iniciar Backend na barra superior.".into(),
                 })?
@@ -1518,9 +1560,9 @@ impl BackendBridge {
             .map_err(|e| BackendDiagnosticIssue {
                 code: "HTTP_UNREACHABLE".into(),
                 severity: "error".into(),
-                title: "Falha de comunicação HTTP local".into(),
+                title: "Falha de comunicacao HTTP local".into(),
                 detail: format!("Erro ao acessar {}: {}", path, e),
-                action_hint: "Verifique o status do backend Python na Central de Diagnóstico.".into(),
+                action_hint: "Verifique o status do backend Python na Central de Diagnostico.".into(),
             })?;
 
         if !resp.status().is_success() {
@@ -1533,12 +1575,36 @@ impl BackendBridge {
             });
         }
 
-        resp.json::<Value>().await.map_err(|e| BackendDiagnosticIssue {
+        let contract_err = |e: reqwest::Error| BackendDiagnosticIssue {
             code: "INVALID_CONTRACT".into(),
             severity: "error".into(),
-            title: "JSON inválido retornado pelo backend".into(),
-            detail: format!("Falha ao decodificar resposta de {}: {}", path, e),
-            action_hint: "Verifique a compatibilidade de versão do backend.".into(),
+            title: "Contrato HTTP invalido retornado pelo backend".into(),
+            detail: format!("Payload incompativel em {}: {}", path, e),
+            action_hint: "Verifique a compatibilidade de versao do backend.".into(),
+        };
+
+        let validated = match path {
+            "/api/v1/health" => serde_json::to_value(resp.json::<HealthResponse>().await.map_err(contract_err)?),
+            "/api/v1/system/info" => serde_json::to_value(resp.json::<SystemInformation>().await.map_err(contract_err)?),
+            "/api/v1/system/metrics" => serde_json::to_value(resp.json::<HardwareMetrics>().await.map_err(contract_err)?),
+            "/api/v1/services" => serde_json::to_value(resp.json::<ServicesListResponse>().await.map_err(contract_err)?),
+            _ => {
+                return Err(BackendDiagnosticIssue {
+                    code: "ENDPOINT_NOT_ALLOWED".into(),
+                    severity: "error".into(),
+                    title: "Endpoint nao homologado".into(),
+                    detail: format!("A rota '{}' nao possui contrato validado.", path),
+                    action_hint: "Use apenas endpoints documentados da API v1.".into(),
+                });
+            }
+        };
+
+        validated.map_err(|e| BackendDiagnosticIssue {
+            code: "SERIALIZATION_ERROR".into(),
+            severity: "error".into(),
+            title: "Falha ao serializar contrato".into(),
+            detail: e.to_string(),
+            action_hint: "Reporte esta falha interna.".into(),
         })
     }
 }
@@ -1661,7 +1727,7 @@ mod tests {
         };
 
         let bridge = BackendBridge::with_port_and_timing(port, timing);
-        let cancel = Arc::new(SessionCancel::new());
+        let cancel = Arc::new(CancellationToken::new());
         {
             let mut guard = bridge.inner.lock().unwrap();
             let mut sess = SessionContext::new(1, "tok-test".into());
@@ -1677,6 +1743,7 @@ mod tests {
                 "inst-1".into(),
                 None,
                 cancel.clone(),
+                None,
             )
             .await;
 
