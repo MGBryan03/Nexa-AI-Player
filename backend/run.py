@@ -4,7 +4,6 @@ import uvicorn
 from app.core.config import settings
 from app.core.logger import configure_logging, log_event, shutdown_logging
 
-
 def is_ipv4_port_available(host: str, port: int) -> bool:
     bind_ip = "127.0.0.1" if host == "localhost" else host
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -13,7 +12,6 @@ def is_ipv4_port_available(host: str, port: int) -> bool:
             return True
         except OSError:
             return False
-
 
 def main() -> None:
     configure_logging()
@@ -36,6 +34,8 @@ def main() -> None:
             workers=settings.workers,
             log_level=settings.log_level.lower(),
             access_log=False,
+            proxy_headers=False,
+            server_header=False,
         )
     except Exception as exc:
         log_event(
@@ -48,7 +48,5 @@ def main() -> None:
         shutdown_logging()
         sys.exit(1)
 
-
 if __name__ == "__main__":
     main()
-

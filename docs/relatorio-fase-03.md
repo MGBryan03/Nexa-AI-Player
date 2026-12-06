@@ -69,6 +69,6 @@ Executado via `backend/scripts/stability_test.py 900` em ambiente real (Windows,
 ## 5. Riscos Identificados, Limitações e Próximos Passos
 
 1. **Monitoramento de GPU (GTX 1650):** Deliberadamente não implementado nesta etapa (`NOT_IMPLEMENTED`), previsto para a **Fase 05** sem bloqueio do núcleo atual.
-2. **Persistência e Telemetria Histórica:** O backend atual mantém apenas a última amostra de métricas em memória para evitar crescimento ilimitado de RAM; a persistência operacional em SQLite será introduzida na **Fase 04** e a telemetria histórica na **Fase 06**.
+2. **Persistência e Telemetria Histórica:** O backend atual mantém apenas a última amostra de métricas em memória para evitar crescimento ilimitado de RAM; a persistência operacional será introduzida posteriormente conforme a necessidade dos módulos seguintes.
 3. **Encerramento em Windows (`SIGINT`/`SIGTERM`):** No Windows, `proc.terminate()` encerra o processo filho com código de saída `1` do sistema operacional, enquanto via `Ctrl+C` (`SIGINT`) o `lifespan` do Uvicorn executa o bloco `finally` com saída `0`.
-4. **Próximo Passo:** Iniciar a **Fase 04 (Persistência Local em SQLite & Modelos de Dados Operacionais)** mantendo a compatibilidade dos contratos `/api/v1`.
+4. **Próximo Passo:** Iniciar a **Fase 04 — Comunicação entre React, Rust e Python**, estabelecendo a ponte IPC/HTTP local autenticada entre os processos e mantendo a compatibilidade dos contratos `/api/v1`.

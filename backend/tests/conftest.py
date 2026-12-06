@@ -1,6 +1,7 @@
-import sys
-from pathlib import Path
+import pytest
+import app.main as main_module
 
-BACKEND_DIR = Path(__file__).resolve().parents[1]
-if str(BACKEND_DIR) not in sys.path:
-    sys.path.insert(0, str(BACKEND_DIR))
+@pytest.fixture(autouse=True)
+def allow_testclient_in_tests_only(monkeypatch):
+    monkeypatch.setattr(main_module, "ALLOWED_LOCAL_CLIENTS", {"127.0.0.1", "localhost", "testclient"})
+    monkeypatch.setattr(main_module, "ALLOWED_HOST_HEADERS", {"127.0.0.1", "localhost", "testserver"})

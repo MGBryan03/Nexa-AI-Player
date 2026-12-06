@@ -9,9 +9,8 @@ from app.schemas.system import RootIdentityResponse, ServiceStatus
 from app.services.hardware_monitor import hardware_monitor
 from app.services.service_registry import service_registry
 
-ALLOWED_LOCAL_CLIENTS = {"127.0.0.1", "localhost", "testclient"}
-ALLOWED_HOST_HEADERS = {"127.0.0.1", "localhost", "testserver"}
-
+ALLOWED_LOCAL_CLIENTS = {"127.0.0.1", "localhost"}
+ALLOWED_HOST_HEADERS = {"127.0.0.1", "localhost"}
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -101,6 +100,4 @@ def create_app() -> FastAPI:
 
     return app
 
-
 app = create_app()
-

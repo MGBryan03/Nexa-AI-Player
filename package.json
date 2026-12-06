@@ -21,7 +21,6 @@
     "desktop:check": "tauri info",
     "backend:setup": "python backend/scripts/setup_env.py",
     "backend:dev": "backend/.venv/Scripts/python.exe backend/run.py",
-    "backend:test": "backend/.venv/Scripts/python.exe -m pytest --rootdir=backend backend/tests -v",
     "backend:lint": "backend/.venv/Scripts/python.exe -m ruff check backend",
     "backend:check": "backend/.venv/Scripts/python.exe backend/scripts/check_env.py",
     "desktop:test:rust": "cargo test --manifest-path src-tauri/Cargo.toml"

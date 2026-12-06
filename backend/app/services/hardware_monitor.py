@@ -25,7 +25,6 @@ from app.schemas.system import (
 )
 from app.services.service_registry import service_registry
 
-
 @dataclass(slots=True)
 class _CachedSample:
     sequence: int
@@ -36,15 +35,17 @@ class _CachedSample:
     process: ProcessMetrics
     warnings: list[str]
 
-
 class HardwareMonitorService:
     def __init__(self) -> None:
         self._start_monotonic = time.monotonic()
         self._process: psutil.Process | None = None
         self._cached_sample: _CachedSample | None = None
         self._sample_lock = asyncio.Lock()
+        self._lifecycle_lock = asyncio.Lock()
         self._sampler_task: asyncio.Task[None] | None = None
         self._running = False
+        self._stopping = False
+        self._calibrated = False
         self._consecutive_failures = 0
 
     @property
@@ -63,16 +64,28 @@ class HardwareMonitorService:
                 "O serviço de monitoramento de hardware está desabilitado.",
             )
 
-    def _prime_cpu_counters(self) -> None:
+    def _calibrate_and_read_first_sample(self, sequence: int) -> _CachedSample:
         if self._process is None:
             self._process = psutil.Process(os.getpid())
+
         psutil.cpu_percent(interval=None)
         psutil.cpu_percent(interval=None, percpu=True)
         self._process.cpu_percent(interval=None)
 
+        time.sleep(0.05)
+        self._calibrated = True
+        return self._read_raw_sample(sequence)
+
     def _read_raw_sample(self, sequence: int) -> _CachedSample:
         if self._process is None:
             self._process = psutil.Process(os.getpid())
+
+        if not self._calibrated:
+            psutil.cpu_percent(interval=None)
+            psutil.cpu_percent(interval=None, percpu=True)
+            self._process.cpu_percent(interval=None)
+            time.sleep(0.05)
+            self._calibrated = True
 
         cpu_percent = min(100.0, max(0.0, float(psutil.cpu_percent(interval=None))))
         per_core = [min(100.0, max(0.0, float(val))) for val in psutil.cpu_percent(interval=None, percpu=True)]
@@ -128,9 +141,16 @@ class HardwareMonitorService:
             ),
             warnings=warnings,
         )
-    async def collect_sample_once(self, force: bool = False) -> _CachedSample:
+
+    async def collect_sample_once(self, force: bool = False, initial_calibration: bool = False) -> _CachedSample:
         self._ensure_enabled()
+        if self._stopping:
+            raise ServiceUnavailableError("hardware_monitoring", "Monitoramento em processo de encerramento.")
+
         async with self._sample_lock:
+            if self._stopping:
+                raise ServiceUnavailableError("hardware_monitoring", "Monitoramento em processo de encerramento.")
+
             now_mono = time.monotonic()
             if (
                 not force
@@ -140,8 +160,14 @@ class HardwareMonitorService:
                 return self._cached_sample
 
             next_seq = 1 if self._cached_sample is None else self._cached_sample.sequence + 1
+            reader = self._calibrate_and_read_first_sample if initial_calibration else self._read_raw_sample
+
             try:
-                sample = await asyncio.to_thread(self._read_raw_sample, next_seq)
+                sample = await asyncio.to_thread(reader, next_seq)
+
+                if self._stopping:
+                    raise ServiceUnavailableError("hardware_monitoring", "Monitoramento encerrado durante a coleta.")
+
                 self._cached_sample = sample
 
                 if self._consecutive_failures > 0:
@@ -161,7 +187,12 @@ class HardwareMonitorService:
                         "Monitoramento periódico ativo",
                     )
                 return sample
+            except ServiceUnavailableError:
+                raise
             except Exception as exc:
+                if self._stopping:
+                    raise ServiceUnavailableError("hardware_monitoring", "Monitoramento encerrado.") from exc
+
                 self._consecutive_failures += 1
                 target_status = ServiceStatus.DEGRADED if self._cached_sample is not None else ServiceStatus.ERROR
                 service_registry.set_status(
@@ -185,10 +216,10 @@ class HardwareMonitorService:
                 raise MetricsCollectionError("Falha ao coletar métricas reais do hardware.") from exc
 
     async def _sampler_loop(self) -> None:
-        while self._running:
+        while self._running and not self._stopping:
             try:
                 await asyncio.sleep(settings.monitoring_interval_seconds)
-                if not self._running:
+                if not self._running or self._stopping:
                     break
                 await self.collect_sample_once(force=True)
             except asyncio.CancelledError:
@@ -197,42 +228,57 @@ class HardwareMonitorService:
                 continue
 
     async def start(self) -> None:
-        self._start_monotonic = time.monotonic()
-        if not settings.enable_hardware_monitoring:
-            service_registry.set_status("hardware_monitoring", ServiceStatus.DISABLED, "Desabilitado via configuração")
-            return
+        async with self._lifecycle_lock:
+            self._start_monotonic = time.monotonic()
+            if not settings.enable_hardware_monitoring:
+                service_registry.set_status("hardware_monitoring", ServiceStatus.DISABLED, "Desabilitado via configuração")
+                return
 
-        if self.is_sampler_running:
-            return
+            if self.is_sampler_running:
+                return
 
-        service_registry.set_status(
-            "hardware_monitoring",
-            ServiceStatus.INITIALIZING,
-            "Calibrando sensores de hardware",
-        )
-        self._prime_cpu_counters()
-        self._running = True
-        await self.collect_sample_once(force=True)
-        self._sampler_task = asyncio.create_task(self._sampler_loop(), name="nexa-hardware-sampler")
+            self._cached_sample = None
+            self._consecutive_failures = 0
+            self._calibrated = False
+            self._stopping = False
+
+            service_registry.set_status(
+                "hardware_monitoring",
+                ServiceStatus.INITIALIZING,
+                "Calibrando sensores de hardware",
+            )
+            self._running = True
+            await self.collect_sample_once(force=True, initial_calibration=True)
+            self._sampler_task = asyncio.create_task(self._sampler_loop(), name="nexa-hardware-sampler")
 
     async def stop(self) -> None:
-        self._running = False
-        task = self._sampler_task
-        self._sampler_task = None
-        if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        async with self._lifecycle_lock:
+            self._stopping = True
+            self._running = False
+            task = self._sampler_task
+            self._sampler_task = None
 
-        if settings.enable_hardware_monitoring:
-            svc = service_registry.get("hardware_monitoring")
-            if svc and svc.implemented:
-                service_registry.set_status("hardware_monitoring", ServiceStatus.STOPPED, "Monitoramento encerrado")
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+            async with self._sample_lock:
+                self._cached_sample = None
+                self._consecutive_failures = 0
+                self._calibrated = False
+
+            if settings.enable_hardware_monitoring:
+                svc = service_registry.get("hardware_monitoring")
+                if svc and svc.implemented:
+                    service_registry.set_status("hardware_monitoring", ServiceStatus.STOPPED, "Monitoramento encerrado")
 
     def reset_state_for_tests(self) -> None:
         self._cached_sample = None
         self._consecutive_failures = 0
         self._running = False
+        self._stopping = False
+        self._calibrated = False
         self._sampler_task = None
 
     def get_system_info(self) -> SystemInfoResponse:
@@ -313,6 +359,5 @@ class HardwareMonitorService:
             ),
             gpu=GPUImplementationStatus(),
         )
-
 
 hardware_monitor = HardwareMonitorService()
