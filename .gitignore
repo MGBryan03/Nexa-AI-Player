@@ -75,3 +75,57 @@ datasets/**
 models/**
 !models/**/
 !models/**/README.md
+
+
+# JavaScript / Bun
+node_modules/
+dist/
+dist-desktop/
+.output/
+.vite/
+coverage/
+
+# Rust / Tauri
+target/
+src-tauri/target/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Logs and temporary files
+*.log
+*.tmp
+cache/
+logs/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# AI models
+*.pt
+*.pth
+*.onnx
+*.safetensors
+
+# Training artifacts
+datasets/raw/
+datasets/processed/
+training/runs/
+checkpoints/
+
+# Windows
+Thumbs.db
+Desktop.ini
