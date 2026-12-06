@@ -1030,7 +1030,7 @@ impl BackendBridge {
 
         let ws_handle = tokio::spawn(async move {
             ws_bridge
-                .run_ws_supervisor(ws_app, session_id, ws_token, ws_instance_id, pid, ws_cancel)
+                .run_ws_supervisor(ws_app, session_id, ws_token, ws_instance_id, Some(health_data.pid), ws_cancel)
                 .await;
         });
 
