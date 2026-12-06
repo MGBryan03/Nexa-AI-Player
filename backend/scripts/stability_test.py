@@ -1,5 +1,6 @@
 import json
 import os
+import secrets
 import signal
 import socket
 import statistics
@@ -16,6 +17,7 @@ LOG_FILE = BACKEND_DIR / "logs" / "backend.jsonl"
 HOST = "127.0.0.1"
 PORT = 8765
 BASE_URL = f"http://{HOST}:{PORT}"
+SESSION_TOKEN = secrets.token_hex(32)
 
 def is_port_in_use(host: str, port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -23,7 +25,8 @@ def is_port_in_use(host: str, port: int) -> bool:
 
 def fetch_json(path: str) -> tuple[dict, float]:
     t0 = time.perf_counter()
-    with urllib.request.urlopen(f"{BASE_URL}{path}", timeout=3.0) as resp:
+    req = urllib.request.Request(f"{BASE_URL}{path}", headers={"X-Nexa-Token": SESSION_TOKEN})
+    with urllib.request.urlopen(req, timeout=3.0) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     latency_ms = (time.perf_counter() - t0) * 1000.0
     return data, latency_ms
@@ -67,6 +70,7 @@ def main() -> None:
     proc = subprocess.Popen(
         [str(VENV_PYTHON), str(BACKEND_DIR / "run.py")],
         cwd=str(BACKEND_DIR),
+        env={**os.environ, "NEXA_SESSION_TOKEN": SESSION_TOKEN},
         creationflags=creationflags,
     )
 

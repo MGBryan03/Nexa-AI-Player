@@ -1,4 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod backend_bridge;
+use crate::storage::ErrorCode;
+use backend_bridge::{BackendBridge, BackendBridgeSnapshot, BackendLogEntry};
 mod storage;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -113,6 +116,46 @@ fn restore_geometry(window: &tauri::WebviewWindow, p: &WindowPreferences) -> Res
     }
     Ok(())
 }
+
+#[tauri::command]
+fn backend_status(bridge: tauri::State<'_, BackendBridge>) -> BackendBridgeSnapshot {
+    bridge.snapshot()
+}
+
+#[tauri::command]
+async fn backend_start(app: tauri::AppHandle, bridge: tauri::State<'_, BackendBridge>) -> Result<BackendBridgeSnapshot, NativeError> {
+    bridge.start_managed(Some(app)).await.map_err(|issue| NativeError {
+        code: ErrorCode::Io,
+        message: format!("[{}] {}: {}", issue.code, issue.title, issue.detail),
+    })
+}
+
+#[tauri::command]
+async fn backend_stop(app: tauri::AppHandle, bridge: tauri::State<'_, BackendBridge>) -> Result<BackendBridgeSnapshot, NativeError> {
+    Ok(bridge.stop_managed(Some(app)).await)
+}
+
+#[tauri::command]
+async fn backend_restart(app: tauri::AppHandle, bridge: tauri::State<'_, BackendBridge>) -> Result<BackendBridgeSnapshot, NativeError> {
+    bridge.restart_managed(Some(app)).await.map_err(|issue| NativeError {
+        code: ErrorCode::Io,
+        message: format!("[{}] {}: {}", issue.code, issue.title, issue.detail),
+    })
+}
+
+#[tauri::command]
+async fn backend_fetch(endpoint: String, bridge: tauri::State<'_, BackendBridge>) -> Result<serde_json::Value, NativeError> {
+    bridge.fetch_authenticated_get(&endpoint).await.map_err(|issue| NativeError {
+        code: ErrorCode::Io,
+        message: format!("[{}] {}: {}", issue.code, issue.title, issue.detail),
+    })
+}
+
+#[tauri::command]
+fn backend_logs(limit: Option<usize>, bridge: tauri::State<'_, BackendBridge>) -> Vec<BackendLogEntry> {
+    bridge.recent_logs(limit.unwrap_or(150))
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .setup(|app| {
@@ -122,9 +165,16 @@ fn main() {
             disk.read_all().map_err(|e| std::io::Error::other(e.message))?;
             if let Some(window) = app.get_webview_window("main") { restore_geometry(&window,&preferences)?; }
             app.manage(Runtime { disk:Mutex::new(disk),started:Instant::now(),stopping:Mutex::new(false) });
+            let bridge = BackendBridge::new();
+            let bridge_boot = bridge.clone();
+            let app_boot = app.handle().clone();
+            app.manage(bridge);
+            tauri::async_runtime::spawn(async move {
+                let _ = bridge_boot.start_managed(Some(app_boot)).await;
+            });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action])
+        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_logs])
         .on_window_event(|window,event| {
             if window.label() != "main" { return; }
             if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
@@ -139,7 +189,17 @@ fn main() {
             if matches!(event,tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
                 if let Some(runtime) = app.try_state::<Runtime>() {
                     if let Ok(mut stopping) = runtime.stopping.lock() {
-                        if !*stopping { *stopping=true; if let Ok(disk) = runtime.disk.lock() { if let Err(e)=disk.event("shutdown") { eprintln!("{}",e.message); } } }
+                        if !*stopping {
+                            *stopping = true;
+                            if let Some(bridge) = app.try_state::<BackendBridge>() {
+                                tauri::async_runtime::block_on(bridge.stop_managed(None));
+                            }
+                            if let Ok(disk) = runtime.disk.lock() {
+                                if let Err(e) = disk.event("shutdown") {
+                                    eprintln!("{}", e.message);
+                                }
+                            }
+                        }
                     }
                 }
             }

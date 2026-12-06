@@ -84,8 +84,20 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(StarletteHTTPException)
     async def handle_http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
-        code = "NOT_FOUND" if exc.status_code == 404 else "HTTP_ERROR"
-        message = "O recurso solicitado não existe." if exc.status_code == 404 else "Erro na requisição HTTP."
+        code = (
+            "UNAUTHORIZED"
+            if exc.status_code == 401
+            else "NOT_FOUND"
+            if exc.status_code == 404
+            else "HTTP_ERROR"
+        )
+        message = (
+            "Credenciais de sessão ausentes ou inválidas."
+            if exc.status_code == 401
+            else "O recurso solicitado não existe."
+            if exc.status_code == 404
+            else "Erro na requisição HTTP."
+        )
         return _error_response(exc.status_code, code, message)
 
     @app.exception_handler(Exception)

@@ -1,65 +1,208 @@
-import { useState } from "react";
-import { Activity, Download, Filter, Server } from "lucide-react";
+import { useMemo, useState } from "react";
+import { Activity, Cpu, Download, Filter, HardDrive, Play, RefreshCw, Server, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useAppStore } from "@/stores/app-store";
 import { downloadJson } from "@/services/local-storage";
-import { Panel, PageHeading, EmptyState, Status, Notice } from "@/components/nexa/shared";
+import { Panel, PageHeading, EmptyState, Status } from "@/components/nexa/shared";
 import { PerformanceChart } from "@/components/nexa/performance-chart";
+import { useBackendTelemetry } from "@/hooks/useBackendTelemetry";
+
 export function MonitoringPage() {
-  const logs = useAppStore((s) => s.logs);
+  const uiLogs = useAppStore((s) => s.logs);
+  const backend = useBackendTelemetry();
   const [level, setLevel] = useState("ALL");
   const [query, setQuery] = useState("");
-  const filtered = logs.filter(
-    (l) =>
-      (level === "ALL" || l.level === level) &&
-      `${l.message} ${l.source}`.toLowerCase().includes(query.toLowerCase()),
-  );
+
+  const mergedLogs = useMemo(() => {
+    const mappedUi = uiLogs.map((l) => ({
+      id: `ui-${l.id}`,
+      time: l.time,
+      level: l.level.toUpperCase(),
+      source: l.source,
+      message: l.message,
+    }));
+    const mappedBackend = backend.logs.map((l) => ({
+      id: `be-${l.id}`,
+      time: new Date(l.timestampMs).toLocaleTimeString(),
+      level: l.level.toUpperCase(),
+      source: l.source,
+      message: l.message,
+    }));
+    return [...mappedUi, ...mappedBackend];
+  }, [backend.logs, uiLogs]);
+
+  const filtered = useMemo(() => {
+    const q = query.toLowerCase();
+    return mergedLogs.filter(
+      (l) =>
+        (level === "ALL" || l.level.includes(level)) &&
+        `${l.message} ${l.source}`.toLowerCase().includes(q),
+    );
+  }, [level, mergedLogs, query]);
+
+  const isConnected = backend.snapshot.state === "CONNECTED";
+  const isOffline = backend.snapshot.state === "DISCONNECTED" || backend.snapshot.state === "ERROR";
+
+  const httpTone = isConnected
+    ? "success"
+    : backend.snapshot.state === "ERROR"
+      ? "danger"
+      : "warning";
+
+  const httpLabel = isConnected
+    ? `Conectado · v${backend.snapshot.backendVersion ?? "0.4.0"}${
+        backend.snapshot.httpLatencyMs !== null ? ` (${backend.snapshot.httpLatencyMs}ms)` : ""
+      }`
+    : backend.snapshot.state;
+
+  const lastCommLabel = backend.telemetry?.timestamp
+    ? new Date(backend.telemetry.timestamp).toLocaleTimeString()
+    : "Nenhuma";
+
   return (
     <>
       <PageHeading
         title="Monitoramento"
-        description="Eventos da interface e diagnóstico dos serviços locais."
+        description="Telemetria de hardware em tempo real, estado do IPC e eventos sanitizados."
       >
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => downloadJson("nexa-eventos.json", { version: 1, events: filtered })}
-        >
-          <Download /> Exportar eventos
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {backend.isDesktopRuntime && (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={backend.actionBusy || !isOffline}
+                onClick={() => void backend.startBackend()}
+              >
+                <Play className="h-3.5 w-3.5" /> Iniciar
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={backend.actionBusy}
+                onClick={() => void backend.restartBackend()}
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${backend.actionBusy ? "animate-spin" : ""}`} /> Reiniciar
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={backend.actionBusy || isOffline}
+                onClick={() => void backend.stopBackend()}
+              >
+                <Square className="h-3.5 w-3.5" /> Encerrar
+              </Button>
+            </>
+          )}
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() =>
+              downloadJson("nexa-diagnostico-sanitizado.json", {
+                diagnostics: JSON.parse(backend.buildReportJson()),
+                events: filtered,
+              })
+            }
+          >
+            <Download /> Exportar diagnóstico
+          </Button>
+        </div>
       </PageHeading>
       <div className="bottom-grid mt-0 mb-5">
-        <Panel title="Recursos do sistema" icon={Activity}>
-          <div className="panel-body">
+        <Panel title="Recursos do sistema (telemetria real)" icon={Activity}>
+          <div className="panel-body space-y-4">
+            {backend.metrics ? (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="rounded-lg border border-border/60 bg-background/40 p-3">
+                  <div className="flex items-center justify-between text-xs text-muted-foreground">
+                    <span>CPU</span>
+                    <Cpu className="h-3.5 w-3.5 text-primary" />
+                  </div>
+                  <div className="mt-1 font-mono text-lg font-semibold">
+                    {backend.metrics.cpu_percent.toFixed(1)}%
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    {backend.systemInfo ? `${backend.systemInfo.cpu_logical_cores} threads` : "Amostra real"}
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-border/60 bg-background/40 p-3">
+                  <div className="flex items-center justify-between text-xs text-muted-foreground">
+                    <span>Memória RAM</span>
+                    <Activity className="h-3.5 w-3.5 text-success" />
+                  </div>
+                  <div className="mt-1 font-mono text-lg font-semibold">
+                    {backend.metrics.ram_percent.toFixed(1)}%
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    {Math.round(backend.metrics.ram_used_mb)} / {Math.round(backend.metrics.ram_total_mb)} MB
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-border/60 bg-background/40 p-3">
+                  <div className="flex items-center justify-between text-xs text-muted-foreground">
+                    <span>Armazenamento</span>
+                    <HardDrive className="h-3.5 w-3.5 text-sky-400" />
+                  </div>
+                  <div className="mt-1 font-mono text-lg font-semibold">
+                    {backend.metrics.disk_percent.toFixed(1)}%
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    {backend.metrics.disk_used_gb.toFixed(1)} / {backend.metrics.disk_total_gb.toFixed(1)} GB
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                Aguardando conexão com o backend Python para exibir amostras reais de CPU, RAM e Disco.
+              </p>
+            )}
             <PerformanceChart />
           </div>
         </Panel>
+
         <Panel title="Diagnóstico de comunicação" icon={Server}>
           <div className="panel-body">
             <div className="service-row">
               <span>Backend HTTP</span>
-              <Status tone="warning">Desconectado</Status>
+              <Status tone={httpTone}>{httpLabel}</Status>
             </div>
             <div className="service-row">
               <span>WebSocket de telemetria</span>
-              <Status>Não implementado</Status>
+              <Status tone={backend.snapshot.wsConnected ? "success" : "warning"}>
+                {backend.snapshot.wsConnected ? "Stream ativo" : "Inativo"}
+              </Status>
             </div>
             <div className="detail-row">
-              <span>RAM / VRAM utilizadas</span>
-              <strong>— / — MB</strong>
+              <span>RAM / GPU</span>
+              <strong>
+                {backend.metrics
+                  ? `${Math.round(backend.metrics.ram_used_mb)} MB / GPU: ${backend.metrics.gpu.status}`
+                  : "— / —"}
+              </strong>
             </div>
             <div className="detail-row">
-              <span>Frames na fila / descartados</span>
-              <strong>— / —</strong>
+              <span>Processo Python (PID)</span>
+              <strong>{backend.snapshot.managedPid ?? "Não iniciado"}</strong>
             </div>
             <div className="detail-row">
               <span>Última comunicação</span>
-              <strong>Nenhuma</strong>
+              <strong>
+                {lastCommLabel}
+                {isConnected && backend.isTelemetryStale ? " (amostra atrasada)" : ""}
+              </strong>
             </div>
+            {backend.snapshot.lastError && (
+              <div className="mt-3 rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive-foreground">
+                <strong>[{backend.snapshot.lastError.code}]</strong> {backend.snapshot.lastError.title} —{" "}
+                {backend.snapshot.lastError.actionHint}
+              </div>
+            )}
           </div>
         </Panel>
       </div>
+
       <Panel
         title="Logs estruturados · sessão atual"
         icon={Filter}

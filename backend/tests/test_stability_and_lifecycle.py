@@ -27,17 +27,17 @@ def reset_all(monkeypatch):
     shutdown_logging()
 
 
-def test_monitoring_disabled_returns_503(monkeypatch):
+def test_monitoring_disabled_returns_503(monkeypatch, auth_headers):
     monkeypatch.setattr(settings, "enable_hardware_monitoring", False)
     service_registry.reset()
     app = create_app()
     with TestClient(app) as client:
-        res = client.get("/api/v1/system/metrics")
+        res = client.get("/api/v1/system/metrics", headers=auth_headers)
         assert res.status_code == 503
         assert res.json()["error"]["code"] == "SERVICE_UNAVAILABLE"
 
 
-def test_collection_failure_and_recovery(monkeypatch):
+def test_collection_failure_and_recovery(monkeypatch, auth_headers):
     async def run_flow():
         await hardware_monitor.start()
         assert service_registry.get("hardware_monitoring").status == ServiceStatus.RUNNING
@@ -59,7 +59,7 @@ def test_collection_failure_and_recovery(monkeypatch):
     asyncio.run(run_flow())
 
 
-def test_concurrent_requests_no_duplicate_collection():
+def test_concurrent_requests_no_duplicate_collection(auth_headers):
     async def run_concurrent():
         await hardware_monitor.start()
         seq_before = hardware_monitor._cached_sample.sequence
@@ -72,7 +72,7 @@ def test_concurrent_requests_no_duplicate_collection():
     asyncio.run(run_concurrent())
 
 
-def test_monitoring_interval_respected():
+def test_monitoring_interval_respected(auth_headers):
     async def run_interval():
         await hardware_monitor.start()
         seq_1 = hardware_monitor._cached_sample.sequence
@@ -87,7 +87,7 @@ def test_monitoring_interval_respected():
     asyncio.run(run_interval())
 
 
-def test_stale_sample_explicitly_identified(monkeypatch):
+def test_stale_sample_explicitly_identified(monkeypatch, auth_headers):
     monkeypatch.setattr(settings, "stale_sample_multiplier", 1.5)
 
     async def run_stale():
@@ -102,7 +102,7 @@ def test_stale_sample_explicitly_identified(monkeypatch):
     asyncio.run(run_stale())
 
 
-def test_repeated_start_does_not_duplicate_sampler():
+def test_repeated_start_does_not_duplicate_sampler(auth_headers):
     async def run_double_start():
         await hardware_monitor.start()
         first_task = hardware_monitor._sampler_task
@@ -113,7 +113,7 @@ def test_repeated_start_does_not_duplicate_sampler():
     asyncio.run(run_double_start())
 
 
-def test_shutdown_releases_resources_on_exception():
+def test_shutdown_releases_resources_on_exception(auth_headers):
     app = create_app()
     with pytest.raises(RuntimeError):
         with TestClient(app):
@@ -124,7 +124,7 @@ def test_shutdown_releases_resources_on_exception():
     assert service_registry.get("hardware_monitoring").status == ServiceStatus.STOPPED
 
 
-def test_structured_json_logs_and_rotation(tmp_path: Path):
+def test_structured_json_logs_and_rotation(tmp_path: Path, auth_headers):
     configure_logging(
         log_level="INFO",
         log_to_file=True,
@@ -148,7 +148,7 @@ def test_structured_json_logs_and_rotation(tmp_path: Path):
     assert parsed["data"]["token"] == "[REDACTED]"
 
 
-def test_frozen_dependencies_lockfile_valid():
+def test_frozen_dependencies_lockfile_valid(auth_headers):
     lock_path = Path(__file__).resolve().parents[1] / "requirements-lock.txt"
     assert lock_path.exists()
     content = lock_path.read_text(encoding="utf-8")

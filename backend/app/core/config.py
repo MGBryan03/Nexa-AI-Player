@@ -15,7 +15,7 @@ class Settings(BaseSettings):
 
     # Identificação
     app_name: str = Field(default="Nexa AI Player Backend", min_length=1)
-    app_version: str = Field(default="0.3.1", min_length=1)
+    app_version: str = Field(default="0.4.0", min_length=1)
     environment: Literal["development", "testing", "production"] = "development"
 
     # Rede e Servidor (Segurança: suporte oficial estritamente IPv4 loopback)
@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     # Monitoramento e Limites Operacionais
     monitoring_interval_seconds: float = Field(default=2.0, ge=0.2, le=60.0)
     stale_sample_multiplier: float = Field(default=2.5, ge=1.5, le=10.0)
+    telemetry_ws_interval_seconds: float = Field(default=2.0, ge=0.5, le=10.0)
     max_cpu_percent_threshold: float = Field(default=85.0, gt=0.0, le=100.0)
     max_ram_percent_threshold: float = Field(default=85.0, gt=0.0, le=100.0)
 

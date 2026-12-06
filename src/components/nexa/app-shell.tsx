@@ -17,7 +17,9 @@ import { navigation } from "@/shared/navigation";
 import { initializeDesktop } from "@/desktop/lifecycle";
 import { handleError } from "@/shared/errors";
 import { detectEnvironment } from "@/desktop/environment";
-import { Status } from "./shared";
+import { BackendStatusBadge } from "@/components/BackendStatusBadge";
+import { DiagnosticsCenterModal } from "@/components/DiagnosticsCenterModal";
+import { useBackendTelemetry } from "@/hooks/useBackendTelemetry";
 import { cn } from "@/lib/utils";
 
 export function AppShell({ children }: { children: ReactNode }) {
@@ -34,6 +36,8 @@ export function AppShell({ children }: { children: ReactNode }) {
   } = useAppStore();
   const [environment, setEnvironment] = useState("Web");
   const [notifications, setNotifications] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const backend = useBackendTelemetry();
   useEffect(() => {
     setEnvironment(detectEnvironment().environment === "tauri" ? "Tauri" : "Web");
     void initializeDesktop()
@@ -119,7 +123,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           )}
           <div className="flex justify-between items-center mt-5">
             <span className="sidebar-version code-label">
-              v0.2.0 <span className="text-primary">ALPHA</span>
+              v0.4.0 <span className="text-primary">NATIVE</span>
             </span>
             <Button
               variant="ghost"
@@ -144,7 +148,12 @@ export function AppShell({ children }: { children: ReactNode }) {
             <span className="environment-label flex items-center gap-1.5 text-muted-foreground">
               <Globe size={12} /> Ambiente {environment}
             </span>
-            <Status tone="warning">Backend desconectado</Status>
+            <BackendStatusBadge
+              snapshot={backend.snapshot}
+              isStale={backend.isTelemetryStale}
+              isDesktopRuntime={backend.isDesktopRuntime}
+              onOpenDiagnostics={() => setDiagnosticsOpen(true)}
+            />
             <Button
               variant="ghost"
               size="icon"
@@ -208,6 +217,25 @@ export function AppShell({ children }: { children: ReactNode }) {
           </Button>
         </DialogContent>
       </Dialog>
+      <DiagnosticsCenterModal
+        open={diagnosticsOpen}
+        onClose={() => setDiagnosticsOpen(false)}
+        snapshot={backend.snapshot}
+        metrics={backend.metrics}
+        history={backend.history}
+        systemInfo={backend.systemInfo}
+        services={backend.services}
+        logs={backend.logs}
+        isTelemetryStale={backend.isTelemetryStale}
+        actionBusy={backend.actionBusy}
+        isDesktopRuntime={backend.isDesktopRuntime}
+        uptimeSeconds={backend.telemetry?.health.uptime_seconds ?? null}
+        onStart={backend.startBackend}
+        onStop={backend.stopBackend}
+        onRestart={backend.restartBackend}
+        onRefreshLogs={backend.refreshLogs}
+        onBuildReportJson={backend.buildReportJson}
+      />
     </div>
   );
 }
