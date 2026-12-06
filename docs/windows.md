@@ -1,0 +1,99 @@
+# Windows 11 x64 — Fase 02
+
+**Estado: aguardando validação local.** A aplicação nativa não foi compilada ou executada em Windows neste ambiente. A interface web e a entrada desktop em desenvolvimento foram verificadas; isso não homologa o executável Windows.
+
+## Pré-requisitos
+
+1. Windows 11 x64 atualizado; hardware de referência i7-11800H, GTX 1650, 8 GB RAM.
+2. Git, Bun, Rust stable via rustup com toolchain `stable-x86_64-pc-windows-msvc`.
+3. Visual Studio 2022 Build Tools: workload **Desktop development with C++**, MSVC e Windows SDK. A instalação dos pré-requisitos pode pedir elevação; o Nexa não a exige para executar.
+4. Microsoft Edge WebView2 Runtime. Windows 11 normalmente o inclui. O instalador NSIS configurado pode baixar o bootstrapper quando faltar; o download exige internet.
+
+Consulte https://v2.tauri.app/start/prerequisites/ e https://www.rust-lang.org/tools/install . Não é necessário instalar Python, CUDA, SQLite ou bibliotecas de IA para esta fase.
+
+## Clonagem e instalação (PowerShell)
+
+```powershell
+# Substitua pelo endereço do seu repositório conectado ao Lovable.
+git clone <URL_DO_SEU_REPOSITORIO> nexa-ai-player
+Set-Location nexa-ai-player
+bun install
+rustup default stable-x86_64-pc-windows-msvc
+```
+
+Antes de compilar, aplique `docs/gitignore-local.txt` ao .gitignore do checkout local. Esse arquivo é protegido pela plataforma e não foi alterado daqui. Não versionar `target`, `dist-desktop`, `gen`, modelos, datasets ou ambientes virtuais.
+
+## Execução web
+
+```powershell
+bun run dev
+```
+
+Abra o endereço exibido. O ambiente Lovable usa a porta 8080. Nenhuma chamada Tauri ocorre no navegador. Os dados web ficam na origem do navegador.
+
+## Execução desktop
+
+```powershell
+bun run desktop:dev
+```
+
+Tauri inicia a entrada estática Vite em **127.0.0.1:1420**, compila Rust e abre a janela Nexa AI Player. Não iniciar `desktop:web` simultaneamente: a porta é exclusiva. `desktop:web` sozinho é útil para testar a interface estática no navegador, mas não oferece IPC.
+
+O desktop reutiliza as oito rotas TanStack e os componentes existentes. Não executa o servidor Cloudflare, não depende de publicação e não usa Electron.
+
+## Testes e compilação
+
+```powershell
+powershell -NoProfile -File .\scripts\windows-check.ps1
+bun run desktop:frontend    # somente arquivos estáticos
+bun run desktop:dev         # validação manual da janela
+powershell -NoProfile -File .\scripts\windows-build.ps1
+```
+
+Scripts disponíveis: desktop:web, desktop:frontend, desktop:preview, desktop:dev, desktop:build, desktop:check e desktop:test:rust. O script Windows aborta quando um comando falha; teste Rust limitado a 2 jobs para o hardware de referência.
+
+## Artefatos após compilação bem-sucedida
+
+- Executável: `src-tauri\target\release\nexa-ai-player.exe`.
+- Instalador NSIS: `src-tauri\target\release\bundle\nsis\*.exe`.
+- Interface embutida: `dist-desktop\index.html` e assets locais.
+
+Não há executável ou instalador entregue nesta fase do ambiente Lovable. A assinatura de código não está configurada; Windows pode apresentar aviso de editor desconhecido. Não desative SmartScreen nem outras proteções para testar. Distribuição assinada exige certificado do proprietário.
+
+## Diretórios e dados
+
+Rust obtém `app_local_data_dir`, `app_log_dir` e `app_cache_dir` do Tauri. Em Windows, os dados normalmente ficam no perfil do usuário sob `%LOCALAPPDATA%\app.nexa.player`; use o caminho **efetivamente mostrado no diagnóstico**, não presuma o caminho exato.
+
+Subdiretórios: configurations, models, datasets, training-sessions, simulation-results; logs/cache usam os caminhos apropriados retornados pelo sistema. `configurations/records.json` armazena apenas as cinco chaves permitidas (performance, preferences, agents, models, scenarios). `window.json` armazena a preferência opcional de geometria. Não há SQLite.
+
+Os registros web não são copiados silenciosamente para o desktop. Modelos podem ser exportados/importados como metadados JSON; não existe migração automática geral.
+
+## Checklist de homologação local
+
+- Abrir as oito páginas; cadastrar, salvar e reabrir agente/modelo/cenário.
+- Confirmar a versão 0.2.0, OS/build obtido do registro Windows, arquitetura, PID próprio e diretórios no diagnóstico.
+- Confirmar falhas de leitura/gravação visíveis, sem fallback silencioso para navegador.
+- Minimizar/maximizar/restaurar pela barra de título Windows; redimensionar e fechar.
+- Ativar “Lembrar tamanho e posição”; fechar e reabrir; desconectar monitor e testar recuperação da janela.
+- Testar DPI 100%, 125% e 150%, e diferentes monitores/resoluções.
+- Fechar durante gravação e confirmar logs de startup/close_requested/shutdown; nenhum filho Python deve existir.
+- Compilar NSIS, instalar como usuário atual e executar sem administrador.
+- Validar CSP, carregamento offline, vídeos e exportações dentro do WebView2.
+- Reabrir com agentes em IDLE; execução segue bloqueada pois simulador está ausente.
+
+## Solução de problemas
+
+| Problema | Ação |
+|---|---|
+| `link.exe`/SDK ausente | Instalar workload C++ e reiniciar o terminal |
+| WebView2 ausente | Instalar o runtime oficial da Microsoft |
+| Porta 1420 ocupada | Encerrar apenas a própria sessão desktop:web anterior, não processos de terceiros |
+| Janela vazia | Verificar dist-desktop/index.html e executar desktop:frontend; não apontar para dist/client |
+| IPC indisponível no navegador | Comportamento esperado; usar desktop:dev |
+| Erro de arquivo JSON | Fazer backup e corrigir o arquivo identificado no diretório do app; conteúdo inválido não é sobrescrito |
+| Diretório sem acesso | Verificar permissões do perfil; não executar como administrador como solução genérica |
+| Build lento/alta RAM | `CARGO_BUILD_JOBS=2` no ambiente PowerShell: `$env:CARGO_BUILD_JOBS="2"` |
+
+## Segurança
+
+Janela main local, sem origens remotas autorizadas. Cinco comandos próprios allowlisted; somente eventos listen/unlisten de core. Sem shell, fs genérico, injeção de DLL, acesso à memória alheia ou execução de processos. Rust rejeita chaves/caminhos arbitrários e links/reparse points nos arquivos próprios. A autorização de captura continua sem serviço nativo; autonomia segue exclusiva ao simulador próprio não implementado.

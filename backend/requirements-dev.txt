@@ -1,0 +1,5 @@
+# Optional local Python 3.11 setup, not installed by the web project.
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+pydantic>=2.9,<3
+pytest>=8,<10

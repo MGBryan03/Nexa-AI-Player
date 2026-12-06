@@ -1,0 +1,44 @@
+# Suggested additions for local Windows checkout (platform-managed .gitignore cannot be edited here)
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+src-tauri/target/
+src-tauri/gen/
+*.sqlite
+*.sqlite3
+*.db
+*.onnx
+*.pt
+*.pth
+*.safetensors
+datasets/*
+!datasets/README.md
+models/*
+!models/README.md
+.env
+.env.*
+!.env.example
+dist-desktop/
+
+# Temporary output and nested build directories
+target/
+build/
+tmp/
+temp/
+*.tmp
+*.temp
+*.tsbuildinfo
+
+# Additional heavy datasets and model formats
+*.h5
+*.hdf5
+*.ckpt
+*.bin
+datasets/**
+!datasets/**/
+!datasets/**/README.md
+models/**
+!models/**/
+!models/**/README.md

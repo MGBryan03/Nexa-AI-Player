@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-desktop-services"
+description = "Read own application diagnostics and access fixed application-owned JSON records only."
+commands.allow = ["desktop_diagnostics", "storage_read_all", "storage_write", "set_window_preferences", "window_action"]

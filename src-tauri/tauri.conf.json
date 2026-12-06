@@ -1,0 +1,27 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Nexa AI Player",
+  "version": "0.2.0",
+  "identifier": "app.nexa.player",
+  "build": {
+    "beforeDevCommand": "bun run desktop:web",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "bun run desktop:frontend",
+    "frontendDist": "../dist-desktop"
+  },
+  "app": {
+    "windows": [{ "label": "main", "title": "Nexa AI Player", "width": 1440, "height": 900, "minWidth": 900, "minHeight": 650, "resizable": true, "maximizable": true, "minimizable": true, "decorations": true, "center": true, "backgroundColor": "#0a1015" }],
+    "security": {
+      "capabilities": ["main-minimal"],
+      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost; script-src 'self'; object-src 'none'; base-uri 'self'; frame-src 'none'",
+      "devCsp": "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost http://127.0.0.1:1420 ws://127.0.0.1:1420; script-src 'self'; object-src 'none'; base-uri 'self'; frame-src 'none'"
+    }
+  },
+  "bundle": {
+    "active": true, "targets": ["nsis"],
+    "shortDescription": "Central local de agentes e diagnóstico desktop",
+    "longDescription": "Nexa AI Player: configuração local, diagnóstico nativo e preparação para simulação própria.",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"],
+    "windows": { "nsis": { "installMode": "currentUser", "languages": ["PortugueseBR"], "displayLanguageSelector": false }, "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true } }
+  }
+}

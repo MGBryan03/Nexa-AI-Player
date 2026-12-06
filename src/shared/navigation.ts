@@ -1,0 +1,72 @@
+import {
+  LayoutDashboard,
+  ScanLine,
+  ScanEye,
+  Bot,
+  FlaskConical,
+  Boxes,
+  Activity,
+  Settings2,
+} from "lucide-react";
+export const navigation = [
+  {
+    to: "/",
+    label: "Dashboard",
+    icon: LayoutDashboard,
+    description: "Visão geral da operação e dos recursos do sistema.",
+  },
+  {
+    to: "/capture",
+    label: "Central de captura",
+    icon: ScanLine,
+    description: "Fontes visuais e parâmetros de aquisição de frames.",
+  },
+  {
+    to: "/vision",
+    label: "Visão computacional",
+    icon: ScanEye,
+    description: "Detecções, modelos de visão e processamento de imagens.",
+  },
+  {
+    to: "/agents",
+    label: "Central de agentes",
+    icon: Bot,
+    description: "Agentes, estratégias e segurança operacional.",
+  },
+  {
+    to: "/training",
+    label: "Ambiente de treinamento",
+    icon: FlaskConical,
+    description: "Cenários, recompensas e sessões de aprendizado.",
+  },
+  {
+    to: "/models",
+    label: "Gerenciamento de modelos",
+    icon: Boxes,
+    description: "Registro local e versionamento de modelos de inteligência artificial.",
+  },
+  {
+    to: "/monitoring",
+    label: "Monitoramento",
+    icon: Activity,
+    description: "Eventos da interface e diagnóstico dos serviços locais.",
+  },
+  {
+    to: "/settings",
+    label: "Configurações",
+    icon: Settings2,
+    description: "Preferências locais, desempenho e segurança operacional.",
+  },
+] as const;
+export function pageHead(title: string, description: string) {
+  return {
+    meta: [
+      { title: `${title} | Nexa AI Player` },
+      { name: "description", content: description },
+      { property: "og:title", content: `${title} | Nexa AI Player` },
+      { property: "og:description", content: description },
+      { property: "og:type", content: "website" },
+      { name: "twitter:card", content: "summary_large_image" },
+    ],
+  };
+}

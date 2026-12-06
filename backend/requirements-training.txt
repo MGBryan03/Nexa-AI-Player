@@ -1,0 +1,1 @@
+# Intentionally empty in Phase 01.1. PyTorch, Gymnasium and Stable-Baselines3 are future optional dependencies.

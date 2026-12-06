@@ -1,0 +1,149 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod storage;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{sync::Mutex, time::Instant};
+use tauri::{Manager, State};
+use storage::{DiskStorage, NativeError, NativeResult, WindowPreferences};
+
+struct Runtime { disk: Mutex<DiskStorage>, started: Instant, stopping: Mutex<bool> }
+#[derive(Serialize)] struct Ack { ok: bool }
+fn lock_error() -> NativeError { NativeError::io("Estado do aplicativo indisponível.") }
+fn check_main(window: &tauri::WebviewWindow) -> NativeResult<()> {
+    if window.label() != "main" { return Err(NativeError::invalid("Comando permitido somente na janela principal.")); }
+    Ok(())
+}
+fn ready(runtime: &Runtime) -> NativeResult<()> {
+    if *runtime.stopping.lock().map_err(|_| lock_error())? { return Err(NativeError { code: storage::ErrorCode::ShuttingDown, message: "Aplicação em encerramento.".into() }); }
+    Ok(())
+}
+fn os_version() -> Option<String> {
+    #[cfg(windows)] {
+        use winreg::{enums::{HKEY_LOCAL_MACHINE, KEY_READ}, RegKey};
+        let key = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", KEY_READ).ok()?;
+        let build: String = key.get_value("CurrentBuildNumber").ok()?;
+        let display: String = key.get_value("DisplayVersion").unwrap_or_default();
+        let revision: u32 = key.get_value("UBR").ok()?;
+        Some(format!("{} · build {}.{}", display, build, revision))
+    }
+    #[cfg(not(windows))] { None }
+}
+#[tauri::command]
+fn desktop_diagnostics(window: tauri::WebviewWindow, app: tauri::AppHandle, runtime: State<'_, Runtime>) -> NativeResult<Value> {
+    check_main(&window)?; ready(&runtime)?;
+    let disk = runtime.disk.lock().map_err(|_| lock_error())?;
+    let p = disk.window_preferences()?;
+    let mut dirs = vec![("Configurações",disk.data.join("configurations")),("Logs",disk.log.clone()),("Cache",disk.cache.clone())];
+    for (name, folder) in [("Modelos","models"),("Datasets","datasets"),("Sessões de treinamento","training-sessions"),("Resultados de simulação","simulation-results")] { dirs.push((name,disk.data.join(folder))); }
+    let directories: Vec<Value> = dirs.iter().map(|(name,path)| json!({"name":name,"path":path.to_string_lossy(),"accessible": storage::reject_link(path).is_ok() && std::fs::read_dir(path).is_ok()})).collect();
+    let directories_ok = directories.iter().all(|d| d["accessible"] == true);
+    Ok(json!({
+        "version":app.package_info().version.to_string(), "environment":"tauri", "mode":if cfg!(debug_assertions) {"development"} else {"production"},
+        "os":std::env::consts::OS, "osVersion":os_version(), "architecture":std::env::consts::ARCH,
+        "dataDirectory":disk.data.to_string_lossy(), "process":{"pid":std::process::id(),"uptimeSeconds":runtime.started.elapsed().as_secs()}, "state":"ready",
+        "rememberWindow":p.remember, "directories":directories,
+        "services":{"diagnostics":true,"storage":true,"windowManagement":true,"nativeCapture":false,"hardwareMonitoring":false,"pythonBackend":false,"vision":false,"simulation":false,"agents":false},
+        "checks":[{"name":"Diretórios locais","ok":directories_ok,"detail":if directories_ok {"Diretórios acessíveis no perfil do usuário."} else {"Um ou mais diretórios não estão acessíveis."}},
+        {"name":"Registros JSON","ok":disk.read_all().is_ok(),"detail":"Leitura e validação dos registros próprios do aplicativo."},
+        {"name":"Processo próprio","ok":true,"detail":"PID obtido do processo Nexa; nenhum processo filho iniciado."}]
+    }))
+}
+#[tauri::command]
+fn storage_read_all(window: tauri::WebviewWindow, runtime: State<'_, Runtime>) -> NativeResult<Value> {
+    check_main(&window)?; ready(&runtime)?; runtime.disk.lock().map_err(|_| lock_error())?.read_all()
+}
+#[tauri::command]
+fn storage_write(window: tauri::WebviewWindow, runtime: State<'_, Runtime>, key: String, value: Value) -> NativeResult<Ack> {
+    check_main(&window)?; ready(&runtime)?;
+    runtime.disk.lock().map_err(|_| lock_error())?.write(&key, value)?; Ok(Ack{ok:true})
+}
+#[tauri::command]
+fn set_window_preferences(window: tauri::WebviewWindow, runtime: State<'_, Runtime>, remember: bool) -> NativeResult<Ack> {
+    check_main(&window)?; ready(&runtime)?;
+    let disk = runtime.disk.lock().map_err(|_| lock_error())?;
+    let mut p = disk.window_preferences()?; p.remember = remember; disk.save_window(&p)?; Ok(Ack{ok:true})
+}
+fn save_geometry(window: &tauri::Window, runtime: &Runtime) -> NativeResult<()> {
+    let disk = runtime.disk.lock().map_err(|_| lock_error())?;
+    let mut p = disk.window_preferences()?;
+    if !p.remember || window.is_maximized().unwrap_or(false) || window.is_minimized().unwrap_or(false) { return Ok(()); }
+    let scale = window.scale_factor().map_err(|_| NativeError::io("Escala DPI indisponível."))?;
+    let size = window.inner_size().map_err(|_| NativeError::io("Tamanho da janela indisponível."))?.to_logical::<f64>(scale);
+    let position = window.outer_position().map_err(|_| NativeError::io("Posição da janela indisponível."))?;
+    p.width = Some(size.width.max(900.0)); p.height = Some(size.height.max(650.0)); p.x = Some(position.x); p.y = Some(position.y);
+    disk.save_window(&p)
+}
+#[tauri::command]
+fn window_action(window: tauri::WebviewWindow, runtime: State<'_, Runtime>, action: String) -> NativeResult<Ack> {
+    check_main(&window)?; ready(&runtime)?;
+    let result = match action.as_str() {
+        "minimize" => window.minimize(), "maximize" => window.maximize(), "restore" => window.unmaximize().and_then(|_| window.unminimize()),
+        "close" => {
+            let disk = runtime.disk.lock().map_err(|_| lock_error())?;
+            let mut preferences = disk.window_preferences()?;
+            if preferences.remember && !window.is_maximized().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
+                let scale = window.scale_factor().map_err(|_| NativeError::io("Escala DPI indisponível."))?;
+                let size = window.inner_size().map_err(|_| NativeError::io("Tamanho da janela indisponível."))?.to_logical::<f64>(scale);
+                let position = window.outer_position().map_err(|_| NativeError::io("Posição da janela indisponível."))?;
+                preferences.width = Some(size.width.max(900.0)); preferences.height = Some(size.height.max(650.0));
+                preferences.x = Some(position.x); preferences.y = Some(position.y);
+                disk.save_window(&preferences)?;
+            }
+            disk.event("close_requested")?;
+            drop(disk);
+            // Destroy after frontend has drained acknowledged writes, bypassing its close-request listener.
+            window.destroy()
+        },
+        _ => return Err(NativeError::invalid("Ação de janela não permitida.")),
+    };
+    result.map_err(|_| NativeError::io("Não foi possível alterar a janela principal."))?;
+    Ok(Ack{ok:true})
+}
+fn restore_geometry(window: &tauri::WebviewWindow, p: &WindowPreferences) -> Result<(), Box<dyn std::error::Error>> {
+    if !p.remember { return Ok(()); }
+    if let (Some(w),Some(h)) = (p.width,p.height) {
+        let monitor = window.current_monitor()?.or(window.primary_monitor()?);
+        let (max_w,max_h) = monitor.map(|m| (m.size().width as f64 / m.scale_factor(),m.size().height as f64 / m.scale_factor())).unwrap_or((1440.0,900.0));
+        window.set_size(tauri::LogicalSize::new(w.min(max_w).max(900.0),h.min(max_h).max(650.0)))?;
+    }
+    if let (Some(x),Some(y)) = (p.x,p.y) {
+        // Recover off-screen windows after a monitor is disconnected.
+        let visible = window.available_monitors()?.iter().any(|m| { let pos=m.position(); let size=m.size(); (x as i64) >= pos.x as i64 && (y as i64) >= pos.y as i64 && (x as i64)+100 < pos.x as i64 + size.width as i64 && (y as i64)+100 < pos.y as i64 + size.height as i64 });
+        if visible { window.set_position(tauri::PhysicalPosition::new(x,y))?; } else { window.center()?; }
+    }
+    Ok(())
+}
+fn main() {
+    let app = tauri::Builder::default()
+        .setup(|app| {
+            let disk = DiskStorage::initialize(app.path().app_local_data_dir()?, app.path().app_log_dir()?, app.path().app_cache_dir()?).map_err(|e| std::io::Error::other(e.message))?;
+            let preferences = disk.window_preferences().map_err(|e| std::io::Error::other(e.message))?;
+            // Invalid records abort startup without overwriting user files.
+            disk.read_all().map_err(|e| std::io::Error::other(e.message))?;
+            if let Some(window) = app.get_webview_window("main") { restore_geometry(&window,&preferences)?; }
+            app.manage(Runtime { disk:Mutex::new(disk),started:Instant::now(),stopping:Mutex::new(false) });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action])
+        .on_window_event(|window,event| {
+            if window.label() != "main" { return; }
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
+                if let Some(runtime) = window.app_handle().try_state::<Runtime>() {
+                    if let Err(error) = save_geometry(window,&runtime) { eprintln!("{}",error.message); }
+                }
+            }
+        })
+        .build(tauri::generate_context!());
+    match app {
+        Ok(app) => app.run(|app,event| {
+            if matches!(event,tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
+                if let Some(runtime) = app.try_state::<Runtime>() {
+                    if let Ok(mut stopping) = runtime.stopping.lock() {
+                        if !*stopping { *stopping=true; if let Ok(disk) = runtime.disk.lock() { if let Err(e)=disk.event("shutdown") { eprintln!("{}",e.message); } } }
+                    }
+                }
+            }
+        }),
+        Err(error) => { eprintln!("Falha de inicialização do Nexa AI Player: {error}"); std::process::exit(1); }
+    }
+}
