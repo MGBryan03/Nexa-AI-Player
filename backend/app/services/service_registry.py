@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+﻿from datetime import datetime, timezone
 from app.core.config import settings
 from app.core.logger import log_event
 from app.schemas.system import ServiceInfo, ServiceStatus, ServicesSummaryResponse
@@ -12,23 +12,23 @@ class ServiceRegistry:
         now = datetime.now(timezone.utc)
         # Tuple: (name, display_name, implemented, flag_enabled, phase_target, details)
         definitions: list[tuple[str, str, bool, bool, str, str]] = [
-            ("backend", "Núcleo Backend FastAPI", True, True, "Fase 03", "Servidor local ASGI inicializando"),
+            ("backend", "NÃºcleo Backend FastAPI", True, True, "Fase 03", "Servidor local ASGI inicializando"),
             (
                 "hardware_monitoring",
                 "Monitoramento de Hardware",
                 True,
                 settings.enable_hardware_monitoring,
                 "Fase 03",
-                "Coleta periódica de CPU, RAM, SO e Processo via psutil",
+                "Coleta periÃ³dica de CPU, RAM, SO e Processo via psutil",
             ),
-            ("visual_capture", "Captura Visual", False, settings.enable_visual_capture, "Fase 07", "Captura de janela/tela ainda não implementada"),
-            ("computer_vision", "Visão Computacional", False, settings.enable_computer_vision, "Fase 11", "Pipeline OpenCV/YOLO ainda não implementado"),
-            ("simulation", "Simulador Estratégico", False, settings.enable_simulation, "Fase 17", "Ambiente de simulação ainda não implementado"),
-            ("training", "Motor de Treinamento", False, settings.enable_training, "Fase 23", "Treinamento local ainda não implementado"),
-            ("agents", "Agentes Inteligentes", False, settings.enable_agents, "Fase 25", "Orquestração de agentes ainda não implementado"),
-            ("models_manager", "Gerenciamento de Modelos", False, settings.enable_models_manager, "Fase 24", "Registro local de pesos ainda não implementado"),
-            ("database", "Banco de Dados Local", False, settings.enable_database, "Fase 04", "Persistência SQLite operacional planejada para Fase 04"),
-            ("telemetry", "Telemetria Estruturada", False, settings.enable_telemetry, "Fase 06", "Histórico contínuo de telemetria planejado para Fase 06"),
+            ("visual_capture", "Captura Visual", False, settings.enable_visual_capture, "Fase 07", "Captura de janela/tela ainda nÃ£o implementada"),
+            ("computer_vision", "VisÃ£o Computacional", False, settings.enable_computer_vision, "Fase 11", "Pipeline OpenCV/YOLO ainda nÃ£o implementado"),
+            ("simulation", "Simulador EstratÃ©gico", False, settings.enable_simulation, "Fase 17", "Ambiente de simulaÃ§Ã£o ainda nÃ£o implementado"),
+            ("training", "Motor de Treinamento", False, settings.enable_training, "Fase 23", "Treinamento local ainda nÃ£o implementado"),
+            ("agents", "Agentes Inteligentes", False, settings.enable_agents, "Fase 25", "OrquestraÃ§Ã£o de agentes ainda nÃ£o implementado"),
+            ("models_manager", "Gerenciamento de Modelos", False, settings.enable_models_manager, "Fase 24", "Registro local de pesos ainda nÃ£o implementado"),
+            ("database", "Banco de Dados Local", False, settings.enable_database, "Fase 04", "PersistÃªncia SQLite operacional planejada para Fase 04"),
+            ("telemetry", "Telemetria Estruturada", False, settings.enable_telemetry, "Fase 06", "HistÃ³rico contÃ­nuo de telemetria planejado para Fase 06"),
         ]
 
         self._services = {}
@@ -38,14 +38,14 @@ class ServiceRegistry:
                 initial_status = ServiceStatus.NOT_IMPLEMENTED
                 effective_enabled = False
                 effective_details = (
-                    f"{details} (flag ativa, aguardando implementação na {phase})"
+                    f"{details} (flag ativa, aguardando implementaÃ§Ã£o na {phase})"
                     if flag_enabled
                     else details
                 )
             elif not flag_enabled:
                 initial_status = ServiceStatus.DISABLED
                 effective_enabled = False
-                effective_details = "Serviço desabilitado via configuração"
+                effective_details = "ServiÃ§o desabilitado via configuraÃ§Ã£o"
             else:
                 initial_status = ServiceStatus.INITIALIZING
                 effective_enabled = True
@@ -64,11 +64,11 @@ class ServiceRegistry:
 
     def set_status(self, name: str, status: ServiceStatus, details: str | None = None) -> ServiceInfo:
         if name not in self._services:
-            raise KeyError(f"Serviço desconhecido: {name}")
+            raise KeyError(f"ServiÃ§o desconhecido: {name}")
 
         current = self._services[name]
         if not current.implemented and status not in {ServiceStatus.NOT_IMPLEMENTED, ServiceStatus.DISABLED}:
-            raise ValueError(f"Serviço '{name}' não está implementado e não pode assumir estado '{status.value}'.")
+            raise ValueError(f"ServiÃ§o '{name}' nÃ£o estÃ¡ implementado e nÃ£o pode assumir estado '{status.value}'.")
 
         if current.status == status and (details is None or current.details == details):
             return current
@@ -85,7 +85,7 @@ class ServiceRegistry:
             "INFO",
             "service_registry",
             "service_status_changed",
-            f"Serviço '{name}' atualizado para {status.value}",
+            f"ServiÃ§o '{name}' atualizado para {status.value}",
             data={"service": name, "status": status.value},
         )
         return updated

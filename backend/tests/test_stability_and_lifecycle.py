@@ -1,4 +1,4 @@
-import json
+﻿import json
 import logging
 import time
 from pathlib import Path
@@ -58,7 +58,7 @@ def test_graceful_shutdown_endpoint_triggers_asgi_exit_and_lifespan(monkeypatch,
         time.sleep(0.2)
         assert dummy_server.should_exit is True
 
-    # Após saída do TestClient (lifespan finally), sampler encerrado e handlers de log fechados
+    # ApÃ³s saÃ­da do TestClient (lifespan finally), sampler encerrado e handlers de log fechados
     assert hardware_monitor.is_sampler_running is False
     logger = logging.getLogger("nexa.backend")
     assert len(logger.handlers) == 0
@@ -67,13 +67,13 @@ def test_structured_jsonl_logging_with_unicode(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "log_to_file", True)
     monkeypatch.setattr(settings, "logs_dir", tmp_path)
     configure_logging()
-    log_event("INFO", "test", "unicode_check", "Inicialização concluída com acentuação: çãõéíóú!")
+    log_event("INFO", "test", "unicode_check", "InicializaÃ§Ã£o concluÃ­da com acentuaÃ§Ã£o: Ã§Ã£ÃµÃ©Ã­Ã³Ãº!")
     shutdown_logging()
 
     log_file = Path(tmp_path) / "backend.jsonl"
     assert log_file.exists()
     lines = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert any("acentuação: çãõéíóú!" in entry["message"] for entry in lines)
+    assert any("acentuaÃ§Ã£o: Ã§Ã£ÃµÃ©Ã­Ã³Ãº!" in entry["message"] for entry in lines)
 
 
 def test_log_rotation_creates_backup_files(monkeypatch, tmp_path):
@@ -85,7 +85,7 @@ def test_log_rotation_creates_backup_files(monkeypatch, tmp_path):
     shutdown_logging()
     configure_logging()
     for idx in range(70):
-        log_event("INFO", "rotation_test", "entry", f"Log estruturado #{idx} - preenchimento para rotação")
+        log_event("INFO", "rotation_test", "entry", f"Log estruturado #{idx} - preenchimento para rotaÃ§Ã£o")
     shutdown_logging()
 
     files = list(Path(tmp_path).glob("backend.jsonl*"))
@@ -111,7 +111,7 @@ def test_monitor_recovers_after_transient_collection_failure(monkeypatch, auth_h
     def flaky_read(sequence: int):
         if sequence == 2 and state["fail"]:
             state["fail"] = False
-            raise RuntimeError("Falha transitória simulada")
+            raise RuntimeError("Falha transitÃ³ria simulada")
         return original_read(sequence)
 
     monkeypatch.setattr(hardware_monitor, "_read_raw_sample", flaky_read)
@@ -131,7 +131,7 @@ def test_heartbeat_endpoint_and_ws_json_ping_pong(auth_headers):
         assert hb.status_code == 200
         hb_data = hb.json()
         assert hb_data["status"] == "alive"
-        assert hb_data["protocol_version"] == "0.4.2"
+        assert hb_data["protocol_version"] == "0.5.0"
         assert hb_data["instance_id"] == hardware_monitor.instance_id
 
         with client.websocket_connect("/api/v1/ws/telemetry", headers=auth_headers) as ws:
@@ -144,3 +144,4 @@ def test_heartbeat_endpoint_and_ws_json_ping_pong(auth_headers):
             assert pong["type"] == "pong"
             assert pong["id"] == "hb-42"
             assert pong["instance_id"] == hardware_monitor.instance_id
+

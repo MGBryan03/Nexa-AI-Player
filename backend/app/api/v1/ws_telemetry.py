@@ -1,8 +1,8 @@
-import json
-import asyncio
+﻿import asyncio
 from collections import deque
 import contextlib
 from datetime import datetime, timezone
+import json
 import os
 import time
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
@@ -107,6 +107,7 @@ async def telemetry_stream(websocket: WebSocket) -> None:
     try:
         while not stop_event.is_set():
             metrics = await hardware_monitor.get_system_metrics()
+            adv_metrics = await hardware_monitor.get_hardware_metrics()
             services = service_registry.get_summary()
 
             envelope = {
@@ -117,6 +118,7 @@ async def telemetry_stream(websocket: WebSocket) -> None:
                 "pid": os.getpid(),
                 "protocol_version": settings.protocol_version,
                 "metrics": metrics.model_dump(mode="json"),
+                "hardware": adv_metrics.model_dump(mode="json"),
                 "services": services.model_dump(mode="json"),
             }
             await asyncio.wait_for(websocket.send_json(envelope), timeout=SEND_TIMEOUT_SECONDS)

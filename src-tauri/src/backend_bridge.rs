@@ -1,4 +1,4 @@
-use futures_util::{SinkExt, StreamExt};
+﻿use futures_util::{SinkExt, StreamExt};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,8 +29,8 @@ use tokio_tungstenite::{
 
 pub const BACKEND_HOST: &str = "127.0.0.1";
 pub const BACKEND_PORT: u16 = 8765;
-pub const EXPECTED_BACKEND_VERSION: &str = "0.4.2";
-pub const EXPECTED_PROTOCOL_VERSION: &str = "0.4.2";
+pub const EXPECTED_BACKEND_VERSION: &str = "0.5.0";
+pub const EXPECTED_PROTOCOL_VERSION: &str = "0.5.0";
 pub const MAX_LOG_ENTRIES: usize = 500;
 pub const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 
@@ -235,14 +235,14 @@ pub fn parse_and_validate_telemetry_packet(
     expected_pid: Option<u32>,
 ) -> Result<TelemetryPacket, String> {
     let packet: TelemetryPacket = serde_json::from_str(raw_text)
-        .map_err(|e| format!("Contrato TelemetryPacket inválido: {e}"))?;
+        .map_err(|e| format!("Contrato TelemetryPacket invÃ¡lido: {e}"))?;
 
     if packet.packet_type != "telemetry" {
         return Err(format!("Tipo de pacote inesperado: {}", packet.packet_type));
     }
     if packet.protocol_version.trim() != EXPECTED_PROTOCOL_VERSION {
         return Err(format!(
-            "Protocolo incompatível no telemetria: esperado {}, recebido {}",
+            "Protocolo incompatÃ­vel no telemetria: esperado {}, recebido {}",
             EXPECTED_PROTOCOL_VERSION, packet.protocol_version
         ));
     }
@@ -268,7 +268,7 @@ pub fn parse_and_validate_heartbeat(
     expected_instance_id: &str,
 ) -> Result<HeartbeatResponse, String> {
     let hb: HeartbeatResponse = serde_json::from_str(raw_text)
-        .map_err(|e| format!("Contrato HeartbeatResponse inválido: {e}"))?;
+        .map_err(|e| format!("Contrato HeartbeatResponse invÃ¡lido: {e}"))?;
 
     if hb.instance_id != expected_instance_id {
         return Err(format!(
@@ -279,7 +279,7 @@ pub fn parse_and_validate_heartbeat(
     if let Some(ref proto) = hb.protocol_version {
         if !proto.is_empty() && proto.trim() != EXPECTED_PROTOCOL_VERSION {
             return Err(format!(
-                "Protocolo incompatível no pong: esperado {}, recebido {}",
+                "Protocolo incompatÃ­vel no pong: esperado {}, recebido {}",
                 EXPECTED_PROTOCOL_VERSION, proto
             ));
         }
@@ -357,9 +357,9 @@ pub fn validate_backend_version(version: &str) -> Result<(), BackendDiagnosticIs
         return Err(BackendDiagnosticIssue {
             code: "VERSION_MISMATCH".into(),
             severity: "error".into(),
-            title: "Versão incompatível do backend".into(),
+            title: "VersÃ£o incompatÃ­vel do backend".into(),
             detail: format!(
-                "Esperada versão {}, mas o backend respondeu {}.",
+                "Esperada versÃ£o {}, mas o backend respondeu {}.",
                 EXPECTED_BACKEND_VERSION, version
             ),
             action_hint: "Atualize o ambiente Python com 'bun run backend:setup'.".into(),
@@ -404,8 +404,8 @@ pub fn resolve_backend_paths() -> Result<(PathBuf, PathBuf), BackendDiagnosticIs
     Err(BackendDiagnosticIssue {
         code: "PYTHON_MISSING".into(),
         severity: "error".into(),
-        title: "Interpretador Python 3.11 não encontrado".into(),
-        detail: "O ambiente virtual 'backend/.venv' ou 'backend/run.py' não foi localizado.".into(),
+        title: "Interpretador Python 3.11 nÃ£o encontrado".into(),
+        detail: "O ambiente virtual 'backend/.venv' ou 'backend/run.py' nÃ£o foi localizado.".into(),
         action_hint: "Execute 'bun run backend:setup' na raiz do projeto para preparar o ambiente Python.".into(),
     })
 }
@@ -805,7 +805,7 @@ impl BackendBridge {
             "rust.orchestrator",
             "INFO",
             &format!(
-                "Iniciando sessão #{session_id} do backend Python local em {}:{}...",
+                "Iniciando sessÃ£o #{session_id} do backend Python local em {}:{}...",
                 BACKEND_HOST, self.port
             ),
         );
@@ -847,8 +847,8 @@ impl BackendBridge {
                     code: "SPAWN_FAILED".into(),
                     severity: "error".into(),
                     title: "Falha ao iniciar processo Python".into(),
-                    detail: format!("Não foi possível executar '{}': {}", python_exe.display(), err),
-                    action_hint: "Verifique permissões e integridade do ambiente 'backend/.venv'.".into(),
+                    detail: format!("NÃ£o foi possÃ­vel executar '{}': {}", python_exe.display(), err),
+                    action_hint: "Verifique permissÃµes e integridade do ambiente 'backend/.venv'.".into(),
                 };
                 return Err(self.fail_and_cleanup_session(app, session_id, &token, issue).await);
             }
@@ -944,9 +944,9 @@ impl BackendBridge {
                 let issue = BackendDiagnosticIssue {
                     code: "BACKEND_EXITED_EARLY".into(),
                     severity: "error".into(),
-                    title: "Backend Python encerrou durante a inicialização".into(),
+                    title: "Backend Python encerrou durante a inicializaÃ§Ã£o".into(),
                     detail: "O processo filho terminou antes de responder ao healthcheck autenticado.".into(),
-                    action_hint: "Inspecione os logs 'python.stderr' na Central de Diagnóstico.".into(),
+                    action_hint: "Inspecione os logs 'python.stderr' na Central de DiagnÃ³stico.".into(),
                 };
                 return Err(self.fail_and_cleanup_session(app, session_id, &token, issue).await);
             }
@@ -964,9 +964,9 @@ impl BackendBridge {
                     let issue = BackendDiagnosticIssue {
                         code: "AUTH_REJECTED".into(),
                         severity: "error".into(),
-                        title: "Falha de autenticação local".into(),
-                        detail: "O servidor na porta 8765 rejeitou o token efêmero da sessão.".into(),
-                        action_hint: "Verifique se há outra instância ocupando a porta 8765.".into(),
+                        title: "Falha de autenticaÃ§Ã£o local".into(),
+                        detail: "O servidor na porta 8765 rejeitou o token efÃªmero da sessÃ£o.".into(),
+                        action_hint: "Verifique se hÃ¡ outra instÃ¢ncia ocupando a porta 8765.".into(),
                     };
                     return Err(self.fail_and_cleanup_session(app, session_id, &token, issue).await);
                 }
@@ -981,7 +981,7 @@ impl BackendBridge {
                                 let issue = BackendDiagnosticIssue {
                                     code: "PROTOCOL_MISMATCH".into(),
                                     severity: "error".into(),
-                                    title: "Versão de protocolo incompatível".into(),
+                                    title: "VersÃ£o de protocolo incompatÃ­vel".into(),
                                     detail: format!(
                                         "Protocolo esperado {}, recebido {}.",
                                         EXPECTED_PROTOCOL_VERSION, payload.protocol_version
@@ -995,12 +995,12 @@ impl BackendBridge {
                                     let issue = BackendDiagnosticIssue {
                                         code: "PID_MISMATCH".into(),
                                         severity: "error".into(),
-                                        title: "Divergência de PID do backend".into(),
+                                        title: "DivergÃªncia de PID do backend".into(),
                                         detail: format!(
                                             "Processo iniciado com PID {}, mas /health respondeu PID {}.",
                                             expected_pid, payload.pid
                                         ),
-                                        action_hint: "Encerre instâncias antigas e reinicie o backend.".into(),
+                                        action_hint: "Encerre instÃ¢ncias antigas e reinicie o backend.".into(),
                                     };
                                     return Err(self.fail_and_cleanup_session(app, session_id, &token, issue).await);
                                 }
@@ -1012,9 +1012,9 @@ impl BackendBridge {
                             let issue = BackendDiagnosticIssue {
                                 code: "INVALID_CONTRACT".into(),
                                 severity: "error".into(),
-                                title: "Contrato HealthResponse inválido".into(),
-                                detail: format!("Resposta incompatível de /api/v1/health: {parse_err}"),
-                                action_hint: "Verifique a integridade do código do backend Python.".into(),
+                                title: "Contrato HealthResponse invÃ¡lido".into(),
+                                detail: format!("Resposta incompatÃ­vel de /api/v1/health: {parse_err}"),
+                                action_hint: "Verifique a integridade do cÃ³digo do backend Python.".into(),
                             };
                             return Err(self.fail_and_cleanup_session(app, session_id, &token, issue).await);
                         }
@@ -1033,9 +1033,9 @@ impl BackendBridge {
                 let issue = BackendDiagnosticIssue {
                     code: "STARTUP_TIMEOUT".into(),
                     severity: "error".into(),
-                    title: "Tempo esgotado na inicialização do backend".into(),
+                    title: "Tempo esgotado na inicializaÃ§Ã£o do backend".into(),
                     detail: format!(
-                        "O backend Python não ficou saudável em {}:{} dentro de 12 segundos.",
+                        "O backend Python nÃ£o ficou saudÃ¡vel em {}:{} dentro de 12 segundos.",
                         BACKEND_HOST, self.port
                     ),
                     action_hint: "Verifique logs Python ou execute 'bun run backend:check'.".into(),
@@ -1117,9 +1117,9 @@ impl BackendBridge {
                 return BackendDiagnosticIssue {
                     code: "PORT_OCCUPIED".into(),
                     severity: "error".into(),
-                    title: "Instância externa detectada na porta 8765".into(),
+                    title: "InstÃ¢ncia externa detectada na porta 8765".into(),
                     detail: format!(
-                        "Outro processo ('{}' v{}) já está escutando em {}:{}.",
+                        "Outro processo ('{}' v{}) jÃ¡ estÃ¡ escutando em {}:{}.",
                         ident.name, ident.version, BACKEND_HOST, self.port
                     ),
                     action_hint: "Feche o processo externo na porta 8765 antes de iniciar o backend gerenciado.".into(),
@@ -1132,7 +1132,7 @@ impl BackendBridge {
             severity: "error".into(),
             title: "Porta local 8765 ocupada".into(),
             detail: format!(
-                "A porta {}:{} já está em uso por outro processo no sistema.",
+                "A porta {}:{} jÃ¡ estÃ¡ em uso por outro processo no sistema.",
                 BACKEND_HOST, self.port
             ),
             action_hint: "Libere a porta TCP 8765 e clique em Reiniciar.".into(),
@@ -1220,7 +1220,7 @@ impl BackendBridge {
                         Some(&token),
                         "rust.ws",
                         "INFO",
-                        &format!("Stream WebSocket da sessão #{session_id} estabelecido."),
+                        &format!("Stream WebSocket da sessÃ£o #{session_id} estabelecido."),
                     );
 
                     let (mut write, mut read) = ws_stream.split();
@@ -1254,7 +1254,7 @@ impl BackendBridge {
                                     disconnect_issue = Some(BackendDiagnosticIssue {
                                         code: "HEARTBEAT_TIMEOUT".into(),
                                         severity: "warning".into(),
-                                        title: "Backend não respondeu ao heartbeat".into(),
+                                        title: "Backend nÃ£o respondeu ao heartbeat".into(),
                                         detail: format!(
                                             "Nenhuma resposta PONG ou telemetria recebida em {}s.",
                                             self.timing.heartbeat_timeout.as_secs()
@@ -1299,9 +1299,9 @@ impl BackendBridge {
                                                         disconnect_issue = Some(BackendDiagnosticIssue {
                                                             code: "INSTANCE_MISMATCH".into(),
                                                             severity: "error".into(),
-                                                            title: "Resposta de heartbeat inválida".into(),
+                                                            title: "Resposta de heartbeat invÃ¡lida".into(),
                                                             detail: reason,
-                                                            action_hint: "Reinicie o backend para restaurar a identidade da sessão.".into(),
+                                                            action_hint: "Reinicie o backend para restaurar a identidade da sessÃ£o.".into(),
                                                         });
                                                         let _ = write.close().await;
                                                         break;
@@ -1351,8 +1351,8 @@ impl BackendBridge {
                                                     code: "INVALID_CONTRACT".into(),
                                                     severity: "error".into(),
                                                     title: "Mensagem WebSocket desconhecida".into(),
-                                                    detail: "Quadro recebido sem campo 'type' válido ('telemetry' ou 'pong').".into(),
-                                                    action_hint: "Verifique a versão do servidor backend.".into(),
+                                                    detail: "Quadro recebido sem campo 'type' vÃ¡lido ('telemetry' ou 'pong').".into(),
+                                                    action_hint: "Verifique a versÃ£o do servidor backend.".into(),
                                                 });
                                                 let _ = write.close().await;
                                                 break;
@@ -1384,9 +1384,9 @@ impl BackendBridge {
                         let issue = BackendDiagnosticIssue {
                             code: "AUTH_REJECTED".into(),
                             severity: "error".into(),
-                            title: "Autenticação WebSocket rejeitada".into(),
+                            title: "AutenticaÃ§Ã£o WebSocket rejeitada".into(),
                             detail: format!("Handshake recusado pelo servidor: {msg}"),
-                            action_hint: "Reinicie o backend para renovar o token efêmero da sessão.".into(),
+                            action_hint: "Reinicie o backend para renovar o token efÃªmero da sessÃ£o.".into(),
                         };
                         if let Some(tx) = initial_ready.take() { let _ = tx.send(Err(issue.clone())); } else { self.fail_and_cleanup_session(app.as_ref(), session_id, &token, issue).await; }
                         return;
@@ -1418,10 +1418,10 @@ impl BackendBridge {
                         severity: "error".into(),
                         title: "Falha persistente na telemetria WebSocket".into(),
                         detail: format!(
-                            "Não foi possível manter conexão estável após {} tentativas.",
+                            "NÃ£o foi possÃ­vel manter conexÃ£o estÃ¡vel apÃ³s {} tentativas.",
                             self.timing.max_reconnect_attempts
                         ),
-                        action_hint: "Clique em Reiniciar para reabrir a sessão do backend.".into(),
+                        action_hint: "Clique em Reiniciar para reabrir a sessÃ£o do backend.".into(),
                     };
                     guard.state = ConnectionState::Error;
                     guard.last_error = Some(issue);
@@ -1460,7 +1460,7 @@ impl BackendBridge {
                     Some(&token),
                     "rust.ws",
                     "ERROR",
-                    "Limite de tentativas de reconexão WebSocket atingido.",
+                    "Limite de tentativas de reconexÃ£o WebSocket atingido.",
                 );
                 break;
             }
@@ -1472,7 +1472,7 @@ impl BackendBridge {
                 "rust.ws",
                 "WARN",
                 &format!(
-                    "Reconectando telemetria da sessão #{session_id} (tentativa {}/{}) em {}ms...",
+                    "Reconectando telemetria da sessÃ£o #{session_id} (tentativa {}/{}) em {}ms...",
                     attempt_num, self.timing.max_reconnect_attempts, backoff_ms
                 ),
             );
@@ -1628,7 +1628,7 @@ mod tests {
 
     #[test]
     fn test_backend_version_validation() {
-        assert!(validate_backend_version("0.4.2").is_ok());
+        assert!(validate_backend_version("0.5.0").is_ok());
         let err = validate_backend_version("0.1.0").unwrap_err();
         assert_eq!(err.code, "VERSION_MISMATCH");
         assert!(err.is_permanent());
@@ -1642,7 +1642,7 @@ mod tests {
             "sequence": 7,
             "instance_id": "inst-abc",
             "pid": 1234,
-            "protocol_version": "0.4.2",
+            "protocol_version": "0.5.0",
             "metrics": {
                 "timestamp": "2026-01-01T00:00:00Z",
                 "cache": {},
@@ -1665,7 +1665,7 @@ mod tests {
             "status": "ok",
             "id": "hb-1-1",
             "instance_id": "inst-abc",
-            "protocol_version": "0.4.2",
+            "protocol_version": "0.5.0",
             "pid": 1234,
             "timestamp": "2026-01-01T00:00:00Z"
         })
@@ -1684,7 +1684,7 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = [0u8; 512];
                 let _ = stream.read(&mut buf).await;
-                let body = r#"{"name":"nexa-backend","version":"0.4.2","environment":"dev"}"#;
+                let body = r#"{"name":"nexa-backend","version":"0.5.0","environment":"dev"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -1757,3 +1757,4 @@ mod tests {
         let _ = server_task.await;
     }
 }
+

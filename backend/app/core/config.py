@@ -1,4 +1,4 @@
-from pathlib import Path
+﻿from pathlib import Path
 from typing import Literal
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -15,8 +15,8 @@ class Settings(BaseSettings):
 
     # Identificação
     app_name: str = Field(default="Nexa AI Player Backend", min_length=1)
-    app_version: str = Field(default="0.4.2", min_length=1)
-    protocol_version: str = Field(default="0.4.2", min_length=1)
+    app_version: str = Field(default="0.5.0", min_length=1)
+    protocol_version: str = Field(default="0.5.0", min_length=1)
     environment: Literal["development", "testing", "production"] = "development"
 
     # Rede e Servidor (Segurança: suporte oficial estritamente IPv4 loopback)
@@ -27,11 +27,12 @@ class Settings(BaseSettings):
     # Logs
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     log_to_file: bool = True
-    log_max_bytes: int = Field(default=5 * 1024 * 1024, ge=1024)  # 5 MB
+    log_max_bytes: int = Field(default=5 * 1024 * 1024, ge=1024)
     log_backup_count: int = Field(default=3, ge=1, le=10)
 
     # Monitoramento e Limites Operacionais
     monitoring_interval_seconds: float = Field(default=2.0, ge=0.2, le=60.0)
+    thermal_interval_seconds: float = Field(default=5.0, ge=1.0, le=60.0)
     stale_sample_multiplier: float = Field(default=2.5, ge=1.5, le=10.0)
     telemetry_ws_interval_seconds: float = Field(default=2.0, ge=0.5, le=10.0)
     max_cpu_percent_threshold: float = Field(default=85.0, gt=0.0, le=100.0)

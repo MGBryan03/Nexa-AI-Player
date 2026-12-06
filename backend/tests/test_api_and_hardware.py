@@ -1,4 +1,4 @@
-import threading
+﻿import threading
 import pytest
 from fastapi.testclient import TestClient
 from app.core.config import settings
@@ -27,14 +27,14 @@ def test_root_identity_and_health_contract(auth_headers):
         assert root.status_code == 200
         r_data = root.json()
         assert r_data["name"] == settings.app_name
-        assert r_data["version"] == "0.4.2"
+        assert r_data["version"] == "0.5.0"
 
         health = client.get("/api/v1/health", headers=auth_headers)
         assert health.status_code == 200
         h_data = health.json()
         assert h_data["status"] == "healthy"
-        assert h_data["version"] == "0.4.2"
-        assert h_data["protocol_version"] == "0.4.2"
+        assert h_data["version"] == "0.5.0"
+        assert h_data["protocol_version"] == "0.5.0"
         assert len(h_data["instance_id"]) >= 32
         assert h_data["pid"] >= 1
 
@@ -45,8 +45,8 @@ def test_system_info_and_metrics_contracts(auth_headers):
         assert info_res.status_code == 200
         info = info_res.json()
         assert info["processor"]["logical_cores"] >= 1
-        assert info["gpu"]["implemented"] is False
-        assert info["gpu"]["status"] == ServiceStatus.NOT_IMPLEMENTED.value
+        assert info["gpu"]["implemented"] is True
+        assert info["gpu"]["status"] in (ServiceStatus.AVAILABLE.value, ServiceStatus.DEGRADED.value)
 
         metrics_res = client.get("/api/v1/system/metrics", headers=auth_headers)
         assert metrics_res.status_code == 200
@@ -72,3 +72,4 @@ def test_services_registry_and_cpu_dedicated_thread(auth_headers):
 
         client.get("/api/v1/system/metrics", headers=auth_headers)
         assert hardware_monitor.worker_thread_id == worker_tid
+

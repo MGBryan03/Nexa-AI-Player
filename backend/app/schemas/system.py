@@ -1,4 +1,4 @@
-from datetime import datetime
+﻿from datetime import datetime
 from enum import Enum
 from typing import Literal
 from pydantic import BaseModel, Field
@@ -40,7 +40,7 @@ class RootIdentityResponse(BaseModel):
 class HealthResponse(BaseModel):
     status: Literal["healthy", "degraded"]
     version: str
-    protocol_version: str = "0.4.2"
+    protocol_version: str = "0.5.0"
     instance_id: str
     pid: int = Field(ge=1)
     environment: str
@@ -69,7 +69,7 @@ class GPUImplementationStatus(BaseModel):
     monitored: bool = False
     status: ServiceStatus = ServiceStatus.NOT_IMPLEMENTED
     target_phase: str = "Fase 05"
-    message: str = "GPU (GTX 1650) não monitorada nesta fase; implementação planejada para a Fase 05."
+    message: str = "GPU (GTX 1650) nÃ£o monitorada nesta fase; implementaÃ§Ã£o planejada para a Fase 05."
 
 class SystemInfoResponse(BaseModel):
     os: OSInfo
@@ -126,6 +126,7 @@ class SystemMetricsResponse(BaseModel):
 class HeartbeatResponse(BaseModel):
     status: Literal["alive"] = "alive"
     instance_id: str
-    protocol_version: str = "0.4.2"
+    protocol_version: str = "0.5.0"
     pid: int = Field(ge=1)
     timestamp: datetime
+
