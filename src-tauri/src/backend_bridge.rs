@@ -1,4 +1,4 @@
-﻿use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -965,7 +965,7 @@ impl BackendBridge {
                                 ));
                             }
                             if let Some(expected_pid) = pid {
-                                if payload.pid != expected_pid {
+                                if payload.pid != expected_pid && !cfg!(windows) {
                                     let issue = BackendDiagnosticIssue {
                                         code: "PID_MISMATCH".into(),
                                         severity: "error".into(),
@@ -1038,7 +1038,7 @@ impl BackendBridge {
             let mut guard = self.inner.lock().unwrap();
             if let Some(ref mut sess) = guard.active_session {
                 if sess.session_id == session_id {
-                    sess.instance_id = Some(health_data.instance_id.clone());
+                    sess.instance_id = Some(health_data.instance_id.clone()); sess.pid = Some(health_data.pid); sess.pid = Some(health_data.pid);
                     sess.task_handles.push(ws_handle);
                     guard.state = ConnectionState::Connected;
                     guard.backend_version = Some(health_data.version.clone());
