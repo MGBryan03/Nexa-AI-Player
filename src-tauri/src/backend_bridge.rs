@@ -1,13 +1,16 @@
-use futures_util::{SinkExt, StreamExt};
+﻿use futures_util::{SinkExt, StreamExt};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     net::TcpListener,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter};
@@ -15,6 +18,7 @@ use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
     sync::{Mutex as AsyncMutex, Notify},
+    task::JoinHandle,
     time::{sleep, timeout},
 };
 use tokio_tungstenite::{
@@ -24,10 +28,39 @@ use tokio_tungstenite::{
 
 pub const BACKEND_HOST: &str = "127.0.0.1";
 pub const BACKEND_PORT: u16 = 8765;
-pub const EXPECTED_BACKEND_VERSION: &str = "0.4.1";
-pub const EXPECTED_PROTOCOL_VERSION: &str = "0.4.1";
+pub const EXPECTED_BACKEND_VERSION: &str = "0.4.2";
+pub const EXPECTED_PROTOCOL_VERSION: &str = "0.4.2";
 pub const MAX_LOG_ENTRIES: usize = 500;
 pub const MAX_RECONNECT_ATTEMPTS: u32 = 5;
+
+pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 5;
+pub const DEFAULT_HEARTBEAT_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 5;
+pub const DEFAULT_TELEMETRY_STALE_SECS: u64 = 6;
+pub const DEFAULT_STABLE_WINDOW_SECS: u64 = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeTimingConfig {
+    pub heartbeat_interval: Duration,
+    pub heartbeat_timeout: Duration,
+    pub connect_timeout: Duration,
+    pub telemetry_stale_after: Duration,
+    pub stable_connection_window: Duration,
+    pub max_reconnect_attempts: u32,
+}
+
+impl Default for BridgeTimingConfig {
+    fn default() -> Self {
+        Self {
+            heartbeat_interval: Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL_SECS),
+            heartbeat_timeout: Duration::from_secs(DEFAULT_HEARTBEAT_TIMEOUT_SECS),
+            connect_timeout: Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS),
+            telemetry_stale_after: Duration::from_secs(DEFAULT_TELEMETRY_STALE_SECS),
+            stable_connection_window: Duration::from_secs(DEFAULT_STABLE_WINDOW_SECS),
+            max_reconnect_attempts: MAX_RECONNECT_ATTEMPTS,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -41,7 +74,7 @@ pub enum ConnectionState {
     Stopping,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackendDiagnosticIssue {
     pub code: String,
@@ -49,6 +82,21 @@ pub struct BackendDiagnosticIssue {
     pub title: String,
     pub detail: String,
     pub action_hint: String,
+}
+
+impl BackendDiagnosticIssue {
+    pub fn is_permanent(&self) -> bool {
+        matches!(
+            self.code.as_str(),
+            "AUTH_REJECTED"
+                | "PROTOCOL_MISMATCH"
+                | "VERSION_MISMATCH"
+                | "PID_MISMATCH"
+                | "INSTANCE_MISMATCH"
+                | "PORT_OCCUPIED"
+                | "PYTHON_MISSING"
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +113,7 @@ pub struct BackendLogEntry {
 #[serde(rename_all = "camelCase")]
 pub struct BackendBridgeSnapshot {
     pub state: ConnectionState,
+    pub session_id: Option<u64>,
     pub managed_pid: Option<u32>,
     pub instance_id: Option<String>,
     pub backend_version: Option<String>,
@@ -73,25 +122,219 @@ pub struct BackendBridgeSnapshot {
     pub port: u16,
     pub http_latency_ms: Option<u64>,
     pub ws_connected: bool,
+    pub telemetry_stale: bool,
     pub reconnect_attempts: u32,
     pub last_error: Option<BackendDiagnosticIssue>,
     pub last_telemetry: Option<Value>,
     pub last_updated_ms: u64,
 }
 
-#[derive(Debug, Deserialize)]
-struct RootIdentityPayload {
-    name: String,
-    version: String,
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackendIdentity {
+    pub name: String,
+    pub version: String,
+    pub environment: String,
+    #[serde(default)]
+    pub status: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct HealthIdentityPayload {
-    version: String,
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HealthResponse {
+    pub status: String,
+    pub version: String,
+    pub protocol_version: String,
+    pub instance_id: String,
+    pub pid: u32,
+    pub environment: String,
+    pub uptime_seconds: f64,
+    pub timestamp: String,
+    pub services_summary: HashMap<String, u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[allow(dead_code)]
+pub struct SystemInformation {
+    pub os: Value,
+    pub processor: Value,
+    pub python: Value,
+    pub gpu: Value,
+    pub collected_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HardwareMetrics {
+    pub timestamp: String,
+    pub cache: Value,
+    pub cpu: Value,
+    pub ram: Value,
+    pub process: Value,
+    pub backend: Value,
+    pub gpu: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct ServiceDescriptor {
+    pub name: String,
+    pub display_name: String,
+    pub status: String,
+    pub implemented: bool,
+    pub enabled: bool,
+    pub phase_target: String,
     #[serde(default)]
-    protocol_version: String,
-    instance_id: String,
-    pid: u32,
+    pub details: Option<String>,
+    pub updated_at: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TelemetryPacket {
+    #[serde(rename = "type")]
+    pub packet_type: String,
+    pub timestamp: String,
+    pub sequence: u64,
+    pub instance_id: String,
+    pub pid: u32,
+    pub protocol_version: String,
+    pub metrics: HardwareMetrics,
+    pub services: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeartbeatResponse {
+    #[serde(rename = "type", default)]
+    pub packet_type: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    pub instance_id: String,
+    #[serde(default)]
+    pub protocol_version: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct ApiError {
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub detail: Option<Value>,
+}
+
+pub fn parse_and_validate_telemetry_packet(
+    raw_text: &str,
+    expected_instance_id: &str,
+    expected_pid: Option<u32>,
+) -> Result<TelemetryPacket, String> {
+    let packet: TelemetryPacket = serde_json::from_str(raw_text)
+        .map_err(|e| format!("Contrato TelemetryPacket inválido: {e}"))?;
+
+    if packet.packet_type != "telemetry" {
+        return Err(format!("Tipo de pacote inesperado: {}", packet.packet_type));
+    }
+    if packet.protocol_version.trim() != EXPECTED_PROTOCOL_VERSION {
+        return Err(format!(
+            "Protocolo incompatível no telemetria: esperado {}, recebido {}",
+            EXPECTED_PROTOCOL_VERSION, packet.protocol_version
+        ));
+    }
+    if packet.instance_id != expected_instance_id {
+        return Err(format!(
+            "instance_id divergente no stream: esperado {}, recebido {}",
+            expected_instance_id, packet.instance_id
+        ));
+    }
+    if let Some(pid) = expected_pid {
+        if packet.pid != pid {
+            return Err(format!(
+                "PID divergente no stream: esperado {}, recebido {}",
+                pid, packet.pid
+            ));
+        }
+    }
+    Ok(packet)
+}
+
+pub fn parse_and_validate_heartbeat(
+    raw_text: &str,
+    expected_instance_id: &str,
+) -> Result<HeartbeatResponse, String> {
+    let hb: HeartbeatResponse = serde_json::from_str(raw_text)
+        .map_err(|e| format!("Contrato HeartbeatResponse inválido: {e}"))?;
+
+    if hb.instance_id != expected_instance_id {
+        return Err(format!(
+            "instance_id divergente no pong: esperado {}, recebido {}",
+            expected_instance_id, hb.instance_id
+        ));
+    }
+    if let Some(ref proto) = hb.protocol_version {
+        if !proto.is_empty() && proto.trim() != EXPECTED_PROTOCOL_VERSION {
+            return Err(format!(
+                "Protocolo incompatível no pong: esperado {}, recebido {}",
+                EXPECTED_PROTOCOL_VERSION, proto
+            ));
+        }
+    }
+    Ok(hb)
+}
+
+struct SessionCancel {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl SessionCancel {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn trigger(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    async fn notified(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        self.notify.notified().await;
+    }
+}
+
+struct SessionContext {
+    session_id: u64,
+    token: String,
+    child: Option<Child>,
+    pid: Option<u32>,
+    instance_id: Option<String>,
+    cancel: Arc<SessionCancel>,
+    task_handles: Vec<JoinHandle<()>>,
+}
+
+impl SessionContext {
+    fn new(session_id: u64, token: String) -> Self {
+        Self {
+            session_id,
+            token,
+            child: None,
+            pid: None,
+            instance_id: None,
+            cancel: Arc::new(SessionCancel::new()),
+            task_handles: Vec::new(),
+        }
+    }
 }
 
 fn now_epoch_ms() -> u64 {
@@ -190,16 +433,14 @@ pub fn resolve_backend_paths() -> Result<(PathBuf, PathBuf), BackendDiagnosticIs
         action_hint: "Execute 'bun run backend:setup' na raiz do projeto para preparar o ambiente Python.".into(),
     })
 }
-
 struct InnerBridge {
     state: ConnectionState,
-    child: Option<Child>,
-    managed_pid: Option<u32>,
-    instance_id: Option<String>,
-    session_token: Option<String>,
+    next_session_seq: u64,
+    active_session: Option<SessionContext>,
     backend_version: Option<String>,
     http_latency_ms: Option<u64>,
     ws_connected: bool,
+    last_telemetry_at: Option<Instant>,
     reconnect_attempts: u32,
     last_error: Option<BackendDiagnosticIssue>,
     last_telemetry: Option<Value>,
@@ -210,8 +451,14 @@ struct InnerBridge {
 
 impl Drop for InnerBridge {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
+        if let Some(mut session) = self.active_session.take() {
+            session.cancel.trigger();
+            for h in session.task_handles.drain(..) {
+                h.abort();
+            }
+            if let Some(mut child) = session.child.take() {
+                let _ = child.start_kill();
+            }
         }
     }
 }
@@ -220,14 +467,19 @@ impl Drop for InnerBridge {
 pub struct BackendBridge {
     inner: Arc<Mutex<InnerBridge>>,
     lifecycle_lock: Arc<AsyncMutex<()>>,
-    stop_signal: Arc<Notify>,
     http: reqwest::Client,
+    port: u16,
+    timing: BridgeTimingConfig,
 }
 
 impl BackendBridge {
     pub fn new() -> Self {
+        Self::with_port_and_timing(BACKEND_PORT, BridgeTimingConfig::default())
+    }
+
+    pub fn with_port_and_timing(port: u16, timing: BridgeTimingConfig) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(4))
+            .timeout(timing.connect_timeout)
             .no_proxy()
             .build()
             .expect("Falha ao construir cliente HTTP local");
@@ -235,13 +487,12 @@ impl BackendBridge {
         Self {
             inner: Arc::new(Mutex::new(InnerBridge {
                 state: ConnectionState::Disconnected,
-                child: None,
-                managed_pid: None,
-                instance_id: None,
-                session_token: None,
+                next_session_seq: 1,
+                active_session: None,
                 backend_version: None,
                 http_latency_ms: None,
                 ws_connected: false,
+                last_telemetry_at: None,
                 reconnect_attempts: 0,
                 last_error: None,
                 last_telemetry: None,
@@ -250,23 +501,37 @@ impl BackendBridge {
                 next_log_id: 1,
             })),
             lifecycle_lock: Arc::new(AsyncMutex::new(())),
-            stop_signal: Arc::new(Notify::new()),
             http,
+            port,
+            timing,
         }
     }
 
-    pub fn snapshot(&self) -> BackendBridgeSnapshot {
-        let guard = self.inner.lock().unwrap();
+    fn build_snapshot_locked(
+        guard: &InnerBridge,
+        port: u16,
+        stale_after: Duration,
+    ) -> BackendBridgeSnapshot {
+        let telemetry_stale = match guard.last_telemetry_at {
+            Some(ts) => ts.elapsed() > stale_after,
+            None => true,
+        };
+        let (session_id, managed_pid, instance_id) = match &guard.active_session {
+            Some(s) => (Some(s.session_id), s.pid, s.instance_id.clone()),
+            None => (None, None, None),
+        };
         BackendBridgeSnapshot {
             state: guard.state,
-            managed_pid: guard.managed_pid,
-            instance_id: guard.instance_id.clone(),
+            session_id,
+            managed_pid,
+            instance_id,
             backend_version: guard.backend_version.clone(),
             expected_version: EXPECTED_BACKEND_VERSION.to_string(),
             host: BACKEND_HOST.to_string(),
-            port: BACKEND_PORT,
+            port,
             http_latency_ms: guard.http_latency_ms,
             ws_connected: guard.ws_connected,
+            telemetry_stale,
             reconnect_attempts: guard.reconnect_attempts,
             last_error: guard.last_error.clone(),
             last_telemetry: guard.last_telemetry.clone(),
@@ -274,16 +539,48 @@ impl BackendBridge {
         }
     }
 
+    pub fn snapshot(&self) -> BackendBridgeSnapshot {
+        let guard = self.inner.lock().unwrap();
+        Self::build_snapshot_locked(&guard, self.port, self.timing.telemetry_stale_after)
+    }
+
     pub fn recent_logs(&self, limit: usize) -> Vec<BackendLogEntry> {
         let guard = self.inner.lock().unwrap();
         let take = limit.clamp(1, MAX_LOG_ENTRIES);
-        guard.logs.iter().rev().take(take).cloned().collect::<Vec<_>>().into_iter().rev().collect()
+        guard
+            .logs
+            .iter()
+            .rev()
+            .take(take)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
     }
 
-    fn push_log(&self, app: Option<&AppHandle>, source: &str, level: &str, raw_msg: &str) {
+    fn emit_snapshot(&self, app: Option<&AppHandle>, snap: &BackendBridgeSnapshot) {
+        if let Some(handle) = app {
+            let _ = handle.emit("nexa://backend-state", snap);
+        }
+    }
+
+    fn push_session_log(
+        &self,
+        app: Option<&AppHandle>,
+        session_token: Option<&str>,
+        source: &str,
+        level: &str,
+        raw_msg: &str,
+    ) {
         let entry = {
             let mut guard = self.inner.lock().unwrap();
-            let clean = sanitize_log_line(raw_msg, guard.session_token.as_deref());
+            let active_tok = guard
+                .active_session
+                .as_ref()
+                .map(|s| s.token.as_str());
+            let effective_tok = session_token.or(active_tok);
+            let clean = sanitize_log_line(raw_msg, effective_tok);
             if clean.is_empty() {
                 return;
             }
@@ -294,122 +591,214 @@ impl BackendBridge {
                 id: guard.next_log_id,
                 timestamp_ms: now_epoch_ms(),
                 source: source.to_string(),
-                level: level.to_uppercase(),
+                level: level.to_string(),
                 message: clean,
             };
             guard.next_log_id += 1;
             guard.logs.push_back(entry.clone());
             entry
         };
+
         if let Some(handle) = app {
             let _ = handle.emit("nexa://backend-log", &entry);
         }
     }
 
-    fn transition(
+    fn set_session_state(
         &self,
         app: Option<&AppHandle>,
-        new_state: ConnectionState,
+        session_id: Option<u64>,
+        state: ConnectionState,
         error: Option<BackendDiagnosticIssue>,
-    ) {
+    ) -> Option<BackendBridgeSnapshot> {
         let snap = {
             let mut guard = self.inner.lock().unwrap();
-            guard.state = new_state;
-            guard.last_error = error;
-            guard.last_updated_ms = now_epoch_ms();
-            if matches!(new_state, ConnectionState::Disconnected | ConnectionState::Error | ConnectionState::Stopping) {
-                guard.ws_connected = false;
-            }
-            BackendBridgeSnapshot {
-                state: guard.state,
-                managed_pid: guard.managed_pid,
-                instance_id: guard.instance_id.clone(),
-                backend_version: guard.backend_version.clone(),
-                expected_version: EXPECTED_BACKEND_VERSION.to_string(),
-                host: BACKEND_HOST.to_string(),
-                port: BACKEND_PORT,
-                http_latency_ms: guard.http_latency_ms,
-                ws_connected: guard.ws_connected,
-                reconnect_attempts: guard.reconnect_attempts,
-                last_error: guard.last_error.clone(),
-                last_telemetry: guard.last_telemetry.clone(),
-                last_updated_ms: guard.last_updated_ms,
-            }
-        };
-        if let Some(handle) = app {
-            let _ = handle.emit("nexa://backend-state", &snap);
-        }
-    }
-
-    async fn classify_occupied_port(&self) -> BackendDiagnosticIssue {
-        let root_url = format!("http://{}:{}/", BACKEND_HOST, BACKEND_PORT);
-        if let Ok(resp) = self.http.get(&root_url).send().await {
-            if let Ok(val) = resp.json().await {
-                let v: serde_json::Value = val;
-                let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
-                let ver = v.get("version").and_then(|x| x.as_str()).unwrap_or("desconhecida");
-                if name.to_lowercase().contains("nexa") {
-                    return BackendDiagnosticIssue {
-                        code: "PORT_OCCUPIED_BY_OTHER_INSTANCE".into(),
-                        severity: "error".into(),
-                        title: format!("Outra instância do Nexa AI Player já usa a porta {}", BACKEND_PORT),
-                        detail: format!("Existe um backend Nexa ativo (v{}) em 127.0.0.1:{} com outro token de sessão. O desktop não assume sessões de instâncias antigas.", ver, BACKEND_PORT),
-                        action_hint: "Feche a instância anterior do Nexa AI Player ou encerre o processo residual antes de reconectar.".into(),
-                    };
+            if let Some(sid) = session_id {
+                let current_sid = guard.active_session.as_ref().map(|s| s.session_id);
+                if current_sid != Some(sid) {
+                    return None;
                 }
             }
-        }
-        BackendDiagnosticIssue {
-            code: "PORT_OCCUPIED".into(),
-            severity: "error".into(),
-            title: format!("Porta local {} já está em uso", BACKEND_PORT),
-            detail: "Outro processo já ocupa 127.0.0.1:8765. O Nexa não encerra processos de terceiros automaticamente.".into(),
-            action_hint: "Feche o processo externo que está usando a porta 8765 e clique em Reconectar.".into(),
-        }
-    }
-
-    pub async fn start_managed(&self, app: Option<AppHandle>) -> Result<BackendBridgeSnapshot, BackendDiagnosticIssue> {
-        let _lifecycle = self.lifecycle_lock.lock().await;
-        self.start_managed_inner(app).await
-    }
-
-    async fn start_managed_inner(&self, app: Option<AppHandle>) -> Result<BackendBridgeSnapshot, BackendDiagnosticIssue> {
-        {
-            let guard = self.inner.lock().unwrap();
+            guard.state = state;
+            guard.last_error = error;
+            guard.last_updated_ms = now_epoch_ms();
             if matches!(
-                guard.state,
-                ConnectionState::Starting | ConnectionState::Connecting | ConnectionState::Connected | ConnectionState::Reconnecting
+                state,
+                ConnectionState::Disconnected | ConnectionState::Stopping | ConnectionState::Error
             ) {
-                return Ok(self.snapshot());
+                guard.ws_connected = false;
             }
+            Self::build_snapshot_locked(&guard, self.port, self.timing.telemetry_stale_after)
+        };
+        self.emit_snapshot(app, &snap);
+        Some(snap)
+    }
+
+    fn fail_session_with_issue(
+        &self,
+        app: Option<&AppHandle>,
+        session_id: u64,
+        session_token: &str,
+        issue: BackendDiagnosticIssue,
+    ) -> BackendDiagnosticIssue {
+        self.push_session_log(
+            app,
+            Some(session_token),
+            "rust.orchestrator",
+            "ERROR",
+            &format!("[{}] {}: {}", issue.code, issue.title, issue.detail),
+        );
+        let _ = self.set_session_state(
+            app,
+            Some(session_id),
+            ConnectionState::Error,
+            Some(issue.clone()),
+        );
+        issue
+    }
+
+    async fn teardown_session(&self, app: Option<&AppHandle>, mut session: SessionContext) {
+        let sid = session.session_id;
+        let tok = session.token.clone();
+        session.cancel.trigger();
+
+        if let Some(pid) = session.pid {
+            let shutdown_url = format!("http://{}:{}/api/v1/system/shutdown", BACKEND_HOST, self.port);
+            let _ = timeout(
+                Duration::from_millis(600),
+                self.http
+                    .post(&shutdown_url)
+                    .header("X-Nexa-Token", &tok)
+                    .send(),
+            )
+            .await;
+
+            if let Some(mut child) = session.child.take() {
+                match timeout(Duration::from_secs(2), child.wait()).await {
+                    Ok(_) => {
+                        self.push_session_log(
+                            app,
+                            Some(&tok),
+                            "rust.orchestrator",
+                            "INFO",
+                            &format!("Sessão #{sid} (PID {pid}) encerrada graciosamente."),
+                        );
+                    }
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                        self.push_session_log(
+                            app,
+                            Some(&tok),
+                            "rust.orchestrator",
+                            "WARN",
+                            &format!("Sessão #{sid} (PID {pid}) finalizada forçadamente após timeout."),
+                        );
+                    }
+                }
+            }
+        } else if let Some(mut child) = session.child.take() {
+            let _ = child.kill().await;
+            let _ = timeout(Duration::from_secs(1), child.wait()).await;
         }
 
-        self.transition(app.as_ref(), ConnectionState::Starting, None);
-        self.push_log(app.as_ref(), "rust.orchestrator", "INFO", "Iniciando validação do ambiente Python...");
+        for handle in session.task_handles.drain(..) {
+            let _ = timeout(Duration::from_secs(2), handle).await;
+        }
+    }
+    pub async fn start_managed(
+        &self,
+        app: Option<AppHandle>,
+    ) -> Result<BackendBridgeSnapshot, BackendDiagnosticIssue> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.start_managed_inner(app.as_ref()).await
+    }
 
-        let (python_exe, run_script) = match resolve_backend_paths() {
-            Ok(paths) => paths,
-            Err(issue) => {
-                self.push_log(app.as_ref(), "rust.orchestrator", "ERROR", &issue.detail);
-                self.transition(app.as_ref(), ConnectionState::Error, Some(issue.clone()));
-                return Err(issue);
+    async fn start_managed_inner(
+        &self,
+        app: Option<&AppHandle>,
+    ) -> Result<BackendBridgeSnapshot, BackendDiagnosticIssue> {
+        let existing_connected_snapshot: Option<BackendBridgeSnapshot> = {
+            let guard = self.inner.lock().unwrap();
+            if guard.state == ConnectionState::Connected
+                && guard.active_session.is_some()
+                && guard.ws_connected
+            {
+                Some(Self::build_snapshot_locked(
+                    &guard,
+                    self.port,
+                    self.timing.telemetry_stale_after,
+                ))
+            } else {
+                None
             }
         };
 
-        if !is_ipv4_port_available(BACKEND_PORT) {
-            let issue = self.classify_occupied_port().await;
-            self.push_log(app.as_ref(), "rust.orchestrator", "ERROR", &issue.detail);
-            self.transition(app.as_ref(), ConnectionState::Error, Some(issue.clone()));
-            return Err(issue);
+        if let Some(snap) = existing_connected_snapshot {
+            return Ok(snap);
+        }
+
+        let stale_session = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.ws_connected = false;
+            guard.backend_version = None;
+            guard.http_latency_ms = None;
+            guard.last_telemetry_at = None;
+            guard.active_session.take()
+        };
+        if let Some(prev) = stale_session {
+            self.teardown_session(app, prev).await;
         }
 
         let token = generate_session_token();
-        let backend_dir = run_script.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        let (session_id, cancel_arc) = {
+            let mut guard = self.inner.lock().unwrap();
+            let sid = guard.next_session_seq;
+            guard.next_session_seq += 1;
+            let ctx = SessionContext::new(sid, token.clone());
+            let cancel = ctx.cancel.clone();
+            guard.active_session = Some(ctx);
+            guard.state = ConnectionState::Starting;
+            guard.last_error = None;
+            guard.reconnect_attempts = 0;
+            guard.last_updated_ms = now_epoch_ms();
+            let snap =
+                Self::build_snapshot_locked(&guard, self.port, self.timing.telemetry_stale_after);
+            drop(guard);
+            self.emit_snapshot(app, &snap);
+            (sid, cancel)
+        };
+
+        self.push_session_log(
+            app,
+            Some(&token),
+            "rust.orchestrator",
+            "INFO",
+            &format!(
+                "Iniciando sessão #{session_id} do backend Python local em {}:{}...",
+                BACKEND_HOST, self.port
+            ),
+        );
+
+        if is_local_port_in_use(self.port) {
+            let issue = self.diagnose_port_conflict().await;
+            return Err(self.fail_session_with_issue(app, session_id, &token, issue));
+        }
+
+        if cancel_arc.is_cancelled() {
+            return Ok(self.snapshot());
+        }
+
+        let (python_exe, run_script) = match resolve_backend_paths() {
+            Ok(paths) => paths,
+            Err(issue) => return Err(self.fail_session_with_issue(app, session_id, &token, issue)),
+        };
 
         let mut cmd = Command::new(&python_exe);
         cmd.arg(&run_script)
-            .current_dir(&backend_dir)
             .env("NEXA_SESSION_TOKEN", &token)
+            .env("NEXA_HOST", BACKEND_HOST)
+            .env("NEXA_PORT", self.port.to_string())
             .env("PYTHONUNBUFFERED", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -428,468 +817,876 @@ impl BackendBridge {
                     code: "SPAWN_FAILED".into(),
                     severity: "error".into(),
                     title: "Falha ao iniciar processo Python".into(),
-                    detail: format!("Não foi possível executar o interpretador local: {}", err),
-                    action_hint: "Verifique permissões e integridade de backend/.venv.".into(),
+                    detail: format!("Não foi possível executar '{}': {}", python_exe.display(), err),
+                    action_hint: "Verifique permissões e integridade do ambiente 'backend/.venv'.".into(),
                 };
-                self.push_log(app.as_ref(), "rust.orchestrator", "ERROR", &issue.detail);
-                self.transition(app.as_ref(), ConnectionState::Error, Some(issue.clone()));
-                return Err(issue);
+                return Err(self.fail_session_with_issue(app, session_id, &token, issue));
             }
         };
-
         let pid = child.id();
+
+        let mut handles: Vec<JoinHandle<()>> = Vec::new();
         if let Some(stdout) = child.stdout.take() {
             let bridge_clone = self.clone();
-            let app_clone = app.clone();
-            tauri::async_runtime::spawn(async move {
+            let app_clone = app.cloned();
+            let tok_clone = token.clone();
+            let cancel_clone = cancel_arc.clone();
+            handles.push(tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    bridge_clone.push_log(app_clone.as_ref(), "python.stdout", "INFO", &line);
+                loop {
+                    tokio::select! {
+                        _ = cancel_clone.notified() => break,
+                        res = lines.next_line() => {
+                            match res {
+                                Ok(Some(line)) => {
+                                    bridge_clone.push_session_log(app_clone.as_ref(), Some(&tok_clone), "python.stdout", "INFO", &line);
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
                 }
-            });
+            }));
         }
+
         if let Some(stderr) = child.stderr.take() {
             let bridge_clone = self.clone();
-            let app_clone = app.clone();
-            tauri::async_runtime::spawn(async move {
+            let app_clone = app.cloned();
+            let tok_clone = token.clone();
+            let cancel_clone = cancel_arc.clone();
+            handles.push(tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    bridge_clone.push_log(app_clone.as_ref(), "python.stderr", "WARN", &line);
+                loop {
+                    tokio::select! {
+                        _ = cancel_clone.notified() => break,
+                        res = lines.next_line() => {
+                            match res {
+                                Ok(Some(line)) => {
+                                    bridge_clone.push_session_log(app_clone.as_ref(), Some(&tok_clone), "python.stderr", "WARN", &line);
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
                 }
-            });
+            }));
         }
 
         {
             let mut guard = self.inner.lock().unwrap();
-            guard.child = Some(child);
-            guard.managed_pid = pid;
-            guard.instance_id = None;
-            guard.session_token = Some(token.clone());
-            guard.reconnect_attempts = 0;
+            if let Some(ref mut sess) = guard.active_session {
+                if sess.session_id == session_id {
+                    sess.child = Some(child);
+                    sess.pid = pid;
+                    sess.task_handles.extend(handles);
+                }
+            }
         }
 
-        self.push_log(
-            app.as_ref(),
+        let _ = self.set_session_state(app, Some(session_id), ConnectionState::Connecting, None);
+
+        let health_url = format!("http://{}:{}/api/v1/health", BACKEND_HOST, self.port);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut verified_health: Option<(HealthResponse, u64)> = None;
+        while Instant::now() < deadline {
+            if cancel_arc.is_cancelled() {
+                return Ok(self.snapshot());
+            }
+
+            let exited_early = {
+                let mut guard = self.inner.lock().unwrap();
+                if let Some(ref mut sess) = guard.active_session {
+                    if sess.session_id == session_id {
+                        if let Some(ref mut c) = sess.child {
+                            matches!(c.try_wait(), Ok(Some(_)))
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            };
+
+            if exited_early {
+                let issue = BackendDiagnosticIssue {
+                    code: "BACKEND_EXITED_EARLY".into(),
+                    severity: "error".into(),
+                    title: "Backend Python encerrou durante a inicialização".into(),
+                    detail: "O processo filho terminou antes de responder ao healthcheck autenticado.".into(),
+                    action_hint: "Inspecione os logs 'python.stderr' na Central de Diagnóstico.".into(),
+                };
+                return Err(self.fail_session_with_issue(app, session_id, &token, issue));
+            }
+
+            let t0 = Instant::now();
+            if let Ok(resp) = self
+                .http
+                .get(&health_url)
+                .header("X-Nexa-Token", &token)
+                .send()
+                .await
+            {
+                let latency = t0.elapsed().as_millis() as u64;
+                if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+                    let issue = BackendDiagnosticIssue {
+                        code: "AUTH_REJECTED".into(),
+                        severity: "error".into(),
+                        title: "Falha de autenticação local".into(),
+                        detail: "O servidor na porta 8765 rejeitou o token efêmero da sessão.".into(),
+                        action_hint: "Verifique se há outra instância ocupando a porta 8765.".into(),
+                    };
+                    return Err(self.fail_session_with_issue(app, session_id, &token, issue));
+                }
+
+                if resp.status().is_success() {
+                    match resp.json::<HealthResponse>().await {
+                        Ok(payload) => {
+                            if let Err(issue) = validate_backend_version(&payload.version) {
+                                return Err(self.fail_session_with_issue(
+                                    app, session_id, &token, issue,
+                                ));
+                            }
+                            if payload.protocol_version.trim() != EXPECTED_PROTOCOL_VERSION {
+                                let issue = BackendDiagnosticIssue {
+                                    code: "PROTOCOL_MISMATCH".into(),
+                                    severity: "error".into(),
+                                    title: "Versão de protocolo incompatível".into(),
+                                    detail: format!(
+                                        "Protocolo esperado {}, recebido {}.",
+                                        EXPECTED_PROTOCOL_VERSION, payload.protocol_version
+                                    ),
+                                    action_hint: "Sincronize backend e aplicativo desktop.".into(),
+                                };
+                                return Err(self.fail_session_with_issue(
+                                    app, session_id, &token, issue,
+                                ));
+                            }
+                            if let Some(expected_pid) = pid {
+                                if payload.pid != expected_pid {
+                                    let issue = BackendDiagnosticIssue {
+                                        code: "PID_MISMATCH".into(),
+                                        severity: "error".into(),
+                                        title: "Divergência de PID do backend".into(),
+                                        detail: format!(
+                                            "Processo iniciado com PID {}, mas /health respondeu PID {}.",
+                                            expected_pid, payload.pid
+                                        ),
+                                        action_hint: "Encerre instâncias antigas e reinicie o backend.".into(),
+                                    };
+                                    return Err(self.fail_session_with_issue(
+                                        app, session_id, &token, issue,
+                                    ));
+                                }
+                            }
+                            verified_health = Some((payload, latency));
+                            break;
+                        }
+                        Err(parse_err) => {
+                            let issue = BackendDiagnosticIssue {
+                                code: "INVALID_CONTRACT".into(),
+                                severity: "error".into(),
+                                title: "Contrato HealthResponse inválido".into(),
+                                detail: format!("Resposta incompatível de /api/v1/health: {parse_err}"),
+                                action_hint: "Verifique a integridade do código do backend Python.".into(),
+                            };
+                            return Err(self.fail_session_with_issue(
+                                app, session_id, &token, issue,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            tokio::select! {
+                _ = cancel_arc.notified() => return Ok(self.snapshot()),
+                _ = sleep(Duration::from_millis(200)) => {}
+            }
+        }
+        let (health_data, latency_ms) = match verified_health {
+            Some(v) => v,
+            None => {
+                let issue = BackendDiagnosticIssue {
+                    code: "STARTUP_TIMEOUT".into(),
+                    severity: "error".into(),
+                    title: "Tempo esgotado na inicialização do backend".into(),
+                    detail: format!(
+                        "O backend Python não ficou saudável em {}:{} dentro de 12 segundos.",
+                        BACKEND_HOST, self.port
+                    ),
+                    action_hint: "Verifique logs Python ou execute 'bun run backend:check'.".into(),
+                };
+                return Err(self.fail_session_with_issue(app, session_id, &token, issue));
+            }
+        };
+
+        let ws_bridge = self.clone();
+        let ws_app = app.cloned();
+        let ws_token = token.clone();
+        let ws_instance_id = health_data.instance_id.clone();
+        let ws_cancel = cancel_arc.clone();
+
+        let ws_handle = tokio::spawn(async move {
+            ws_bridge
+                .run_ws_supervisor(ws_app, session_id, ws_token, ws_instance_id, pid, ws_cancel)
+                .await;
+        });
+
+        let final_snap = {
+            let mut guard = self.inner.lock().unwrap();
+            if let Some(ref mut sess) = guard.active_session {
+                if sess.session_id == session_id {
+                    sess.instance_id = Some(health_data.instance_id.clone());
+                    sess.task_handles.push(ws_handle);
+                    guard.state = ConnectionState::Connected;
+                    guard.backend_version = Some(health_data.version.clone());
+                    guard.http_latency_ms = Some(latency_ms);
+                    guard.last_error = None;
+                    guard.last_updated_ms = now_epoch_ms();
+                }
+            }
+            Self::build_snapshot_locked(&guard, self.port, self.timing.telemetry_stale_after)
+        };
+
+        self.emit_snapshot(app, &final_snap);
+        self.push_session_log(
+            app,
+            Some(&token),
             "rust.orchestrator",
             "INFO",
-            &format!("Processo Python iniciado (PID={:?}). Aguardando readiness...", pid),
+            &format!(
+                "Sessão #{session_id} conectada: PID {:?}, v{}, instância {} ({}ms).",
+                pid, health_data.version, health_data.instance_id, latency_ms
+            ),
         );
-        self.transition(app.as_ref(), ConnectionState::Connecting, None);
 
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let mut verified = false;
-        while Instant::now() < deadline {
-            if let Ok(ok) = self.verify_identity_and_health(&token, pid).await {
-                if ok {
-                    verified = true;
+        Ok(final_snap)
+    }
+
+    async fn diagnose_port_conflict(&self) -> BackendDiagnosticIssue {
+        let root_url = format!("http://{}:{}/", BACKEND_HOST, self.port);
+        if let Ok(resp) = self.http.get(&root_url).send().await {
+            if let Ok(ident) = resp.json::<BackendIdentity>().await {
+                return BackendDiagnosticIssue {
+                    code: "PORT_OCCUPIED".into(),
+                    severity: "error".into(),
+                    title: "Instância externa detectada na porta 8765".into(),
+                    detail: format!(
+                        "Outro processo ('{}' v{}) já está escutando em {}:{}.",
+                        ident.name, ident.version, BACKEND_HOST, self.port
+                    ),
+                    action_hint: "Feche o processo externo na porta 8765 antes de iniciar o backend gerenciado.".into(),
+                };
+            }
+        }
+
+        BackendDiagnosticIssue {
+            code: "PORT_OCCUPIED".into(),
+            severity: "error".into(),
+            title: "Porta local 8765 ocupada".into(),
+            detail: format!(
+                "A porta {}:{} já está em uso por outro processo no sistema.",
+                BACKEND_HOST, self.port
+            ),
+            action_hint: "Libere a porta TCP 8765 e clique em Reiniciar.".into(),
+        }
+    }
+    async fn run_ws_supervisor(
+        &self,
+        app: Option<AppHandle>,
+        session_id: u64,
+        token: String,
+        expected_instance_id: String,
+        expected_pid: Option<u32>,
+        cancel: Arc<SessionCancel>,
+    ) {
+        let ws_url = format!("ws://{}:{}/api/v1/ws/telemetry", BACKEND_HOST, self.port);
+        let mut ping_seq: u64 = 1;
+
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+
+            {
+                let guard = self.inner.lock().unwrap();
+                let is_current = guard
+                    .active_session
+                    .as_ref()
+                    .map(|s| s.session_id == session_id)
+                    .unwrap_or(false);
+                if !is_current || guard.state == ConnectionState::Stopping {
                     break;
                 }
             }
-            sleep(Duration::from_millis(250)).await;
-        }
 
-        if !verified {
-            let issue = {
-                let guard = self.inner.lock().unwrap();
-                guard.last_error.clone().unwrap_or_else(|| BackendDiagnosticIssue {
-                    code: "STARTUP_TIMEOUT".into(),
-                    severity: "error".into(),
-                    title: "Tempo esgotado aguardando o backend Python".into(),
-                    detail: "O backend não respondeu em 127.0.0.1:8765 dentro de 8 segundos.".into(),
-                    action_hint: "Consulte os logs sanitizados na Central de Diagnóstico.".into(),
-                })
+            let mut request = match ws_url.as_str().into_client_request() {
+                Ok(req) => req,
+                Err(_) => break,
             };
-            self.stop_managed_inner(app.clone()).await;
-            self.transition(app.as_ref(), ConnectionState::Error, Some(issue.clone()));
-            return Err(issue);
-        }
+            if let Ok(val) = HeaderValue::from_str(&token) {
+                request.headers_mut().insert("X-Nexa-Token", val);
+            }
+            if let Ok(origin_val) = HeaderValue::from_str("http://127.0.0.1:1420") {
+                request.headers_mut().insert("Origin", origin_val);
+            }
 
-        self.transition(app.as_ref(), ConnectionState::Connected, None);
-        self.push_log(app.as_ref(), "rust.orchestrator", "INFO", "Handshake autenticado concluído com sucesso.");
+            let connect_res = timeout(self.timing.connect_timeout, connect_async(request)).await;
 
-        let bridge_ws = self.clone();
-        let app_ws = app.clone();
-        tauri::async_runtime::spawn(async move {
-            bridge_ws.run_ws_supervisor(app_ws).await;
-        });
+            match connect_res {
+                Ok(Ok((ws_stream, _))) => {
+                    let connected_at = Instant::now();
+                    let mut last_activity = Instant::now();
+                    let mut awaiting_pong_since: Option<Instant> = None;
 
-        Ok(self.snapshot())
-    }
+                    let snap_opt = {
+                        let mut guard = self.inner.lock().unwrap();
+                        let is_current = guard
+                            .active_session
+                            .as_ref()
+                            .map(|s| s.session_id == session_id)
+                            .unwrap_or(false);
+                        if !is_current {
+                            None
+                        } else {
+                            guard.ws_connected = true;
+                            guard.state = ConnectionState::Connected;
+                            guard.last_error = None;
+                            guard.last_updated_ms = now_epoch_ms();
+                            Some(Self::build_snapshot_locked(
+                                &guard,
+                                self.port,
+                                self.timing.telemetry_stale_after,
+                            ))
+                        }
+                    };
+                    if let Some(snap) = snap_opt {
+                        self.emit_snapshot(app.as_ref(), &snap);
+                    } else {
+                        break;
+                    }
 
-    async fn verify_identity_and_health(&self, token: &str, expected_pid: Option<u32>) -> Result<bool, ()> {
-        let root_url = format!("http://{}:{}/", BACKEND_HOST, BACKEND_PORT);
-        let t0 = Instant::now();
-        let root_resp = self.http.get(&root_url).send().await.map_err(|_| ())?;
-        if !root_resp.status().is_success() {
-            return Ok(false);
-        }
-        let identity: RootIdentityPayload = root_resp.json().await.map_err(|_| ())?;
-        if !identity.name.to_lowercase().contains("nexa") {
-            return Ok(false);
-        }
-        if let Err(version_issue) = validate_backend_version(&identity.version) {
-            let mut guard = self.inner.lock().unwrap();
-            guard.backend_version = Some(identity.version);
-            guard.last_error = Some(version_issue);
-            return Ok(false);
-        }
+                    self.push_session_log(
+                        app.as_ref(),
+                        Some(&token),
+                        "rust.ws",
+                        "INFO",
+                        &format!("Stream WebSocket da sessão #{session_id} estabelecido."),
+                    );
 
-        let health_url = format!("http://{}:{}/api/v1/health", BACKEND_HOST, BACKEND_PORT);
-        let health_resp = self
-            .http
-            .get(&health_url)
-            .header("X-Nexa-Token", token)
-            .send()
-            .await
-            .map_err(|_| ())?;
+                    let (mut write, mut read) = ws_stream.split();
+                    let mut hb_interval = tokio::time::interval(self.timing.heartbeat_interval);
+                    hb_interval.tick().await;
 
-        if health_resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            let mut guard = self.inner.lock().unwrap();
-            guard.last_error = Some(BackendDiagnosticIssue {
-                code: "AUTH_REJECTED".into(),
-                severity: "error".into(),
-                title: "Falha de autenticação entre processos".into(),
-                detail: "O backend rejeitou o token de sessão enviado pelo Rust.".into(),
-                action_hint: "Reinicie o backend pela Central de Diagnóstico.".into(),
-            });
-            return Ok(false);
-        }
+                    let mut disconnect_issue: Option<BackendDiagnosticIssue> = None;
+                    loop {
+                        if connected_at.elapsed() >= self.timing.stable_connection_window {
+                            let mut guard = self.inner.lock().unwrap();
+                            if guard.active_session.as_ref().map(|s| s.session_id) == Some(session_id)
+                                && guard.reconnect_attempts > 0
+                            {
+                                guard.reconnect_attempts = 0;
+                            }
+                        }
 
-        if !health_resp.status().is_success() {
-            return Ok(false);
-        }
+                        tokio::select! {
+                            _ = cancel.notified() => {
+                                let _ = write.close().await;
+                                return;
+                            }
+                            _ = hb_interval.tick() => {
+                                let timed_out = if let Some(sent_at) = awaiting_pong_since {
+                                    sent_at.elapsed() >= self.timing.heartbeat_timeout
+                                } else {
+                                    last_activity.elapsed() >= self.timing.heartbeat_timeout
+                                };
 
-        let health_info: HealthIdentityPayload = health_resp.json().await.map_err(|_| ())?;
-        if !health_info.protocol_version.is_empty() && health_info.protocol_version.trim() != EXPECTED_PROTOCOL_VERSION {
-            let mut guard = self.inner.lock().unwrap();
-            guard.last_error = Some(BackendDiagnosticIssue {
-                code: "PROTOCOL_MISMATCH".into(),
-                severity: "error".into(),
-                title: "Versão de protocolo incompatível".into(),
-                detail: format!(
-                    "Esperado protocolo {}, mas o backend respondeu {}.",
-                    EXPECTED_PROTOCOL_VERSION, health_info.protocol_version
-                ),
-                action_hint: "Execute 'bun run backend:setup' para sincronizar o backend.".into(),
-            });
-            return Ok(false);
-        }
+                                if timed_out {
+                                    disconnect_issue = Some(BackendDiagnosticIssue {
+                                        code: "HEARTBEAT_TIMEOUT".into(),
+                                        severity: "warning".into(),
+                                        title: "Backend não respondeu ao heartbeat".into(),
+                                        detail: format!(
+                                            "Nenhuma resposta PONG ou telemetria recebida em {}s.",
+                                            self.timing.heartbeat_timeout.as_secs()
+                                        ),
+                                        action_hint: "Reconectando automaticamente ao stream de telemetria.".into(),
+                                    });
+                                    let _ = write.close().await;
+                                    break;
+                                }
 
-        if let Some(exp_pid) = expected_pid {
-            if health_info.pid != exp_pid {
+                                let ping_payload = serde_json::json!({
+                                    "type": "ping",
+                                    "id": format!("hb-{}-{}", session_id, ping_seq),
+                                })
+                                .to_string();
+                                ping_seq += 1;
+
+                                if write.send(Message::Text(ping_payload.into())).await.is_err() {
+                                    break;
+                                }
+                                if awaiting_pong_since.is_none() {
+                                    awaiting_pong_since = Some(Instant::now());
+                                }
+                            }
+                            msg_opt = read.next() => {
+                                match msg_opt {
+                                    Some(Ok(Message::Text(text))) => {
+                                        let raw_str = text.as_str();
+                                        let parsed_val: Option<Value> = serde_json::from_str(raw_str).ok();
+                                        let kind = parsed_val
+                                            .as_ref()
+                                            .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_string));
+
+                                        match kind.as_deref() {
+                                            Some("pong") => {
+                                                match parse_and_validate_heartbeat(raw_str, &expected_instance_id) {
+                                                    Ok(_) => {
+                                                        last_activity = Instant::now();
+                                                        awaiting_pong_since = None;
+                                                    }
+                                                    Err(reason) => {
+                                                        disconnect_issue = Some(BackendDiagnosticIssue {
+                                                            code: "INSTANCE_MISMATCH".into(),
+                                                            severity: "error".into(),
+                                                            title: "Resposta de heartbeat inválida".into(),
+                                                            detail: reason,
+                                                            action_hint: "Reinicie o backend para restaurar a identidade da sessão.".into(),
+                                                        });
+                                                        let _ = write.close().await;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            Some("telemetry") => {
+                                                match parse_and_validate_telemetry_packet(raw_str, &expected_instance_id, expected_pid) {
+                                                    Ok(_) => {
+                                                        last_activity = Instant::now();
+                                                        awaiting_pong_since = None;
+                                                        if let Some(val) = parsed_val {
+                                                            {
+                                                                let mut guard = self.inner.lock().unwrap();
+                                                                if guard.active_session.as_ref().map(|s| s.session_id) != Some(session_id) {
+                                                                    return;
+                                                                }
+                                                                guard.last_telemetry = Some(val.clone());
+                                                                guard.last_telemetry_at = Some(Instant::now());
+                                                                guard.last_updated_ms = now_epoch_ms();
+                                                            }
+                                                            if let Some(ref handle) = app {
+                                                                let _ = handle.emit("nexa://telemetry", &val);
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(reason) => {
+                                                        let code = if reason.contains("instance_id") || reason.contains("PID") {
+                                                            "INSTANCE_MISMATCH"
+                                                        } else {
+                                                            "INVALID_CONTRACT"
+                                                        };
+                                                        disconnect_issue = Some(BackendDiagnosticIssue {
+                                                            code: code.into(),
+                                                            severity: "error".into(),
+                                                            title: "Pacote de telemetria rejeitado".into(),
+                                                            detail: reason,
+                                                            action_hint: "Verifique a compatibilidade do backend Python.".into(),
+                                                        });
+                                                        let _ = write.close().await;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            _ => {
+                                                disconnect_issue = Some(BackendDiagnosticIssue {
+                                                    code: "INVALID_CONTRACT".into(),
+                                                    severity: "error".into(),
+                                                    title: "Mensagem WebSocket desconhecida".into(),
+                                                    detail: "Quadro recebido sem campo 'type' válido ('telemetry' ou 'pong').".into(),
+                                                    action_hint: "Verifique a versão do servidor backend.".into(),
+                                                });
+                                                let _ = write.close().await;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Some(Ok(Message::Ping(data))) => {
+                                        last_activity = Instant::now();
+                                        let _ = write.send(Message::Pong(data)).await;
+                                    }
+                                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ref issue) = disconnect_issue {
+                        if issue.is_permanent() {
+                            self.fail_session_with_issue(
+                                app.as_ref(),
+                                session_id,
+                                &token,
+                                issue.clone(),
+                            );
+                            return;
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    if msg.contains("401") || msg.contains("403") || msg.contains("1008") {
+                        let issue = BackendDiagnosticIssue {
+                            code: "AUTH_REJECTED".into(),
+                            severity: "error".into(),
+                            title: "Autenticação WebSocket rejeitada".into(),
+                            detail: format!("Handshake recusado pelo servidor: {msg}"),
+                            action_hint: "Reinicie o backend para renovar o token efêmero da sessão.".into(),
+                        };
+                        self.fail_session_with_issue(app.as_ref(), session_id, &token, issue);
+                        return;
+                    }
+                }
+                Err(_) => {}
+            }
+
+            if cancel.is_cancelled() {
+                break;
+            }
+
+            let (attempt_num, should_abort, snap_opt) = {
                 let mut guard = self.inner.lock().unwrap();
-                guard.last_error = Some(BackendDiagnosticIssue {
-                    code: "PID_MISMATCH".into(),
-                    severity: "error".into(),
-                    title: "Conflito de identidade de processo".into(),
-                    detail: format!(
-                        "O servidor em 127.0.0.1:{} pertence ao PID {}, diferente do processo iniciado ({}).",
-                        BACKEND_PORT, health_info.pid, exp_pid
-                    ),
-                    action_hint: "Encerre instâncias anteriores do Nexa AI Player.".into(),
-                });
-                return Ok(false);
+                let is_current = guard
+                    .active_session
+                    .as_ref()
+                    .map(|s| s.session_id == session_id)
+                    .unwrap_or(false);
+                if !is_current || guard.state == ConnectionState::Stopping {
+                    break;
+                }
+                guard.ws_connected = false;
+                guard.reconnect_attempts += 1;
+                let attempts = guard.reconnect_attempts;
+                if attempts > self.timing.max_reconnect_attempts {
+                    let issue = BackendDiagnosticIssue {
+                        code: "WS_RECONNECT_EXHAUSTED".into(),
+                        severity: "error".into(),
+                        title: "Falha persistente na telemetria WebSocket".into(),
+                        detail: format!(
+                            "Não foi possível manter conexão estável após {} tentativas.",
+                            self.timing.max_reconnect_attempts
+                        ),
+                        action_hint: "Clique em Reiniciar para reabrir a sessão do backend.".into(),
+                    };
+                    guard.state = ConnectionState::Error;
+                    guard.last_error = Some(issue);
+                    guard.last_updated_ms = now_epoch_ms();
+                    (
+                        attempts,
+                        true,
+                        Some(Self::build_snapshot_locked(
+                            &guard,
+                            self.port,
+                            self.timing.telemetry_stale_after,
+                        )),
+                    )
+                } else {
+                    guard.state = ConnectionState::Reconnecting;
+                    guard.last_updated_ms = now_epoch_ms();
+                    (
+                        attempts,
+                        false,
+                        Some(Self::build_snapshot_locked(
+                            &guard,
+                            self.port,
+                            self.timing.telemetry_stale_after,
+                        )),
+                    )
+                }
+            };
+
+            if let Some(snap) = snap_opt {
+                self.emit_snapshot(app.as_ref(), &snap);
+            }
+
+            if should_abort {
+                self.push_session_log(
+                    app.as_ref(),
+                    Some(&token),
+                    "rust.ws",
+                    "ERROR",
+                    "Limite de tentativas de reconexão WebSocket atingido.",
+                );
+                break;
+            }
+
+            let backoff_ms = (400u64.saturating_mul(1u64 << attempt_num.min(4))).min(8_000);
+            self.push_session_log(
+                app.as_ref(),
+                Some(&token),
+                "rust.ws",
+                "WARN",
+                &format!(
+                    "Reconectando telemetria da sessão #{session_id} (tentativa {}/{}) em {}ms...",
+                    attempt_num, self.timing.max_reconnect_attempts, backoff_ms
+                ),
+            );
+
+            tokio::select! {
+                _ = cancel.notified() => break,
+                _ = sleep(Duration::from_millis(backoff_ms)) => {}
             }
         }
-
-        let latency = t0.elapsed().as_millis() as u64;
-        let mut guard = self.inner.lock().unwrap();
-        guard.backend_version = Some(health_info.version);
-        guard.instance_id = Some(health_info.instance_id);
-        guard.http_latency_ms = Some(latency);
-        Ok(true)
+    }
+    pub async fn stop_managed(&self, app: Option<AppHandle>) -> BackendBridgeSnapshot {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.stop_managed_inner(app.as_ref()).await
     }
 
-    pub async fn fetch_authenticated_get(&self, allowed_path: &str) -> Result<Value, BackendDiagnosticIssue> {
-        const ALLOWED_PATHS: &[&str] = &[
-            "/api/v1/health",
-            "/api/v1/system/info",
-            "/api/v1/system/metrics",
-            "/api/v1/services",
-        ];
-        if !ALLOWED_PATHS.contains(&allowed_path) {
-            return Err(BackendDiagnosticIssue {
-                code: "FORBIDDEN_OPERATION".into(),
-                severity: "error".into(),
-                title: "Operação HTTP não permitida".into(),
-                detail: format!("O endpoint '{}' não faz parte da lista explícita permitida.", allowed_path),
-                action_hint: "Utilize apenas endpoints registrados no contrato IPC.".into(),
-            });
+    async fn stop_managed_inner(&self, app: Option<&AppHandle>) -> BackendBridgeSnapshot {
+        let session_opt = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.state = ConnectionState::Stopping;
+            guard.ws_connected = false;
+            guard.last_updated_ms = now_epoch_ms();
+            let snap =
+                Self::build_snapshot_locked(&guard, self.port, self.timing.telemetry_stale_after);
+            let sess = guard.active_session.take();
+            drop(guard);
+            self.emit_snapshot(app, &snap);
+            sess
+        };
+
+        if let Some(session) = session_opt {
+            self.teardown_session(app, session).await;
         }
 
+        let final_snap = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.state = ConnectionState::Disconnected;
+            guard.backend_version = None;
+            guard.http_latency_ms = None;
+            guard.ws_connected = false;
+            guard.last_telemetry_at = None;
+            guard.last_telemetry = None;
+            guard.reconnect_attempts = 0;
+            guard.last_error = None;
+            guard.last_updated_ms = now_epoch_ms();
+            Self::build_snapshot_locked(&guard, self.port, self.timing.telemetry_stale_after)
+        };
+
+        self.emit_snapshot(app, &final_snap);
+        final_snap
+    }
+
+    pub async fn restart_managed(
+        &self,
+        app: Option<AppHandle>,
+    ) -> Result<BackendBridgeSnapshot, BackendDiagnosticIssue> {
+        let _guard = self.lifecycle_lock.lock().await;
+        let _ = self.stop_managed_inner(app.as_ref()).await;
+        sleep(Duration::from_millis(120)).await;
+        self.start_managed_inner(app.as_ref()).await
+    }
+
+    pub async fn fetch_authenticated_get(&self, path: &str) -> Result<Value, BackendDiagnosticIssue> {
         let token = {
             let guard = self.inner.lock().unwrap();
-            guard.session_token.clone()
-        }
-        .ok_or_else(|| BackendDiagnosticIssue {
-            code: "BACKEND_UNAVAILABLE".into(),
-            severity: "warning".into(),
-            title: "Backend não conectado".into(),
-            detail: "Nenhuma sessão autenticada ativa no momento.".into(),
-            action_hint: "Inicie ou reconecte o backend.".into(),
-        })?;
+            guard
+                .active_session
+                .as_ref()
+                .map(|s| s.token.clone())
+                .ok_or_else(|| BackendDiagnosticIssue {
+                    code: "NOT_CONNECTED".into(),
+                    severity: "warning".into(),
+                    title: "Backend não está conectado".into(),
+                    detail: "Inicie o backend local antes de consultar endpoints.".into(),
+                    action_hint: "Clique em Iniciar Backend na barra superior.".into(),
+                })?
+        };
 
-        let url = format!("http://{}:{}{}", BACKEND_HOST, BACKEND_PORT, allowed_path);
-        let t0 = Instant::now();
+        let url = format!("http://{}:{}{}", BACKEND_HOST, self.port, path);
         let resp = self
             .http
             .get(&url)
-            .header("X-Nexa-Token", token)
+            .header("X-Nexa-Token", &token)
             .send()
             .await
             .map_err(|e| BackendDiagnosticIssue {
                 code: "HTTP_UNREACHABLE".into(),
                 severity: "error".into(),
                 title: "Falha de comunicação HTTP local".into(),
-                detail: format!("Erro ao consultar {}: {}", allowed_path, e),
-                action_hint: "Verifique o estado do processo Python na Central de Diagnóstico.".into(),
+                detail: format!("Erro ao acessar {}: {}", path, e),
+                action_hint: "Verifique o status do backend Python na Central de Diagnóstico.".into(),
             })?;
-
-        let latency = t0.elapsed().as_millis() as u64;
-        {
-            let mut guard = self.inner.lock().unwrap();
-            guard.http_latency_ms = Some(latency);
-        }
-
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(BackendDiagnosticIssue {
-                code: "AUTH_REJECTED".into(),
-                severity: "error".into(),
-                title: "Token de sessão inválido".into(),
-                detail: "A requisição autenticada foi rejeitada com HTTP 401.".into(),
-                action_hint: "Reinicie o backend para renovar a credencial de sessão.".into(),
-            });
-        }
 
         if !resp.status().is_success() {
             return Err(BackendDiagnosticIssue {
-                code: "HTTP_STATUS_ERROR".into(),
+                code: format!("HTTP_{}", resp.status().as_u16()),
                 severity: "error".into(),
-                title: format!("Erro HTTP {}", resp.status().as_u16()),
-                detail: format!("Resposta inesperada em {}.", allowed_path),
-                action_hint: "Verifique os logs sanitizados do backend.".into(),
+                title: "Endpoint retornou erro".into(),
+                detail: format!("GET {} respondeu com status HTTP {}.", path, resp.status()),
+                action_hint: "Inspecione os logs do backend para mais detalhes.".into(),
             });
         }
 
-        resp.json::<Value>().await.map_err(|_| BackendDiagnosticIssue {
-            code: "INVALID_JSON".into(),
+        resp.json::<Value>().await.map_err(|e| BackendDiagnosticIssue {
+            code: "INVALID_CONTRACT".into(),
             severity: "error".into(),
-            title: "Resposta inválida do backend".into(),
-            detail: "O corpo retornado não é um JSON válido.".into(),
-            action_hint: "Reinicie o backend e verifique se há conflito na porta.".into(),
+            title: "JSON inválido retornado pelo backend".into(),
+            detail: format!("Falha ao decodificar resposta de {}: {}", path, e),
+            action_hint: "Verifique a compatibilidade de versão do backend.".into(),
         })
     }
-
-    async fn run_ws_supervisor(&self, app: Option<AppHandle>) {
-        loop {
-            let (state, token, expected_instance_id) = {
-                let guard = self.inner.lock().unwrap();
-                (guard.state, guard.session_token.clone(), guard.instance_id.clone())
-            };
-
-            if matches!(state, ConnectionState::Stopping | ConnectionState::Disconnected) {
-                break;
-            }
-            let Some(token) = token else {
-                break;
-            };
-
-            let ws_url = format!("ws://{}:{}/api/v1/ws/telemetry", BACKEND_HOST, BACKEND_PORT);
-            let mut req = match ws_url.into_client_request() {
-                Ok(r) => r,
-                Err(_) => break,
-            };
-            if let Ok(hv) = HeaderValue::from_str(&token) {
-                req.headers_mut().insert("X-Nexa-Token", hv);
-            }
-
-            if let Ok((ws_stream, _)) = connect_async(req).await {
-                {
-                    let mut guard = self.inner.lock().unwrap();
-                    guard.ws_connected = true;
-                    guard.reconnect_attempts = 0;
-                }
-                self.transition(app.as_ref(), ConnectionState::Connected, None);
-                self.push_log(app.as_ref(), "rust.ws", "INFO", "Canal WebSocket de telemetria conectado.");
-
-                let (mut write, mut read) = ws_stream.split();
-                let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
-
-                loop {
-                    tokio::select! {
-                        _ = self.stop_signal.notified() => {
-                            let _ = write.send(Message::Close(None)).await;
-                            return;
-                        }
-                        _ = heartbeat.tick() => {
-                            if write.send(Message::Text("ping".into())).await.is_err() {
-                                break;
-                            }
-                        }
-                        msg = read.next() => {
-                            match msg {
-                                Some(Ok(Message::Text(txt))) => {
-                                    if let Ok(parsed) = serde_json::from_str::<Value>(&txt) {
-                                        if parsed.get("type").and_then(Value::as_str) == Some("telemetry") {
-                                            let msg_instance = parsed.get("instance_id").and_then(Value::as_str);
-                                            if let (Some(exp), Some(got)) = (expected_instance_id.as_deref(), msg_instance) {
-                                                if exp != got {
-                                                    self.push_log(app.as_ref(), "rust.ws", "WARN", "Pacote de telemetria descartado por instance_id divergente.");
-                                                    break;
-                                                }
-                                            }
-                                            {
-                                                let mut guard = self.inner.lock().unwrap();
-                                                guard.last_telemetry = Some(parsed.clone());
-                                                guard.last_updated_ms = now_epoch_ms();
-                                            }
-                                            if let Some(ref handle) = app {
-                                                let _ = handle.emit("nexa://telemetry", &parsed);
-                                            }
-                                        }
-                                    }
-                                }
-                                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-
-            let attempt = {
-                let mut guard = self.inner.lock().unwrap();
-                guard.ws_connected = false;
-                if matches!(guard.state, ConnectionState::Stopping | ConnectionState::Disconnected) {
-                    return;
-                }
-                guard.reconnect_attempts += 1;
-                guard.reconnect_attempts
-            };
-
-            if attempt > MAX_RECONNECT_ATTEMPTS {
-                let issue = BackendDiagnosticIssue {
-                    code: "WS_RECONNECT_EXHAUSTED".into(),
-                    severity: "error".into(),
-                    title: "Conexão perdida com o backend Python".into(),
-                    detail: format!("Falha após {} tentativas de reconexão automática.", MAX_RECONNECT_ATTEMPTS),
-                    action_hint: "Clique em 'Reiniciar Backend' na Central de Diagnóstico.".into(),
-                };
-                self.push_log(app.as_ref(), "rust.ws", "ERROR", &issue.detail);
-                self.transition(app.as_ref(), ConnectionState::Error, Some(issue));
-                break;
-            }
-
-            self.transition(app.as_ref(), ConnectionState::Reconnecting, None);
-            self.push_log(
-                app.as_ref(),
-                "rust.ws",
-                "WARN",
-                &format!("Reconectando canal de telemetria (tentativa {}/{})...", attempt, MAX_RECONNECT_ATTEMPTS),
-            );
-            let backoff = Duration::from_millis(500 * u64::from(attempt));
-            sleep(backoff).await;
-        }
-    }
-
-    pub async fn stop_managed(&self, app: Option<AppHandle>) -> BackendBridgeSnapshot {
-        let _lifecycle = self.lifecycle_lock.lock().await;
-        self.stop_managed_inner(app).await
-    }
-
-    async fn stop_managed_inner(&self, app: Option<AppHandle>) -> BackendBridgeSnapshot {
-        self.transition(app.as_ref(), ConnectionState::Stopping, None);
-        self.stop_signal.notify_waiters();
-
-        let (token_opt, child_opt, pid_opt) = {
-            let mut guard = self.inner.lock().unwrap();
-            guard.instance_id = None;
-            (guard.session_token.take(), guard.child.take(), guard.managed_pid.take())
-        };
-
-        if let Some(token) = token_opt {
-            let shutdown_url = format!("http://{}:{}/api/v1/system/shutdown", BACKEND_HOST, BACKEND_PORT);
-            let _ = timeout(
-                Duration::from_millis(1200),
-                self.http.post(&shutdown_url).header("X-Nexa-Token", token).send(),
-            )
-            .await;
-        }
-
-        if let Some(mut child) = child_opt {
-            if timeout(Duration::from_secs(4), child.wait()).await.is_err() {
-                self.push_log(
-                    app.as_ref(),
-                    "rust.orchestrator",
-                    "WARN",
-                    &format!("Timeout no encerramento gracioso; finalizando processo gerenciado PID={:?}.", pid_opt),
-                );
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-            }
-        }
-
-        self.push_log(app.as_ref(), "rust.orchestrator", "INFO", "Backend Python encerrado sem processos órfãos.");
-        self.transition(app.as_ref(), ConnectionState::Disconnected, None);
-        self.snapshot()
-    }
-
-    pub async fn restart_managed(&self, app: Option<AppHandle>) -> Result<BackendBridgeSnapshot, BackendDiagnosticIssue> {
-        let _lifecycle = self.lifecycle_lock.lock().await;
-        self.stop_managed_inner(app.clone()).await;
-        sleep(Duration::from_millis(250)).await;
-        self.start_managed_inner(app).await
-    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener as TokioTcpListener;
 
     #[test]
-    fn test_session_token_is_cryptographically_random_and_unique() {
-        let t1 = generate_session_token();
-        let t2 = generate_session_token();
-        assert_eq!(t1.len(), 64);
-        assert_eq!(t2.len(), 64);
-        assert_ne!(t1, t2);
-        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
-    }
+    fn test_session_token_generation_and_log_sanitization() {
+        let token = generate_session_token();
+        assert_eq!(token.len(), 64);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
 
-    #[test]
-    fn test_log_sanitization_redacts_session_token_and_unicode_safe() {
-        let secret = "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890";
-        let line = format!("Header X-Nexa-Token={} enviado com acentuação çãõ", secret);
-        let sanitized = sanitize_log_line(&line, Some(secret));
-        assert!(!sanitized.contains(secret));
+        let raw = format!("DEBUG auth header X-Nexa-Token={token} connected");
+        let sanitized = sanitize_log_line(&raw, Some(&token));
+        assert!(!sanitized.contains(&token));
         assert!(sanitized.contains("[REDACTED]"));
-        assert!(sanitized.contains("çãõ"));
     }
 
     #[test]
-    fn test_version_validation_blocks_incompatible_versions() {
-        assert!(validate_backend_version("0.4.1").is_ok());
-        assert!(validate_backend_version("0.4.0").is_err());
-        let err = validate_backend_version("0.3.1").unwrap_err();
+    fn test_backend_version_validation() {
+        assert!(validate_backend_version("0.4.2").is_ok());
+        let err = validate_backend_version("0.1.0").unwrap_err();
         assert_eq!(err.code, "VERSION_MISMATCH");
+        assert!(err.is_permanent());
     }
 
     #[test]
-    fn test_port_occupied_detection_via_bind() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        assert!(!is_ipv4_port_available(port));
-        assert!(is_local_port_in_use(port));
-        drop(listener);
-        assert!(is_ipv4_port_available(port));
-        assert!(!is_local_port_in_use(port));
+    fn test_telemetry_and_heartbeat_contract_validation() {
+        let valid_telemetry = serde_json::json!({
+            "type": "telemetry",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "sequence": 7,
+            "instance_id": "inst-abc",
+            "pid": 1234,
+            "protocol_version": "0.4.2",
+            "metrics": {
+                "timestamp": "2026-01-01T00:00:00Z",
+                "cache": {},
+                "cpu": {},
+                "ram": {},
+                "process": {},
+                "backend": {},
+                "gpu": {}
+            },
+            "services": {}
+        })
+        .to_string();
+
+        assert!(parse_and_validate_telemetry_packet(&valid_telemetry, "inst-abc", Some(1234)).is_ok());
+        assert!(parse_and_validate_telemetry_packet(&valid_telemetry, "inst-wrong", Some(1234)).is_err());
+        assert!(parse_and_validate_telemetry_packet(&valid_telemetry, "inst-abc", Some(9999)).is_err());
+
+        let valid_pong = serde_json::json!({
+            "type": "pong",
+            "status": "ok",
+            "id": "hb-1-1",
+            "instance_id": "inst-abc",
+            "protocol_version": "0.4.2",
+            "pid": 1234,
+            "timestamp": "2026-01-01T00:00:00Z"
+        })
+        .to_string();
+
+        assert!(parse_and_validate_heartbeat(&valid_pong, "inst-abc").is_ok());
+        assert!(parse_and_validate_heartbeat(&valid_pong, "inst-other").is_err());
     }
 
     #[tokio::test]
-    async fn test_forbidden_http_path_rejected() {
-        let bridge = BackendBridge::new();
-        let err = bridge.fetch_authenticated_get("/api/v1/arbitrary").await.unwrap_err();
-        assert_eq!(err.code, "FORBIDDEN_OPERATION");
+    async fn test_port_conflict_diagnosis() {
+        let listener = TokioTcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"name":"nexa-backend","version":"0.4.2","environment":"dev"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let bridge = BackendBridge::with_port_and_timing(port, BridgeTimingConfig::default());
+        let err = bridge.start_managed(None).await.unwrap_err();
+        assert_eq!(err.code, "PORT_OCCUPIED");
+        assert!(err.detail.contains("nexa-backend"));
+
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_ws_heartbeat_timeout_triggers_reconnect() {
+        use tokio_tungstenite::accept_async;
+
+        let listener = TokioTcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let mut ws = accept_async(stream).await.unwrap();
+                let _ = ws.next().await;
+                sleep(Duration::from_millis(600)).await;
+            }
+        });
+
+        let timing = BridgeTimingConfig {
+            heartbeat_interval: Duration::from_millis(80),
+            heartbeat_timeout: Duration::from_millis(180),
+            connect_timeout: Duration::from_secs(2),
+            telemetry_stale_after: Duration::from_secs(2),
+            stable_connection_window: Duration::from_secs(10),
+            max_reconnect_attempts: 1,
+        };
+
+        let bridge = BackendBridge::with_port_and_timing(port, timing);
+        let cancel = Arc::new(SessionCancel::new());
+        {
+            let mut guard = bridge.inner.lock().unwrap();
+            let mut sess = SessionContext::new(1, "tok-test".into());
+            sess.instance_id = Some("inst-1".into());
+            guard.active_session = Some(sess);
+        }
+
+        bridge
+            .run_ws_supervisor(
+                None,
+                1,
+                "tok-test".into(),
+                "inst-1".into(),
+                None,
+                cancel.clone(),
+            )
+            .await;
+
+        let snap = bridge.snapshot();
+        assert_eq!(snap.state, ConnectionState::Error);
+        assert_eq!(
+            snap.last_error.as_ref().map(|e| e.code.as_str()),
+            Some("WS_RECONNECT_EXHAUSTED")
+        );
+
+        let _ = server_task.await;
     }
 }

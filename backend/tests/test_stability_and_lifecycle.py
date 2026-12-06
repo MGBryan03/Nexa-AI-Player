@@ -74,3 +74,73 @@ def test_structured_jsonl_logging_with_unicode(monkeypatch, tmp_path):
     assert log_file.exists()
     lines = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert any("acentuação: çãõéíóú!" in entry["message"] for entry in lines)
+
+
+def test_log_rotation_creates_backup_files(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "log_to_file", True)
+    monkeypatch.setattr(settings, "logs_dir", tmp_path)
+    monkeypatch.setattr(settings, "log_max_bytes", 1024)
+    monkeypatch.setattr(settings, "log_backup_count", 2)
+
+    shutdown_logging()
+    configure_logging()
+    for idx in range(70):
+        log_event("INFO", "rotation_test", "entry", f"Log estruturado #{idx} - preenchimento para rotação")
+    shutdown_logging()
+
+    files = list(Path(tmp_path).glob("backend.jsonl*"))
+    assert len(files) >= 2
+
+
+def test_stale_sample_detection_when_timestamp_is_old(auth_headers):
+    app = create_app()
+    with TestClient(app) as client:
+        assert hardware_monitor._cached_sample is not None
+        hardware_monitor._cached_sample.collected_monotonic -= settings.stale_threshold_seconds + 2.0
+        res = client.get("/api/v1/system/metrics", headers=auth_headers)
+        assert res.status_code == 200
+        body = res.json()
+        assert body["cache"]["is_stale"] is True
+        assert body["cache"]["sample_age_seconds"] > settings.stale_threshold_seconds
+
+
+def test_monitor_recovers_after_transient_collection_failure(monkeypatch, auth_headers):
+    original_read = hardware_monitor._read_raw_sample
+    state = {"fail": True}
+
+    def flaky_read(sequence: int):
+        if sequence == 2 and state["fail"]:
+            state["fail"] = False
+            raise RuntimeError("Falha transitória simulada")
+        return original_read(sequence)
+
+    monkeypatch.setattr(hardware_monitor, "_read_raw_sample", flaky_read)
+    app = create_app()
+    with TestClient(app) as client:
+        time.sleep(0.75)
+        res = client.get("/api/v1/system/metrics", headers=auth_headers)
+        assert res.status_code == 200
+        assert hardware_monitor._consecutive_failures == 0
+        assert res.json()["backend"]["status"] in ("RUNNING", "AVAILABLE")
+
+
+def test_heartbeat_endpoint_and_ws_json_ping_pong(auth_headers):
+    app = create_app()
+    with TestClient(app) as client:
+        hb = client.get("/api/v1/heartbeat", headers=auth_headers)
+        assert hb.status_code == 200
+        hb_data = hb.json()
+        assert hb_data["status"] == "alive"
+        assert hb_data["protocol_version"] == "0.4.2"
+        assert hb_data["instance_id"] == hardware_monitor.instance_id
+
+        with client.websocket_connect("/api/v1/ws/telemetry", headers=auth_headers) as ws:
+            first = ws.receive_json()
+            assert first["type"] == "telemetry"
+            ws.send_text('{"type":"ping","id":"hb-42"}')
+            pong = ws.receive_json()
+            while pong.get("type") == "telemetry":
+                pong = ws.receive_json()
+            assert pong["type"] == "pong"
+            assert pong["id"] == "hb-42"
+            assert pong["instance_id"] == hardware_monitor.instance_id

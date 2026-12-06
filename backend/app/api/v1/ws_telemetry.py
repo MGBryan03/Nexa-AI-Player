@@ -1,3 +1,4 @@
+import json
 import asyncio
 from collections import deque
 import contextlib
@@ -68,13 +69,26 @@ async def telemetry_stream(websocket: WebSocket) -> None:
             return
         msg_timestamps.append(now)
 
-        if raw_msg.strip().lower() == "ping":
+        stripped = raw_msg.strip()
+        is_ping = stripped.lower() == "ping"
+        ping_id = None
+        if not is_ping and stripped.startswith("{"):
+            try:
+                parsed_msg = json.loads(stripped)
+                if isinstance(parsed_msg, dict) and parsed_msg.get("type") == "ping":
+                    is_ping = True
+                    ping_id = parsed_msg.get("id")
+            except json.JSONDecodeError:
+                pass
+        if is_ping:
             await asyncio.wait_for(
                 websocket.send_json(
                     {
                         "type": "pong",
+                        "id": ping_id,
                         "timestamp": datetime.now(timezone.utc).isoformat(),
                         "instance_id": hardware_monitor.instance_id,
+                        "protocol_version": settings.protocol_version,
                     }
                 ),
                 timeout=SEND_TIMEOUT_SECONDS,

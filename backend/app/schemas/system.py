@@ -40,7 +40,7 @@ class RootIdentityResponse(BaseModel):
 class HealthResponse(BaseModel):
     status: Literal["healthy", "degraded"]
     version: str
-    protocol_version: str = "0.4.1"
+    protocol_version: str = "0.4.2"
     instance_id: str
     pid: int = Field(ge=1)
     environment: str
@@ -122,3 +122,10 @@ class SystemMetricsResponse(BaseModel):
     process: ProcessMetrics
     backend: BackendRuntimeMetrics
     gpu: GPUImplementationStatus
+
+class HeartbeatResponse(BaseModel):
+    status: Literal["alive"] = "alive"
+    instance_id: str
+    protocol_version: str = "0.4.2"
+    pid: int = Field(ge=1)
+    timestamp: datetime

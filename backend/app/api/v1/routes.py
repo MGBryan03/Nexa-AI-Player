@@ -10,6 +10,7 @@ from app.core.logger import log_event
 from app.core.security import require_session_token
 from app.schemas.system import (
     HealthResponse,
+    HeartbeatResponse,
     ServiceStatus,
     ServicesSummaryResponse,
     SystemInfoResponse,
@@ -53,6 +54,18 @@ async def get_health() -> HealthResponse:
         uptime_seconds=hardware_monitor.uptime_seconds,
         timestamp=datetime.now(timezone.utc),
         services_summary=summary.by_status,
+    )
+
+
+
+@router.get("/heartbeat", response_model=HeartbeatResponse, summary="Verificação rápida de heartbeat")
+async def get_heartbeat() -> HeartbeatResponse:
+    return HeartbeatResponse(
+        status="alive",
+        instance_id=hardware_monitor.instance_id,
+        protocol_version=settings.protocol_version,
+        pid=os.getpid(),
+        timestamp=datetime.now(timezone.utc),
     )
 
 @router.get("/system/info", response_model=SystemInfoResponse, summary="Informações estáticas do sistema")
