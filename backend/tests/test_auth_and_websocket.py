@@ -23,12 +23,10 @@ def clean_state(monkeypatch):
 def test_http_endpoints_reject_missing_or_invalid_token():
     app = create_app()
     with TestClient(app) as client:
-        # Identidade raiz permanece acessível para verificação inicial
         root = client.get("/")
         assert root.status_code == 200
-        assert root.json()["version"] == "0.4.0"
+        assert root.json()["version"] == "0.4.1"
 
-        # Rotas /api/v1 exigem token válido
         res_missing = client.get("/api/v1/health")
         assert res_missing.status_code == 401
         assert res_missing.json()["error"]["code"] == "UNAUTHORIZED"
@@ -36,18 +34,45 @@ def test_http_endpoints_reject_missing_or_invalid_token():
         res_wrong = client.get("/api/v1/system/metrics", headers={"X-Nexa-Token": "token-invalido"})
         assert res_wrong.status_code == 401
 
-def test_websocket_rejects_unauthenticated_connection():
+def test_websocket_rejects_unauthenticated_and_query_string_token():
     app = create_app()
     with TestClient(app) as client:
-        with pytest.raises(WebSocketDisconnect) as exc_info:
+        with pytest.raises(WebSocketDisconnect) as exc_missing:
             with client.websocket_connect("/api/v1/ws/telemetry"):
                 pass
-        assert exc_info.value.code == 1008
+        assert exc_missing.value.code == 1008
 
-        with pytest.raises(WebSocketDisconnect) as exc_info_wrong:
+        # Fase 04.1 (Item 7.1): token pela URL deve ser estritamente rejeitado
+        with pytest.raises(WebSocketDisconnect) as exc_query:
+            with client.websocket_connect(f"/api/v1/ws/telemetry?token={TEST_SESSION_TOKEN}"):
+                pass
+        assert exc_query.value.code == 1008
+
+        with pytest.raises(WebSocketDisconnect) as exc_wrong:
             with client.websocket_connect("/api/v1/ws/telemetry", headers={"X-Nexa-Token": "errado"}):
                 pass
-        assert exc_info_wrong.value.code == 1008
+        assert exc_wrong.value.code == 1008
+
+def test_websocket_rejects_external_origin_and_oversized_payload():
+    app = create_app()
+    with TestClient(app) as client:
+        with pytest.raises(WebSocketDisconnect) as exc_origin:
+            with client.websocket_connect(
+                "/api/v1/ws/telemetry",
+                headers={"X-Nexa-Token": TEST_SESSION_TOKEN, "Origin": "https://example.com"},
+            ):
+                pass
+        assert exc_origin.value.code == 1008
+
+        with client.websocket_connect(
+            "/api/v1/ws/telemetry",
+            headers={"X-Nexa-Token": TEST_SESSION_TOKEN},
+        ) as ws:
+            _ = ws.receive_json()
+            ws.send_text("x" * 2048)
+            with pytest.raises(WebSocketDisconnect) as exc_big:
+                ws.receive_json()
+            assert exc_big.value.code == 1009
 
 def test_websocket_authenticated_telemetry_and_ping_pong():
     app = create_app()
@@ -59,6 +84,9 @@ def test_websocket_authenticated_telemetry_and_ping_pong():
             msg = ws.receive_json()
             assert msg["type"] == "telemetry"
             assert msg["sequence"] >= 1
+            assert msg["protocol_version"] == "0.4.1"
+            assert len(msg["instance_id"]) >= 32
+            assert msg["pid"] >= 1
             assert "cpu" in msg["metrics"]
             assert "ram" in msg["metrics"]
             assert msg["services"]["total"] == 10
@@ -66,3 +94,4 @@ def test_websocket_authenticated_telemetry_and_ping_pong():
             ws.send_text("ping")
             pong = ws.receive_json()
             assert pong["type"] == "pong"
+            assert pong["instance_id"] == msg["instance_id"]

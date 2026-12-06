@@ -40,6 +40,9 @@ class RootIdentityResponse(BaseModel):
 class HealthResponse(BaseModel):
     status: Literal["healthy", "degraded"]
     version: str
+    protocol_version: str = "0.4.1"
+    instance_id: str
+    pid: int = Field(ge=1)
     environment: str
     uptime_seconds: float = Field(ge=0)
     timestamp: datetime

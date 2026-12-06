@@ -23,7 +23,7 @@ describe("backendBridge contracts & sanitization", () => {
       timestamp: "2026-12-06T20:00:00Z",
       health: {
         status: "ok",
-        version: "0.4.0",
+        version: "0.4.1",
         uptime_seconds: 12.5,
         monitoring_enabled: true,
         stale: false,
@@ -55,7 +55,7 @@ describe("backendBridge contracts & sanitization", () => {
         ...createDisconnectedSnapshot(),
         state: "CONNECTED",
         managedPid: 4321,
-        backendVersion: "0.4.0",
+        backendVersion: "0.4.1",
         httpLatencyMs: 6,
         wsConnected: true,
       },

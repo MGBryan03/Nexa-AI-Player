@@ -54,7 +54,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
-        description="Núcleo de processamento local do Nexa AI Player (Fase 03.1).",
+        description="Núcleo de processamento local do Nexa AI Player (Fase 04.1).",
         docs_url="/docs",
         redoc_url=None,
         openapi_url="/openapi.json",

@@ -76,6 +76,7 @@ export type TelemetryPacket = z.infer<typeof TelemetryPacketSchema>;
 export const BackendBridgeSnapshotSchema = z.object({
   state: ConnectionStateSchema,
   managedPid: z.number().nullable(),
+  instanceId: z.string().nullable().optional().default(null),
   backendVersion: z.string().nullable(),
   expectedVersion: z.string(),
   host: z.string(),
@@ -124,8 +125,9 @@ export function createDisconnectedSnapshot(): BackendBridgeSnapshot {
   return {
     state: "DISCONNECTED",
     managedPid: null,
+    instanceId: null,
     backendVersion: null,
-    expectedVersion: "0.4.0",
+    expectedVersion: "0.4.1",
     host: "127.0.0.1",
     port: 8765,
     httpLatencyMs: null,
@@ -231,13 +233,14 @@ export function buildSanitizedDiagnosticsReport(params: {
 }): string {
   const report = {
     generatedAt: new Date().toISOString(),
-    appVersion: "0.4.0",
+    appVersion: "0.4.1",
     runtime: isTauriRuntime() ? "tauri-desktop" : "browser-preview",
     connection: {
       state: params.snapshot.state,
       host: params.snapshot.host,
       port: params.snapshot.port,
       managedPid: params.snapshot.managedPid,
+      instanceId: params.snapshot.instanceId ?? null,
       backendVersion: params.snapshot.backendVersion,
       expectedVersion: params.snapshot.expectedVersion,
       httpLatencyMs: params.snapshot.httpLatencyMs,

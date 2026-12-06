@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod backend_bridge;
 use crate::storage::ErrorCode;
-use backend_bridge::{BackendBridge, BackendBridgeSnapshot, BackendLogEntry};
+use backend_bridge::{BackendBridge, BackendBridgeSnapshot, BackendLogEntry, ConnectionState};
 mod storage;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -32,7 +32,7 @@ fn os_version() -> Option<String> {
     #[cfg(not(windows))] { None }
 }
 #[tauri::command]
-fn desktop_diagnostics(window: tauri::WebviewWindow, app: tauri::AppHandle, runtime: State<'_, Runtime>) -> NativeResult<Value> {
+fn desktop_diagnostics(window: tauri::WebviewWindow, app: tauri::AppHandle, runtime: State<'_, Runtime>, bridge: State<'_, BackendBridge>) -> NativeResult<Value> {
     check_main(&window)?; ready(&runtime)?;
     let disk = runtime.disk.lock().map_err(|_| lock_error())?;
     let p = disk.window_preferences()?;
@@ -40,15 +40,22 @@ fn desktop_diagnostics(window: tauri::WebviewWindow, app: tauri::AppHandle, runt
     for (name, folder) in [("Modelos","models"),("Datasets","datasets"),("Sessões de treinamento","training-sessions"),("Resultados de simulação","simulation-results")] { dirs.push((name,disk.data.join(folder))); }
     let directories: Vec<Value> = dirs.iter().map(|(name,path)| json!({"name":name,"path":path.to_string_lossy(),"accessible": storage::reject_link(path).is_ok() && std::fs::read_dir(path).is_ok()})).collect();
     let directories_ok = directories.iter().all(|d| d["accessible"] == true);
+    let bridge_snap = bridge.snapshot();
+    let backend_connected = bridge_snap.state == ConnectionState::Connected;
+    let proc_detail = match bridge_snap.managed_pid {
+        Some(pid) if backend_connected => format!("PID desktop {} e backend Python local ativo (PID {}).", std::process::id(), pid),
+        Some(pid) => format!("PID desktop {} (backend PID {} em transição/reconexão).", std::process::id(), pid),
+        None => format!("PID desktop {} (backend Python aguardando inicialização).", std::process::id()),
+    };
     Ok(json!({
         "version":app.package_info().version.to_string(), "environment":"tauri", "mode":if cfg!(debug_assertions) {"development"} else {"production"},
         "os":std::env::consts::OS, "osVersion":os_version(), "architecture":std::env::consts::ARCH,
         "dataDirectory":disk.data.to_string_lossy(), "process":{"pid":std::process::id(),"uptimeSeconds":runtime.started.elapsed().as_secs()}, "state":"ready",
         "rememberWindow":p.remember, "directories":directories,
-        "services":{"diagnostics":true,"storage":true,"windowManagement":true,"nativeCapture":false,"hardwareMonitoring":false,"pythonBackend":false,"vision":false,"simulation":false,"agents":false},
+        "services":{"diagnostics":true,"storage":true,"windowManagement":true,"nativeCapture":false,"hardwareMonitoring":backend_connected,"pythonBackend":backend_connected,"vision":false,"simulation":false,"agents":false},
         "checks":[{"name":"Diretórios locais","ok":directories_ok,"detail":if directories_ok {"Diretórios acessíveis no perfil do usuário."} else {"Um ou mais diretórios não estão acessíveis."}},
         {"name":"Registros JSON","ok":disk.read_all().is_ok(),"detail":"Leitura e validação dos registros próprios do aplicativo."},
-        {"name":"Processo próprio","ok":true,"detail":"PID obtido do processo Nexa; nenhum processo filho iniciado."}]
+        {"name":"Processo próprio","ok":true,"detail":proc_detail}]
     }))
 }
 #[tauri::command]

@@ -1,6 +1,7 @@
 import socket
 import sys
 import uvicorn
+from app.api.v1.routes import register_uvicorn_server
 from app.core.config import settings
 from app.core.logger import configure_logging, log_event, shutdown_logging
 
@@ -27,7 +28,7 @@ def main() -> None:
         sys.exit(1)
 
     try:
-        uvicorn.run(
+        config = uvicorn.Config(
             "app.main:app",
             host=settings.host,
             port=settings.port,
@@ -37,6 +38,9 @@ def main() -> None:
             proxy_headers=False,
             server_header=False,
         )
+        server = uvicorn.Server(config)
+        register_uvicorn_server(server)
+        server.run()
     except Exception as exc:
         log_event(
             "CRITICAL",

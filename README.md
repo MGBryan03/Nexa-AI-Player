@@ -1,56 +1,40 @@
-# Nexa AI Player · Fase 02
+# Nexa AI Player · v0.4.1 (Fase 04.1 — Hardening IPC & Integração Desktop)
 
-Fundação operacional preservada e implementação desktop Tauri 2 / Rust. **Fase aguardando validação local Windows**: não declarar o aplicativo nativo homologado até compilar e executar em Windows 11 x64.
+Aplicação desktop nativa (**Tauri 2 + Rust + React 19**) integrada ao backend local de processamento (**Python 3.11 + FastAPI + Uvicorn**) exclusivamente via loopback IPv4 (`127.0.0.1:8765`).
 
-## Desenvolvimento web
+## Arquitetura de Comunicação & Segurança (v0.4.1)
+
+- **Supervisor único de processo**: O runtime nativo **Rust** é o único responsável por iniciar, monitorar e encerrar o processo filho Python (`backend/run.py`), garantindo desligamento gracioso sem processos órfãos.
+- **Autenticação efêmera por instância**: A cada inicialização, o Rust gera um `NEXA_SESSION_TOKEN` criptograficamente aleatório (32 bytes / 64 hex) injetado apenas via variável de ambiente ao processo filho, exigido via cabeçalho `X-Nexa-Token` em todas as rotas HTTP protegidas e no handshake WebSocket.
+- **Identidade única de instância (`instance_id`) e protocolo (`0.4.1`)**: O backend gera um `instance_id` exclusivo por execução e o valida continuamente nos endpoints HTTP e nos quadros WebSocket de telemetria, impedindo conexão silenciosa com instâncias antigas ou processos externos na porta `8765`.
+- **Logs sanitizados**: Tokens e cabeçalhos sensíveis são mascarados (`[REDACTED]`) antes de qualquer armazenamento ou emissão para a Central de Diagnóstico.
+- **Isolamento local estrito**: Bind exclusivo em `127.0.0.1` (sem exposição LAN/WAN), sem privilégios elevados, sem injeção em processos externos e sem acesso à memória de terceiros.
+
+## Requisitos de Ambiente
+
+- **Bun** (gerenciador e build frontend)
+- **Rust stable (MSVC)** + Windows SDK + WebView2 (para runtime desktop Tauri 2)
+- **Python 3.11.x** (obrigatório para o ambiente virtual `backend/.venv`)
+
+## Comandos Principais
 
 ```sh
+# 1. Instalar dependências frontend e preparar ambiente Python 3.11
 bun install
-bun run dev
-bun run test -- --maxWorkers=2
-```
+bun run backend:setup
+bun run backend:check
 
-React 19, TypeScript strict, TanStack Start/Vite, Tailwind v4, shadcn/ui, Zustand e Zod. Oito rotas: /, /capture, /vision, /agents, /training, /models, /monitoring e /settings. A versão web SSR/Lovable permanece independente de Tauri e sem chamadas nativas.
-
-## Desktop Windows
-
-Instalar Rust stable MSVC, C++ Build Tools, Windows SDK, WebView2 e Bun. Nenhum Python, SQLite ou pacote pesado de IA necessário.
-
-```powershell
-bun install
+# 2. Executar em modo Desktop Tauri (inicia UI + supervisor Rust + backend Python)
 bun run desktop:dev
-# Após testar a janela:
-powershell -NoProfile -File .\scripts\windows-check.ps1
-powershell -NoProfile -File .\scripts\windows-build.ps1
+
+# 3. Executar suíte completa de testes e linters das 3 camadas
+bun run backend:lint
+bun run backend:test
+bun run desktop:test:rust
+bun run test
 ```
 
-Tauri inicia uma entrada estática Vite separada em 127.0.0.1:1420 e embute `dist-desktop` em produção. Reutiliza a mesma árvore TanStack e os componentes, sem Electron ou servidor SSR dentro do desktop. Bundle NSIS habilitado para usuário atual, sem administrador; assinatura ainda não configurada.
+## Escopo Atual & Próximas Fases
 
-## Implementado nesta fase
-
-- IPC Rust para versão, OS/build Windows, arquitetura, diretório, PID próprio, uptime, estado e disponibilidade de serviços.
-- Diagnóstico em Configurações: dados nativos obtidos ou estado explícito de indisponibilidade no navegador.
-- Diretórios do usuário para configurações/logs/cache/modelos/datasets/sessões/resultados.
-- Persistência JSON nativa restrita a cinco registros, respostas validadas, escrita atômica e confirmação antes de anunciar sucesso. Web mantém localStorage.
-- Janela principal nativa, dimensões lógicas/DPI, minimizar/maximizar/restaurar/fechar, persistência opcional de geometria e recuperação off-screen.
-- Inicialização controlada, eventos de lifecycle, fila de gravação no encerramento; nenhum processo filho ou agente iniciado.
-- Ícone NEXA, capabilities mínimas, CSP ativa e scripts PowerShell.
-
-## Funcionalidades anteriores preservadas
-
-Dashboard, sidebar, painéis de captura, perfis, registro de agentes e cenários, metadados de modelos com import/export JSON, vídeo local, logs e emergência. Nenhum agente inicia automaticamente; execução continua bloqueada porque o simulador não foi implementado. Demonstrações continuam identificadas e metas não equivalem a medições.
-
-## Ainda não implementado / não validado
-
-Captura nativa, listagem de janelas externas, overlay, telemetria hardware, backend Python, visão, simulação, treinamento, execução autônoma e SQLite. Não há instalador/executável Windows entregue. Não houve compilação/execução nativa nem validação DPI/NSIS/WebView2 Windows neste ambiente. Não foi iniciada a Fase 03.
-
-Dados web não são migrados silenciosamente para o desktop. `.gitignore` é protegido pela plataforma: aplicar `docs/gitignore-local.txt` no checkout local antes de gerar target/dist-desktop/gen/datasets/pesos. Não versionar artefatos gerados.
-
-## Documentação
-
-- `docs/windows.md`: pré-requisitos, comandos PowerShell, artefatos e checklist de homologação.
-- `docs/desktop-ipc.md`: comandos, erros, lifecycle e permissões.
-- `docs/relatorio-fase-02.md`: implementações, verificações, arquivos e pendências.
-- `docs/contracts.md`: contratos de serviços futuros da fundação.
-
-Hardware de referência: i7-11800H, GTX 1650, 8 GB RAM, Windows 11 x64; possível coexistência com BlueStacks. Sem privilégios elevados, evasão antitrapaça, DLL injection ou acesso à memória alheia.
+- **Implementado e validado (v0.4.1)**: Orquestração Rust <-> Python, autenticação local por token efêmero, telemetria real de CPU/RAM/Disco em tempo real via WebSocket, detecção de conflito de porta/instância, Central de Diagnóstico com logs sanitizados e persistência JSON atômica nativa.
+- **Ainda não implementado**: Captura nativa de tela/janela, overlay, inferência GPU/visão computacional, ambiente de simulação e execução autônoma de agentes.

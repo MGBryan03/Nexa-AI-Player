@@ -1,8 +1,12 @@
 import os
 import secrets
+from urllib.parse import urlparse
 from fastapi import Header, HTTPException, WebSocket, status
+from app.core.config import settings
 
 _RUNTIME_SESSION_TOKEN: str = os.environ.get("NEXA_SESSION_TOKEN", "").strip() or secrets.token_hex(32)
+ALLOWED_LOCAL_CLIENTS = {"127.0.0.1", "localhost"}
+ALLOWED_HOST_HEADERS = {"127.0.0.1", "localhost"}
 
 def get_session_token() -> str:
     return _RUNTIME_SESSION_TOKEN
@@ -24,7 +28,25 @@ async def require_session_token(x_nexa_token: str | None = Header(default=None, 
         )
 
 def extract_ws_token(websocket: WebSocket) -> str | None:
-    header_token = websocket.headers.get("x-nexa-token")
-    if header_token:
-        return header_token
-    return websocket.query_params.get("token")
+    return websocket.headers.get("x-nexa-token")
+
+def is_local_websocket_allowed(websocket: WebSocket) -> bool:
+    allowed_clients = set(ALLOWED_LOCAL_CLIENTS)
+    allowed_hosts = set(ALLOWED_HOST_HEADERS)
+    if settings.environment == "testing":
+        allowed_clients.add("testclient")
+        allowed_hosts.add("testserver")
+
+    client_host = websocket.client.host if websocket.client else ""
+    if client_host not in allowed_clients:
+        return False
+    raw_host = websocket.headers.get("host", "").split(":")[0].lower()
+    if raw_host and raw_host not in allowed_hosts:
+        return False
+    origin = websocket.headers.get("origin", "").strip()
+    if origin:
+        parsed = urlparse(origin)
+        origin_host = (parsed.hostname or "").lower()
+        if origin_host not in allowed_hosts and origin not in {"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"}:
+            return False
+    return True

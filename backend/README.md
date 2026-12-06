@@ -1,6 +1,6 @@
-# Nexa AI Player — Backend Local (Fase 03.1)
+# Nexa AI Player — Backend Local (v0.4.1)
 
-Núcleo de processamento local em **Python 3.11 + FastAPI + Uvicorn**, projetado para operar exclusivamente na interface local IPv4 (`127.0.0.1` / `localhost`) com baixo consumo de recursos (hardware alvo: Intel Core i5-9300H, 8 GB RAM, GTX 1650).
+Núcleo de processamento local em **Python 3.11 + FastAPI + Uvicorn**, projetado para operar exclusivamente na interface local IPv4 (`127.0.0.1:8765`) sob supervisão do runtime desktop Tauri/Rust.
 
 ## Requisitos de Ambiente
 - **Python 3.11.x** (obrigatório; versões distintas são bloqueadas pelos scripts de setup/verificação)
@@ -16,23 +16,22 @@ Núcleo de processamento local em **Python 3.11 + FastAPI + Uvicorn**, projetado
    ```bash
    bun run backend:check
    ```
-3. **Iniciar o servidor local (`http://127.0.0.1:8765`):**
+3. **Iniciar manualmente em modo desenvolvimento (`http://127.0.0.1:8765`):**
    ```bash
-   bun run backend:start
+   bun run backend:dev
    ```
-4. **Executar linter e testes automatizados (23 testes):**
+4. **Executar linter e testes automatizados:**
    ```bash
    bun run backend:lint
    bun run backend:test
    ```
-5. **Executar teste de estabilidade contínua (15 minutos):**
-   ```bash
-   backend/.venv/Scripts/python.exe backend/scripts/stability_test.py 900
-   ```
 
-## Endpoints Disponíveis (`/api/v1`)
-- `GET /` — Identidade, versão (`0.3.1`), ambiente e URLs de documentação OpenAPI (`/docs`, `/openapi.json`).
-- `GET /api/v1/health` — Saúde operacional (`healthy` ou `degraded`), uptime e resumo dos 10 serviços.
-- `GET /api/v1/system/info` — Informações reais de SO, CPU, runtime Python e status explicito de GPU (`NOT_IMPLEMENTED` até Fase 05).
-- `GET /api/v1/system/metrics` — Métricas reais de CPU, RAM e processo servidas via cache periódico (`sample_age_seconds`, `is_stale`, `sample_sequence`).
-- `GET /api/v1/services` — Estado em tempo real dos 10 serviços internos do sistema.
+## Contrato de Endpoints (`/api/v1` · Versão `0.4.1`)
+
+- `GET /` *(público local)* — Identidade (`Nexa AI Player Local Backend`), versão (`0.4.1`), `protocol_version` (`0.4.1`) e `instance_id`.
+- `GET /api/v1/health` *(requer `X-Nexa-Token`)* — Saúde operacional, PID do processo Python, `instance_id`, `protocol_version`, uptime e estado de telemetria.
+- `GET /api/v1/system/info` *(requer `X-Nexa-Token`)* — Informações reais de SO, CPU, RAM, runtime Python, `instance_id` e status explícito de GPU.
+- `GET /api/v1/system/metrics` *(requer `X-Nexa-Token`)* — Métricas reais de CPU, RAM e disco via cache periódico (`sample_age_seconds`, `stale`).
+- `GET /api/v1/services` *(requer `X-Nexa-Token`)* — Estado em tempo real dos serviços internos do sistema.
+- `POST /api/v1/system/shutdown` *(requer `X-Nexa-Token`)* — Encerramento gracioso autenticado invocado pelo supervisor Rust.
+- `WS /api/v1/ws/telemetry` *(requer `X-Nexa-Token`)* — Stream de telemetria em tempo real carimbado com `instance_id` e `protocol_version`.

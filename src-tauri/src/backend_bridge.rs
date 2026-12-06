@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
-    net::TcpStream,
+    net::TcpListener,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
@@ -14,7 +14,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
-    sync::Notify,
+    sync::{Mutex as AsyncMutex, Notify},
     time::{sleep, timeout},
 };
 use tokio_tungstenite::{
@@ -24,7 +24,8 @@ use tokio_tungstenite::{
 
 pub const BACKEND_HOST: &str = "127.0.0.1";
 pub const BACKEND_PORT: u16 = 8765;
-pub const EXPECTED_BACKEND_VERSION: &str = "0.4.0";
+pub const EXPECTED_BACKEND_VERSION: &str = "0.4.1";
+pub const EXPECTED_PROTOCOL_VERSION: &str = "0.4.1";
 pub const MAX_LOG_ENTRIES: usize = 500;
 pub const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 
@@ -65,6 +66,7 @@ pub struct BackendLogEntry {
 pub struct BackendBridgeSnapshot {
     pub state: ConnectionState,
     pub managed_pid: Option<u32>,
+    pub instance_id: Option<String>,
     pub backend_version: Option<String>,
     pub expected_version: String,
     pub host: String,
@@ -81,6 +83,15 @@ pub struct BackendBridgeSnapshot {
 struct RootIdentityPayload {
     name: String,
     version: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct HealthIdentityPayload {
+    version: String,
+    #[serde(default)]
+    protocol_version: String,
+    instance_id: String,
+    pid: u32,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -104,18 +115,22 @@ pub fn sanitize_log_line(raw: &str, session_token: Option<&str>) -> String {
         }
     }
     if cleaned.len() > 1500 {
-        cleaned.truncate(1500);
+        let mut end = 1500;
+        while !cleaned.is_char_boundary(end) && end > 0 {
+            end -= 1;
+        }
+        cleaned.truncate(end);
         cleaned.push_str("...[truncated]");
     }
     cleaned
 }
 
+pub fn is_ipv4_port_available(port: u16) -> bool {
+    TcpListener::bind((BACKEND_HOST, port)).is_ok()
+}
+
 pub fn is_local_port_in_use(port: u16) -> bool {
-    TcpStream::connect_timeout(
-        &format!("{}:{}", BACKEND_HOST, port).parse().unwrap(),
-        Duration::from_millis(250),
-    )
-    .is_ok()
+    !is_ipv4_port_available(port)
 }
 
 pub fn validate_backend_version(version: &str) -> Result<(), BackendDiagnosticIssue> {
@@ -180,6 +195,7 @@ struct InnerBridge {
     state: ConnectionState,
     child: Option<Child>,
     managed_pid: Option<u32>,
+    instance_id: Option<String>,
     session_token: Option<String>,
     backend_version: Option<String>,
     http_latency_ms: Option<u64>,
@@ -192,9 +208,18 @@ struct InnerBridge {
     next_log_id: u64,
 }
 
+impl Drop for InnerBridge {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct BackendBridge {
     inner: Arc<Mutex<InnerBridge>>,
+    lifecycle_lock: Arc<AsyncMutex<()>>,
     stop_signal: Arc<Notify>,
     http: reqwest::Client,
 }
@@ -212,6 +237,7 @@ impl BackendBridge {
                 state: ConnectionState::Disconnected,
                 child: None,
                 managed_pid: None,
+                instance_id: None,
                 session_token: None,
                 backend_version: None,
                 http_latency_ms: None,
@@ -223,6 +249,7 @@ impl BackendBridge {
                 logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
                 next_log_id: 1,
             })),
+            lifecycle_lock: Arc::new(AsyncMutex::new(())),
             stop_signal: Arc::new(Notify::new()),
             http,
         }
@@ -233,6 +260,7 @@ impl BackendBridge {
         BackendBridgeSnapshot {
             state: guard.state,
             managed_pid: guard.managed_pid,
+            instance_id: guard.instance_id.clone(),
             backend_version: guard.backend_version.clone(),
             expected_version: EXPECTED_BACKEND_VERSION.to_string(),
             host: BACKEND_HOST.to_string(),
@@ -295,6 +323,7 @@ impl BackendBridge {
             BackendBridgeSnapshot {
                 state: guard.state,
                 managed_pid: guard.managed_pid,
+                instance_id: guard.instance_id.clone(),
                 backend_version: guard.backend_version.clone(),
                 expected_version: EXPECTED_BACKEND_VERSION.to_string(),
                 host: BACKEND_HOST.to_string(),
@@ -312,7 +341,39 @@ impl BackendBridge {
         }
     }
 
+    async fn classify_occupied_port(&self) -> BackendDiagnosticIssue {
+        let root_url = format!("http://{}:{}/", BACKEND_HOST, BACKEND_PORT);
+        if let Ok(resp) = self.http.get(&root_url).send().await {
+            if let Ok(val) = resp.json().await {
+                let v: serde_json::Value = val;
+                let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                let ver = v.get("version").and_then(|x| x.as_str()).unwrap_or("desconhecida");
+                if name.to_lowercase().contains("nexa") {
+                    return BackendDiagnosticIssue {
+                        code: "PORT_OCCUPIED_BY_OTHER_INSTANCE".into(),
+                        severity: "error".into(),
+                        title: format!("Outra instância do Nexa AI Player já usa a porta {}", BACKEND_PORT),
+                        detail: format!("Existe um backend Nexa ativo (v{}) em 127.0.0.1:{} com outro token de sessão. O desktop não assume sessões de instâncias antigas.", ver, BACKEND_PORT),
+                        action_hint: "Feche a instância anterior do Nexa AI Player ou encerre o processo residual antes de reconectar.".into(),
+                    };
+                }
+            }
+        }
+        BackendDiagnosticIssue {
+            code: "PORT_OCCUPIED".into(),
+            severity: "error".into(),
+            title: format!("Porta local {} já está em uso", BACKEND_PORT),
+            detail: "Outro processo já ocupa 127.0.0.1:8765. O Nexa não encerra processos de terceiros automaticamente.".into(),
+            action_hint: "Feche o processo externo que está usando a porta 8765 e clique em Reconectar.".into(),
+        }
+    }
+
     pub async fn start_managed(&self, app: Option<AppHandle>) -> Result<BackendBridgeSnapshot, BackendDiagnosticIssue> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.start_managed_inner(app).await
+    }
+
+    async fn start_managed_inner(&self, app: Option<AppHandle>) -> Result<BackendBridgeSnapshot, BackendDiagnosticIssue> {
         {
             let guard = self.inner.lock().unwrap();
             if matches!(
@@ -335,14 +396,8 @@ impl BackendBridge {
             }
         };
 
-        if is_local_port_in_use(BACKEND_PORT) {
-            let issue = BackendDiagnosticIssue {
-                code: "PORT_OCCUPIED".into(),
-                severity: "error".into(),
-                title: format!("Porta local {} já está em uso", BACKEND_PORT),
-                detail: "Outro processo já ocupa 127.0.0.1:8765. O Nexa não encerra processos de terceiros automaticamente.".into(),
-                action_hint: "Feche o processo que está usando a porta 8765 ou aguarde sua liberação e clique em Reconectar.".into(),
-            };
+        if !is_ipv4_port_available(BACKEND_PORT) {
+            let issue = self.classify_occupied_port().await;
             self.push_log(app.as_ref(), "rust.orchestrator", "ERROR", &issue.detail);
             self.transition(app.as_ref(), ConnectionState::Error, Some(issue.clone()));
             return Err(issue);
@@ -408,6 +463,7 @@ impl BackendBridge {
             let mut guard = self.inner.lock().unwrap();
             guard.child = Some(child);
             guard.managed_pid = pid;
+            guard.instance_id = None;
             guard.session_token = Some(token.clone());
             guard.reconnect_attempts = 0;
         }
@@ -423,7 +479,7 @@ impl BackendBridge {
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut verified = false;
         while Instant::now() < deadline {
-            if let Ok(ok) = self.verify_identity_and_health(&token).await {
+            if let Ok(ok) = self.verify_identity_and_health(&token, pid).await {
                 if ok {
                     verified = true;
                     break;
@@ -443,7 +499,7 @@ impl BackendBridge {
                     action_hint: "Consulte os logs sanitizados na Central de Diagnóstico.".into(),
                 })
             };
-            self.stop_managed(app.clone()).await;
+            self.stop_managed_inner(app.clone()).await;
             self.transition(app.as_ref(), ConnectionState::Error, Some(issue.clone()));
             return Err(issue);
         }
@@ -460,7 +516,7 @@ impl BackendBridge {
         Ok(self.snapshot())
     }
 
-    async fn verify_identity_and_health(&self, token: &str) -> Result<bool, ()> {
+    async fn verify_identity_and_health(&self, token: &str, expected_pid: Option<u32>) -> Result<bool, ()> {
         let root_url = format!("http://{}:{}/", BACKEND_HOST, BACKEND_PORT);
         let t0 = Instant::now();
         let root_resp = self.http.get(&root_url).send().await.map_err(|_| ())?;
@@ -503,9 +559,43 @@ impl BackendBridge {
             return Ok(false);
         }
 
+        let health_info: HealthIdentityPayload = health_resp.json().await.map_err(|_| ())?;
+        if !health_info.protocol_version.is_empty() && health_info.protocol_version.trim() != EXPECTED_PROTOCOL_VERSION {
+            let mut guard = self.inner.lock().unwrap();
+            guard.last_error = Some(BackendDiagnosticIssue {
+                code: "PROTOCOL_MISMATCH".into(),
+                severity: "error".into(),
+                title: "Versão de protocolo incompatível".into(),
+                detail: format!(
+                    "Esperado protocolo {}, mas o backend respondeu {}.",
+                    EXPECTED_PROTOCOL_VERSION, health_info.protocol_version
+                ),
+                action_hint: "Execute 'bun run backend:setup' para sincronizar o backend.".into(),
+            });
+            return Ok(false);
+        }
+
+        if let Some(exp_pid) = expected_pid {
+            if health_info.pid != exp_pid {
+                let mut guard = self.inner.lock().unwrap();
+                guard.last_error = Some(BackendDiagnosticIssue {
+                    code: "PID_MISMATCH".into(),
+                    severity: "error".into(),
+                    title: "Conflito de identidade de processo".into(),
+                    detail: format!(
+                        "O servidor em 127.0.0.1:{} pertence ao PID {}, diferente do processo iniciado ({}).",
+                        BACKEND_PORT, health_info.pid, exp_pid
+                    ),
+                    action_hint: "Encerre instâncias anteriores do Nexa AI Player.".into(),
+                });
+                return Ok(false);
+            }
+        }
+
         let latency = t0.elapsed().as_millis() as u64;
         let mut guard = self.inner.lock().unwrap();
-        guard.backend_version = Some(identity.version);
+        guard.backend_version = Some(health_info.version);
+        guard.instance_id = Some(health_info.instance_id);
         guard.http_latency_ms = Some(latency);
         Ok(true)
     }
@@ -592,9 +682,9 @@ impl BackendBridge {
 
     async fn run_ws_supervisor(&self, app: Option<AppHandle>) {
         loop {
-            let (state, token) = {
+            let (state, token, expected_instance_id) = {
                 let guard = self.inner.lock().unwrap();
-                (guard.state, guard.session_token.clone())
+                (guard.state, guard.session_token.clone(), guard.instance_id.clone())
             };
 
             if matches!(state, ConnectionState::Stopping | ConnectionState::Disconnected) {
@@ -641,6 +731,13 @@ impl BackendBridge {
                                 Some(Ok(Message::Text(txt))) => {
                                     if let Ok(parsed) = serde_json::from_str::<Value>(&txt) {
                                         if parsed.get("type").and_then(Value::as_str) == Some("telemetry") {
+                                            let msg_instance = parsed.get("instance_id").and_then(Value::as_str);
+                                            if let (Some(exp), Some(got)) = (expected_instance_id.as_deref(), msg_instance) {
+                                                if exp != got {
+                                                    self.push_log(app.as_ref(), "rust.ws", "WARN", "Pacote de telemetria descartado por instance_id divergente.");
+                                                    break;
+                                                }
+                                            }
                                             {
                                                 let mut guard = self.inner.lock().unwrap();
                                                 guard.last_telemetry = Some(parsed.clone());
@@ -696,11 +793,17 @@ impl BackendBridge {
     }
 
     pub async fn stop_managed(&self, app: Option<AppHandle>) -> BackendBridgeSnapshot {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.stop_managed_inner(app).await
+    }
+
+    async fn stop_managed_inner(&self, app: Option<AppHandle>) -> BackendBridgeSnapshot {
         self.transition(app.as_ref(), ConnectionState::Stopping, None);
         self.stop_signal.notify_waiters();
 
         let (token_opt, child_opt, pid_opt) = {
             let mut guard = self.inner.lock().unwrap();
+            guard.instance_id = None;
             (guard.session_token.take(), guard.child.take(), guard.managed_pid.take())
         };
 
@@ -732,9 +835,10 @@ impl BackendBridge {
     }
 
     pub async fn restart_managed(&self, app: Option<AppHandle>) -> Result<BackendBridgeSnapshot, BackendDiagnosticIssue> {
-        self.stop_managed(app.clone()).await;
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.stop_managed_inner(app.clone()).await;
         sleep(Duration::from_millis(250)).await;
-        self.start_managed(app).await
+        self.start_managed_inner(app).await
     }
 }
 
@@ -754,27 +858,31 @@ mod tests {
     }
 
     #[test]
-    fn test_log_sanitization_redacts_session_token() {
+    fn test_log_sanitization_redacts_session_token_and_unicode_safe() {
         let secret = "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890";
-        let line = format!("Header X-Nexa-Token={} enviado", secret);
+        let line = format!("Header X-Nexa-Token={} enviado com acentuação çãõ", secret);
         let sanitized = sanitize_log_line(&line, Some(secret));
         assert!(!sanitized.contains(secret));
         assert!(sanitized.contains("[REDACTED]"));
+        assert!(sanitized.contains("çãõ"));
     }
 
     #[test]
     fn test_version_validation_blocks_incompatible_versions() {
-        assert!(validate_backend_version("0.4.0").is_ok());
+        assert!(validate_backend_version("0.4.1").is_ok());
+        assert!(validate_backend_version("0.4.0").is_err());
         let err = validate_backend_version("0.3.1").unwrap_err();
         assert_eq!(err.code, "VERSION_MISMATCH");
     }
 
     #[test]
-    fn test_port_occupied_detection() {
+    fn test_port_occupied_detection_via_bind() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        assert!(!is_ipv4_port_available(port));
         assert!(is_local_port_in_use(port));
         drop(listener);
+        assert!(is_ipv4_port_available(port));
         assert!(!is_local_port_in_use(port));
     }
 

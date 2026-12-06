@@ -17,7 +17,7 @@ describe("IPC desktop restrito", () => {
   });
   it("rejeita dados nativos inválidos sem substituir por simulação", async () => {
     native();
-    invoke.mockResolvedValue({ version: "0.2.0" });
+    invoke.mockResolvedValue({ version: "0.4.1" });
     await expect(desktopIpc.diagnostics()).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
   });
   it("preserva erros nativos tipados de acesso a arquivos", async () => {
@@ -53,7 +53,7 @@ describe("IPC desktop restrito", () => {
   });
   it("não aceita captura ou agentes como serviços implementados", () => {
     const serviceData = {
-      version: "0.2.0",
+      version: "0.4.1",
       environment: "tauri",
       mode: "production",
       os: "windows",

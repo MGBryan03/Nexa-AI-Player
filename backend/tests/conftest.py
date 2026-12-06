@@ -1,6 +1,9 @@
 import pytest
 import app.main as main_module
+from app.core.config import settings
 from app.core.security import set_session_token_for_tests
+
+settings.environment = "testing"
 
 TEST_SESSION_TOKEN = "test-session-token-nexa-v040-secret"
 

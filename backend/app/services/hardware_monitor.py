@@ -1,8 +1,11 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import os
 import platform
+import threading
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import psutil
@@ -37,16 +40,27 @@ class _CachedSample:
 
 class HardwareMonitorService:
     def __init__(self) -> None:
+        self._instance_id: str = str(uuid.uuid4())
         self._start_monotonic = time.monotonic()
         self._process: psutil.Process | None = None
         self._cached_sample: _CachedSample | None = None
         self._sample_lock = asyncio.Lock()
         self._lifecycle_lock = asyncio.Lock()
         self._sampler_task: asyncio.Task[None] | None = None
+        self._executor: ThreadPoolExecutor | None = None
+        self._worker_thread_id: int | None = None
         self._running = False
         self._stopping = False
         self._calibrated = False
         self._consecutive_failures = 0
+
+    @property
+    def instance_id(self) -> str:
+        return self._instance_id
+
+    @property
+    def worker_thread_id(self) -> int | None:
+        return self._worker_thread_id
 
     @property
     def uptime_seconds(self) -> float:
@@ -55,6 +69,14 @@ class HardwareMonitorService:
     @property
     def is_sampler_running(self) -> bool:
         return self._running and self._sampler_task is not None and not self._sampler_task.done()
+
+    def _get_or_create_executor(self) -> ThreadPoolExecutor:
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="nexa-hw-monitor",
+            )
+        return self._executor
 
     def _ensure_enabled(self) -> None:
         svc = service_registry.get("hardware_monitoring")
@@ -65,6 +87,7 @@ class HardwareMonitorService:
             )
 
     def _calibrate_and_read_first_sample(self, sequence: int) -> _CachedSample:
+        self._worker_thread_id = threading.get_ident()
         if self._process is None:
             self._process = psutil.Process(os.getpid())
 
@@ -77,6 +100,10 @@ class HardwareMonitorService:
         return self._read_raw_sample(sequence)
 
     def _read_raw_sample(self, sequence: int) -> _CachedSample:
+        current_tid = threading.get_ident()
+        if self._worker_thread_id is None:
+            self._worker_thread_id = current_tid
+
         if self._process is None:
             self._process = psutil.Process(os.getpid())
 
@@ -161,9 +188,11 @@ class HardwareMonitorService:
 
             next_seq = 1 if self._cached_sample is None else self._cached_sample.sequence + 1
             reader = self._calibrate_and_read_first_sample if initial_calibration else self._read_raw_sample
+            loop = asyncio.get_running_loop()
+            executor = self._get_or_create_executor()
 
             try:
-                sample = await asyncio.to_thread(reader, next_seq)
+                sample = await loop.run_in_executor(executor, reader, next_seq)
 
                 if self._stopping:
                     raise ServiceUnavailableError("hardware_monitoring", "Monitoramento encerrado durante a coleta.")
@@ -229,6 +258,7 @@ class HardwareMonitorService:
 
     async def start(self) -> None:
         async with self._lifecycle_lock:
+            self._instance_id = str(uuid.uuid4())
             self._start_monotonic = time.monotonic()
             if not settings.enable_hardware_monitoring:
                 service_registry.set_status("hardware_monitoring", ServiceStatus.DISABLED, "Desabilitado via configuração")
@@ -240,12 +270,14 @@ class HardwareMonitorService:
             self._cached_sample = None
             self._consecutive_failures = 0
             self._calibrated = False
+            self._worker_thread_id = None
             self._stopping = False
+            self._get_or_create_executor()
 
             service_registry.set_status(
                 "hardware_monitoring",
                 ServiceStatus.INITIALIZING,
-                "Calibrando sensores de hardware",
+                "Calibrando sensores de hardware em thread dedicada",
             )
             self._running = True
             await self.collect_sample_once(force=True, initial_calibration=True)
@@ -257,7 +289,6 @@ class HardwareMonitorService:
             self._running = False
             task = self._sampler_task
             self._sampler_task = None
-
             if task is not None:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -265,54 +296,59 @@ class HardwareMonitorService:
 
             async with self._sample_lock:
                 self._cached_sample = None
-                self._consecutive_failures = 0
                 self._calibrated = False
+                self._worker_thread_id = None
 
-            if settings.enable_hardware_monitoring:
-                svc = service_registry.get("hardware_monitoring")
-                if svc and svc.implemented:
-                    service_registry.set_status("hardware_monitoring", ServiceStatus.STOPPED, "Monitoramento encerrado")
+            if self._executor is not None:
+                self._executor.shutdown(wait=True, cancel_futures=True)
+                self._executor = None
+
+            svc = service_registry.get("hardware_monitoring")
+            if svc and svc.status not in {ServiceStatus.DISABLED, ServiceStatus.NOT_IMPLEMENTED}:
+                service_registry.set_status("hardware_monitoring", ServiceStatus.STOPPED, "Monitoramento encerrado")
 
     def reset_state_for_tests(self) -> None:
+        self._instance_id = str(uuid.uuid4())
+        self._start_monotonic = time.monotonic()
         self._cached_sample = None
         self._consecutive_failures = 0
+        self._calibrated = False
+        self._worker_thread_id = None
         self._running = False
         self._stopping = False
-        self._calibrated = False
+        if self._sampler_task and not self._sampler_task.done():
+            self._sampler_task.cancel()
         self._sampler_task = None
+        if self._executor is not None:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            self._executor = None
 
     def get_system_info(self) -> SystemInfoResponse:
-        self._ensure_enabled()
-        try:
-            uname = platform.uname()
-            cpu_name = uname.processor or platform.processor() or "Processador não identificado pelo SO"
+        uname = platform.uname()
+        proc_name = uname.processor or platform.processor() or "Desconhecido"
+        logical_cores = psutil.cpu_count(logical=True) or 1
+        physical_cores = psutil.cpu_count(logical=False)
 
-            return SystemInfoResponse(
-                os=OSInfo(
-                    system=uname.system,
-                    release=uname.release,
-                    version=uname.version,
-                    architecture=platform.architecture()[0],
-                    machine=uname.machine,
-                ),
-                processor=ProcessorInfo(
-                    name=cpu_name,
-                    physical_cores=psutil.cpu_count(logical=False),
-                    logical_cores=psutil.cpu_count(logical=True) or 1,
-                ),
-                python=PythonRuntimeInfo(
-                    version=platform.python_version(),
-                    implementation=platform.python_implementation(),
-                ),
-                gpu=GPUImplementationStatus(),
-                collected_at=datetime.now(timezone.utc),
-            )
-        except ServiceUnavailableError:
-            raise
-        except Exception as exc:
-            service_registry.set_status("hardware_monitoring", ServiceStatus.ERROR, "Falha ao ler informações estáticas")
-            log_event("ERROR", "hardware_monitor", "system_info_error", str(exc), exc_info=True)
-            raise MetricsCollectionError("Não foi possível obter as informações estáticas do sistema.") from exc
+        return SystemInfoResponse(
+            os=OSInfo(
+                system=uname.system,
+                release=uname.release,
+                version=uname.version,
+                architecture=platform.architecture()[0],
+                machine=uname.machine,
+            ),
+            processor=ProcessorInfo(
+                name=proc_name,
+                physical_cores=physical_cores,
+                logical_cores=logical_cores,
+            ),
+            python=PythonRuntimeInfo(
+                version=platform.python_version(),
+                implementation=platform.python_implementation(),
+            ),
+            gpu=GPUImplementationStatus(),
+            collected_at=datetime.now(timezone.utc),
+        )
 
     async def get_system_metrics(self) -> SystemMetricsResponse:
         self._ensure_enabled()
