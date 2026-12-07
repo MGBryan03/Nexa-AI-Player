@@ -7,6 +7,7 @@ import { downloadJson } from "@/services/local-storage";
 import { Panel, PageHeading, EmptyState, Status } from "@/components/nexa/shared";
 import { PerformanceChart } from "@/components/nexa/performance-chart";
 import { useBackendTelemetry } from "@/hooks/useBackendTelemetry";
+import { HardwareTelemetryPanel } from "@/components/HardwareTelemetryPanel";
 
 export function MonitoringPage() {
   const uiLogs = useAppStore((s) => s.logs);
@@ -270,6 +271,9 @@ export function MonitoringPage() {
           )}
         </div>
       </Panel>
+      <div className="mt-5">
+        <HardwareTelemetryPanel backendConnected={isConnected} />
+      </div>
     </>
   );
 }
