@@ -223,20 +223,210 @@ pub struct HardwareInfoResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AdvancedCPUMetricsPayload {
+    pub usage_percent: f64,
+    #[serde(default)]
+    pub per_core_percent: Vec<f64>,
+    #[serde(default)]
+    pub current_freq_mhz: Option<f64>,
+    #[serde(default)]
+    pub max_freq_mhz: Option<f64>,
+    #[serde(default)]
+    pub temperature_celsius: Option<f64>,
+    pub temperature_state: String,
+    #[serde(default)]
+    pub power_watts: Option<f64>,
+    #[serde(default)]
+    pub throttling: Option<bool>,
+    #[serde(default)]
+    pub throttling_state: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GPUAdapterMetricsPayload {
+    pub adapter_id: String,
+    pub name: String,
+    pub vendor: String,
+    pub adapter_type: String,
+    pub provider: String,
+    pub state: String,
+    #[serde(default)]
+    pub state_reason: Option<String>,
+    #[serde(default)]
+    pub vram_total_mb: Option<f64>,
+    #[serde(default)]
+    pub vram_used_mb: Option<f64>,
+    #[serde(default)]
+    pub vram_available_mb: Option<f64>,
+    #[serde(default)]
+    pub vram_usage_percent: Option<f64>,
+    #[serde(default)]
+    pub gpu_utilization_percent: Option<f64>,
+    #[serde(default)]
+    pub temperature_celsius: Option<f64>,
+    #[serde(default)]
+    pub power_watts: Option<f64>,
+    #[serde(default)]
+    pub throttling: Option<bool>,
+    #[serde(default)]
+    pub throttle_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NexaProcessMemoryBreakdownPayload {
+    #[serde(default)]
+    pub python_backend_rss_bytes: Option<u64>,
+    pub python_backend_rss_mb: f64,
+    #[serde(default)]
+    pub rust_host_rss_bytes: Option<u64>,
+    #[serde(default)]
+    pub rust_host_rss_mb: Option<f64>,
+    #[serde(default)]
+    pub webview_processes_count: Option<u32>,
+    #[serde(default)]
+    pub webview_rss_bytes: Option<u64>,
+    #[serde(default)]
+    pub webview_rss_mb: Option<f64>,
+    #[serde(default)]
+    pub nexa_aggregate_rss_bytes: Option<u64>,
+    pub nexa_aggregate_rss_mb: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AdvancedRAMMetricsPayload {
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub available_bytes: Option<u64>,
+    #[serde(default)]
+    pub used_bytes: Option<u64>,
+    pub usage_percent: f64,
+    pub total_mb: f64,
+    #[serde(default)]
+    pub available_mb: Option<f64>,
+    pub used_mb: f64,
+    #[serde(default)]
+    pub swap_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub swap_used_bytes: Option<u64>,
+    #[serde(default)]
+    pub swap_usage_percent: Option<f64>,
+    pub memory_pressure: String,
+    pub nexa_processes: NexaProcessMemoryBreakdownPayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StorageVolumePayload {
+    #[serde(default)]
+    pub volume_id: Option<String>,
+    #[serde(default)]
+    pub mountpoint: Option<String>,
+    #[serde(default)]
+    pub mount_point: Option<String>,
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub filesystem: Option<String>,
+    #[serde(default)]
+    pub media_type: Option<String>,
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub used_bytes: Option<u64>,
+    #[serde(default)]
+    pub free_bytes: Option<u64>,
+    #[serde(default)]
+    pub total_gb: Option<f64>,
+    #[serde(default)]
+    pub used_gb: Option<f64>,
+    #[serde(default)]
+    pub free_gb: Option<f64>,
+    #[serde(default)]
+    pub usage_percent: Option<f64>,
+    #[serde(default)]
+    pub is_project_volume: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StorageMetricsPayload {
+    pub volumes: Vec<StorageVolumePayload>,
+    #[serde(default)]
+    pub read_bytes_per_sec: Option<f64>,
+    #[serde(default)]
+    pub write_bytes_per_sec: Option<f64>,
+    #[serde(default)]
+    pub io_state: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ThermalSensorPayload {
+    pub sensor_id: String,
+    pub label: String,
+    pub component: String,
+    #[serde(default)]
+    pub source_type: Option<String>,
+    pub state: String,
+    #[serde(default)]
+    pub temperature_celsius: Option<f64>,
+    #[serde(default)]
+    pub throttle_limit_celsius: Option<f64>,
+    #[serde(default)]
+    pub throttling: Option<bool>,
+    #[serde(default)]
+    pub throttle_reasons: Vec<String>,
+    pub provider: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ThermalDiagnosticsPayload {
+    #[serde(default)]
+    pub sampled_at: Option<String>,
+    #[serde(default)]
+    pub sampling_interval_seconds: Option<f64>,
+    pub is_stale: bool,
+    pub sensors: Vec<ThermalSensorPayload>,
+    #[serde(default)]
+    pub throttling_detected: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PowerBatteryMetricsPayload {
+    pub state: String,
+    #[serde(default)]
+    pub on_ac_power: Option<bool>,
+    #[serde(default)]
+    pub battery_present: Option<bool>,
+    #[serde(default)]
+    pub battery_percent: Option<f64>,
+    #[serde(default)]
+    pub estimated_minutes_remaining: Option<u64>,
+    #[serde(default)]
+    pub power_plan: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HardwareMetricsResponse {
     pub contract_version: String,
     pub timestamp: String,
     pub sample_sequence: u64,
     pub sample_age_seconds: f64,
     pub is_stale: bool,
-    pub cpu: Value,
-    pub gpus: Vec<Value>,
+    pub cpu: AdvancedCPUMetricsPayload,
+    pub gpus: Vec<GPUAdapterMetricsPayload>,
     #[serde(default)]
     pub primary_gpu_id: Option<String>,
-    pub ram: Value,
-    pub storage: Value,
-    pub thermal: Value,
-    pub power: Value,
+    pub ram: AdvancedRAMMetricsPayload,
+    pub storage: StorageMetricsPayload,
+    pub thermal: ThermalDiagnosticsPayload,
+    pub power: PowerBatteryMetricsPayload,
     pub profile: HardwareProfileAssessment,
 }
 
@@ -290,7 +480,7 @@ pub struct TelemetryPacket {
     pub metrics: HardwareMetrics,
     pub services: Value,
     #[serde(default)]
-    pub hardware: Option<Value>,
+    pub hardware: Option<HardwareMetricsResponse>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -343,6 +533,14 @@ pub fn parse_and_validate_telemetry_packet(
             expected_instance_id, packet.instance_id
         ));
     }
+    if let Some(ref hw) = packet.hardware {
+        if hw.contract_version.trim().is_empty() {
+            return Err("Contrato hardware invalido: contract_version vazio.".to_string());
+        }
+        if hw.sample_sequence == 0 {
+            return Err("Contrato hardware invalido: sample_sequence deve ser >= 1.".to_string());
+        }
+    }
     if let Some(pid) = expected_pid {
         if packet.pid != pid {
             return Err(format!(
@@ -351,29 +549,7 @@ pub fn parse_and_validate_telemetry_packet(
             ));
         }
     }
-    if let Some(ref hw) = packet.hardware {
-        let obj = hw.as_object().ok_or_else(|| {
-            "Contrato TelemetryPacket invalido: campo 'hardware' deve ser um objeto JSON.".to_string()
-        })?;
-        for required_key in [
-            "contract_version",
-            "sample_sequence",
-            "cpu",
-            "gpus",
-            "ram",
-            "storage",
-            "thermal",
-            "power",
-            "profile",
-        ] {
-            if !obj.contains_key(required_key) {
-                return Err(format!(
-                    "Contrato TelemetryPacket invalido: campo obrigatorio 'hardware.{}' ausente.",
-                    required_key
-                ));
-            }
-        }
-    }
+
     Ok(packet)
 }
 
@@ -1962,6 +2138,100 @@ mod tests {
 
     #[test]
     fn test_ws_telemetry_packet_with_hardware_payload_and_invalid_rejection() {
+        let base_hardware = serde_json::json!({
+            "contract_version": "0.5.2",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "sample_sequence": 12,
+            "sample_age_seconds": 0.05,
+            "is_stale": false,
+            "cpu": {
+                "usage_percent": 22.5,
+                "per_core_percent": [20.0, 25.0],
+                "current_freq_mhz": 3600.0,
+                "max_freq_mhz": 4800.0,
+                "temperature_celsius": 54.0,
+                "temperature_state": "AVAILABLE"
+            },
+            "gpus": [{
+                "adapter_id": "gpu-0",
+                "name": "NVIDIA RTX 4070",
+                "vendor": "NVIDIA",
+                "adapter_type": "dedicated",
+                "provider": "pynvml",
+                "state": "AVAILABLE",
+                "vram_total_mb": 12288.0,
+                "vram_used_mb": 2048.0,
+                "vram_usage_percent": 16.6,
+                "gpu_utilization_percent": 14.0,
+                "temperature_celsius": 45.0,
+                "power_watts": 38.5,
+                "throttling": false,
+                "throttle_reasons": []
+            }],
+            "primary_gpu_id": "gpu-0",
+            "ram": {
+                "total_bytes": 34359738368_u64,
+                "available_bytes": 20199768064_u64,
+                "used_bytes": 14159970304_u64,
+                "usage_percent": 41.2,
+                "total_mb": 32768.0,
+                "available_mb": 19264.0,
+                "used_mb": 13504.0,
+                "memory_pressure": "low",
+                "nexa_processes": {
+                    "python_backend_rss_mb": 98.4,
+                    "rust_host_rss_mb": 28.1,
+                    "webview_rss_mb": 112.0,
+                    "nexa_aggregate_rss_mb": 238.5
+                }
+            },
+            "storage": {
+                "volumes": [{
+                    "volume_id": "vol-c",
+                    "mountpoint": "C:\\",
+                    "device": "C:",
+                    "total_bytes": 1000204886016_u64,
+                    "used_bytes": 420000000000_u64,
+                    "free_bytes": 580204886016_u64,
+                    "usage_percent": 42.0,
+                    "is_project_volume": true
+                }],
+                "read_bytes_per_sec": 1024.0,
+                "write_bytes_per_sec": 2048.0,
+                "io_state": "AVAILABLE"
+            },
+            "thermal": {
+                "sampled_at": "2026-01-01T00:00:00Z",
+                "sampling_interval_seconds": 1.0,
+                "is_stale": false,
+                "sensors": [{
+                    "sensor_id": "cpu-pkg",
+                    "label": "CPU Package",
+                    "component": "cpu",
+                    "state": "AVAILABLE",
+                    "temperature_celsius": 54.0,
+                    "provider": "psutil"
+                }],
+                "throttling_detected": false
+            },
+            "power": {
+                "state": "AVAILABLE",
+                "on_ac_power": true,
+                "battery_present": false,
+                "power_plan": "High performance",
+                "provider": "windows_power"
+            },
+            "profile": {
+                "tier": "High",
+                "ram_total_gb": 32.0,
+                "dedicated_vram_gb": 12.0,
+                "primary_gpu_name": "NVIDIA RTX 4070",
+                "bottlenecks": [],
+                "guidance": "Configuracao adequada.",
+                "advisory_only": true
+            }
+        });
+
         let valid_with_hw = serde_json::json!({
             "type": "telemetry",
             "timestamp": "2026-01-01T00:00:00Z",
@@ -1969,81 +2239,55 @@ mod tests {
             "instance_id": "inst-hw-1",
             "pid": 4321,
             "protocol_version": "0.5.3",
-            "metrics": {
-                "timestamp": "2026-01-01T00:00:00Z",
-                "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {}
-            },
+            "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
             "services": {},
-            "hardware": {
-                "contract_version": "hardware.v1",
-                "timestamp": "2026-01-01T00:00:00Z",
-                "sample_sequence": 12,
-                "sample_age_seconds": 0.05,
-                "is_stale": false,
-                "cpu": { "utilization_percent": 22.5 },
-                "gpus": [{ "gpu_id": "gpu-0", "name": "NVIDIA RTX 4070" }],
-                "primary_gpu_id": "gpu-0",
-                "ram": { "used_percent": 41.2 },
-                "storage": { "volumes": [] },
-                "thermal": { "zones": [] },
-                "power": { "adapters": [] },
-                "profile": {
-                    "tier": "high_gpu",
-                    "ram_total_gb": 32.0,
-                    "dedicated_vram_gb": 12.0,
-                    "primary_gpu_name": "NVIDIA RTX 4070",
-                    "bottlenecks": [],
-                    "guidance": "Configuracao adequada.",
-                    "advisory_only": true
-                }
-            }
-        })
-        .to_string();
+            "hardware": base_hardware
+        }).to_string();
 
         let parsed = parse_and_validate_telemetry_packet(&valid_with_hw, "inst-hw-1", Some(4321))
             .expect("Pacote com hardware valido deve ser aceito");
         let hw_val = parsed.hardware.expect("Campo hardware deve ser preservado");
-        assert_eq!(hw_val["primary_gpu_id"], "gpu-0");
-        assert_eq!(hw_val["profile"]["tier"], "high_gpu");
+        assert_eq!(hw_val.primary_gpu_id.as_deref(), Some("gpu-0"));
+        assert_eq!(hw_val.sample_sequence, 12);
 
-        let ipc_val: Value = serde_json::from_str(&valid_with_hw).unwrap();
-        assert_eq!(ipc_val["hardware"]["sample_sequence"], 12);
+        let mut bad_cpu = base_hardware.clone();
+        bad_cpu["cpu"]["usage_percent"] = serde_json::json!("alto");
+        let mut bad_gpu = base_hardware.clone();
+        bad_gpu["gpus"] = serde_json::json!("invalido");
+        let mut bad_ram = base_hardware.clone();
+        bad_ram["ram"]["total_mb"] = serde_json::json!("32GB");
+        let mut bad_storage = base_hardware.clone();
+        bad_storage["storage"]["volumes"] = serde_json::json!(999);
+        let mut bad_thermal = base_hardware.clone();
+        bad_thermal["thermal"]["is_stale"] = serde_json::json!("nao");
+        let mut bad_power = base_hardware.clone();
+        bad_power["power"]["on_ac_power"] = serde_json::json!(123);
+        let mut bad_seq_type = base_hardware.clone();
+        bad_seq_type["sample_sequence"] = serde_json::json!("12");
+        let mut bad_seq_zero = base_hardware.clone();
+        bad_seq_zero["sample_sequence"] = serde_json::json!(0);
+        let mut bad_ver = base_hardware.clone();
+        bad_ver["contract_version"] = serde_json::json!("");
 
-        let invalid_hw_type = serde_json::json!({
-            "type": "telemetry",
-            "timestamp": "2026-01-01T00:00:00Z",
-            "sequence": 13,
-            "instance_id": "inst-hw-1",
-            "pid": 4321,
-            "protocol_version": "0.5.3",
-            "metrics": {
+        for invalid_hw in [
+            serde_json::json!("invalid-string"),
+            serde_json::json!({ "contract_version": "0.5.2" }),
+            bad_cpu, bad_gpu, bad_ram, bad_storage, bad_thermal, bad_power, bad_seq_type, bad_seq_zero, bad_ver,
+        ] {
+            let pkt = serde_json::json!({
+                "type": "telemetry",
                 "timestamp": "2026-01-01T00:00:00Z",
-                "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {}
-            },
-            "services": {},
-            "hardware": "invalid-string"
-        })
-        .to_string();
-        assert!(parse_and_validate_telemetry_packet(&invalid_hw_type, "inst-hw-1", Some(4321)).is_err());
-
-        let incomplete_hw = serde_json::json!({
-            "type": "telemetry",
-            "timestamp": "2026-01-01T00:00:00Z",
-            "sequence": 14,
-            "instance_id": "inst-hw-1",
-            "pid": 4321,
-            "protocol_version": "0.5.3",
-            "metrics": {
-                "timestamp": "2026-01-01T00:00:00Z",
-                "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {}
-            },
-            "services": {},
-            "hardware": { "contract_version": "hardware.v1" }
-        })
-        .to_string();
-        assert!(parse_and_validate_telemetry_packet(&incomplete_hw, "inst-hw-1", Some(4321)).is_err());
+                "sequence": 13,
+                "instance_id": "inst-hw-1",
+                "pid": 4321,
+                "protocol_version": "0.5.3",
+                "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
+                "services": {},
+                "hardware": invalid_hw
+            }).to_string();
+            assert!(parse_and_validate_telemetry_packet(&pkt, "inst-hw-1", Some(4321)).is_err());
+        }
     }
-
     #[tokio::test]
     async fn test_authenticated_hardware_refresh_ipc_operation() {
         let listener = TokioTcpListener::bind(("127.0.0.1", 0)).await.unwrap();

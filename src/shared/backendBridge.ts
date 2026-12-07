@@ -1,3 +1,4 @@
+import { HardwareMetricsResponseSchema } from "@/services/hardwareTypes";
 import { z } from "zod";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -69,7 +70,7 @@ export const TelemetryPacketSchema = z.object({
     stale: z.boolean(),
   }).passthrough(),
   metrics: HardwareMetricsSnapshotSchema.nullable(),
-  hardware: z.record(z.string(), z.unknown()).nullable().optional(),
+  hardware: HardwareMetricsResponseSchema.nullable().optional(),
 });
 
 export type TelemetryPacket = z.infer<typeof TelemetryPacketSchema>;
@@ -128,7 +129,7 @@ export function createDisconnectedSnapshot(): BackendBridgeSnapshot {
     managedPid: null,
     instanceId: null,
     backendVersion: null,
-    expectedVersion: "0.5.1",
+    expectedVersion: "0.5.3",
     host: "127.0.0.1",
     port: 8765,
     httpLatencyMs: null,

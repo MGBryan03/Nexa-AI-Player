@@ -1,4 +1,4 @@
-﻿import { create } from "zustand";
+import { create } from "zustand";
 import {
   type BackendBridgeSnapshot,
   type BackendLogEntry,
@@ -54,7 +54,9 @@ interface BackendTelemetryStoreState {
   hardwareError: string | null;
   appendTelemetryPacket: (packet: TelemetryPacket) => void;
   refreshMetadata: () => Promise<void>;
+  refreshHardwareStatic: () => Promise<void>;
   refreshHardwareTelemetry: (includeStatic?: boolean) => Promise<void>;
+  reloadHardwareInventory: () => Promise<void>;
   refreshLogs: () => Promise<void>;
   startBackend: () => Promise<void>;
   stopBackend: () => Promise<void>;
@@ -68,7 +70,24 @@ let subscriberCount = 0;
 let activeUnsub: (() => void) | null = null;
 let activeTimer: number | null = null;
 let initGeneration = 0;
-let hardwareSyncInFlight = false;
+let hardwareSessionGen = 0;
+let staticSyncInFlight = false;
+let hardwareReloadInFlight = false;
+
+export function bumpHardwareSessionGeneration(clearStatic = false): number {
+  hardwareSessionGen += 1;
+  staticSyncInFlight = false;
+  hardwareReloadInFlight = false;
+  useBackendStore.setState((state) => ({
+    hardwareMetrics: null,
+    hardwareError: null,
+    hardwareLoading: false,
+    hardwareRefreshing: false,
+    hardwareInfo: clearStatic ? null : state.hardwareInfo,
+    hardwareCapabilities: clearStatic ? null : state.hardwareCapabilities,
+  }));
+  return hardwareSessionGen;
+}
 
 export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => ({
   snapshot: createDisconnectedSnapshot(),
@@ -94,55 +113,132 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
       const nextHistory = packet.metrics
         ? [...state.history.slice(-(MAX_HISTORY_POINTS - 1)), { ts: now, cpuPercent: packet.metrics.cpu_percent, ramPercent: packet.metrics.ram_percent }]
         : state.history;
-      return { telemetry: packet, lastPacketReceivedAt: now, history: nextHistory };
+      return {
+        telemetry: packet,
+        lastPacketReceivedAt: now,
+        history: nextHistory,
+        hardwareMetrics: packet.hardware ?? state.hardwareMetrics,
+        hardwareError: packet.hardware ? null : state.hardwareError,
+        hardwareLoading: packet.hardware ? false : state.hardwareLoading,
+      };
     });
-    if (get().snapshot.state === "CONNECTED" && isTauriRuntime()) {
-      void get().refreshHardwareTelemetry(!get().hardwareInfo);
+    if (get().snapshot.state === "CONNECTED" && isTauriRuntime() && !get().hardwareInfo && !staticSyncInFlight) {
+      void get().refreshHardwareStatic();
     }
   },
 
-  refreshHardwareTelemetry: async (includeStatic = true) => {
+  refreshHardwareStatic: async () => {
     if (!isTauriRuntime() || get().snapshot.state !== "CONNECTED") return;
-    if (hardwareSyncInFlight && !includeStatic) return;
-    hardwareSyncInFlight = true;
+    if (staticSyncInFlight) return;
+    staticSyncInFlight = true;
+    const capturedGen = hardwareSessionGen;
     set((state) => ({
       hardwareLoading: !state.hardwareInfo && !state.hardwareMetrics,
-      hardwareRefreshing: includeStatic ? true : state.hardwareRefreshing,
     }));
     try {
-      if (includeStatic) {
+      const needsInitialMetrics = !get().hardwareMetrics;
+      if (needsInitialMetrics) {
         const [infoData, capsData, metricsData] = await Promise.all([
           hardwareService.getInfo(),
           hardwareService.getCapabilities(),
           hardwareService.getMetrics(),
         ]);
-        set({ hardwareInfo: infoData, hardwareCapabilities: capsData, hardwareMetrics: metricsData, hardwareError: null });
+        if (capturedGen !== hardwareSessionGen || get().snapshot.state !== "CONNECTED") return;
+        set((state) => ({
+          hardwareInfo: infoData,
+          hardwareCapabilities: capsData,
+          hardwareMetrics: state.hardwareMetrics ?? metricsData,
+          hardwareError: null,
+        }));
       } else {
-        const metricsData = await hardwareService.getMetrics();
-        set({ hardwareMetrics: metricsData, hardwareError: null });
+        const [infoData, capsData] = await Promise.all([
+          hardwareService.getInfo(),
+          hardwareService.getCapabilities(),
+        ]);
+        if (capturedGen !== hardwareSessionGen || get().snapshot.state !== "CONNECTED") return;
+        set({
+          hardwareInfo: infoData,
+          hardwareCapabilities: capsData,
+          hardwareError: null,
+        });
       }
     } catch (err) {
-      set({ hardwareError: err instanceof Error ? err.message : "Falha ao sincronizar telemetria avancada de hardware." });
+      if (capturedGen !== hardwareSessionGen || get().snapshot.state !== "CONNECTED") return;
+      set({
+        hardwareError: err instanceof Error ? err.message : "Falha ao carregar inventario estatico de hardware.",
+      });
     } finally {
-      hardwareSyncInFlight = false;
-      set({ hardwareLoading: false, hardwareRefreshing: false });
+      if (capturedGen === hardwareSessionGen) {
+        staticSyncInFlight = false;
+        set({ hardwareLoading: false });
+      }
+    }
+  },
+  refreshHardwareTelemetry: async (includeStatic = true) => {
+    if (includeStatic) {
+      await get().refreshHardwareStatic();
+      return;
+    }
+    if (!isTauriRuntime() || get().snapshot.state !== "CONNECTED") return;
+    const capturedGen = hardwareSessionGen;
+    try {
+      const metricsData = await hardwareService.getMetrics();
+      if (capturedGen !== hardwareSessionGen || get().snapshot.state !== "CONNECTED") return;
+      set({ hardwareMetrics: metricsData, hardwareError: null });
+    } catch (err) {
+      if (capturedGen !== hardwareSessionGen || get().snapshot.state !== "CONNECTED") return;
+      set({ hardwareError: err instanceof Error ? err.message : "Falha ao sincronizar metricas de hardware." });
+    }
+  },
+
+  reloadHardwareInventory: async () => {
+    if (!isTauriRuntime() || get().snapshot.state !== "CONNECTED") return;
+    if (hardwareReloadInFlight) return;
+    hardwareReloadInFlight = true;
+    const capturedGen = hardwareSessionGen;
+    set({ hardwareRefreshing: true });
+    try {
+      const refreshedInfo = await hardwareService.refreshInventory();
+      const [capsData, metricsData] = await Promise.all([
+        hardwareService.getCapabilities(),
+        hardwareService.getMetrics(),
+      ]);
+      if (capturedGen !== hardwareSessionGen || get().snapshot.state !== "CONNECTED") return;
+      set({
+        hardwareInfo: refreshedInfo,
+        hardwareCapabilities: capsData,
+        hardwareMetrics: metricsData,
+        hardwareError: null,
+      });
+    } catch (err) {
+      if (capturedGen !== hardwareSessionGen || get().snapshot.state !== "CONNECTED") return;
+      set({
+        hardwareError: err instanceof Error ? err.message : "Falha ao atualizar inventario de hardware local.",
+      });
+    } finally {
+      if (capturedGen === hardwareSessionGen) {
+        hardwareReloadInFlight = false;
+        set({ hardwareRefreshing: false, hardwareLoading: false });
+      }
     }
   },
 
   refreshMetadata: async () => {
     if (!isTauriRuntime()) return;
+    const capturedGen = hardwareSessionGen;
     const [info, svcs, recentLogs] = await Promise.all([
       invokeBackendFetchSystemInfo().catch(() => null),
       invokeBackendFetchServices().catch(() => []),
       invokeBackendLogs(150).catch(() => []),
     ]);
+    if (capturedGen !== hardwareSessionGen) return;
     set((state) => ({
       systemInfo: info ?? state.systemInfo,
       services: svcs.length > 0 ? svcs : state.services,
       logs: recentLogs,
       metadataLoaded: true,
     }));
-    await get().refreshHardwareTelemetry(true);
+    await get().refreshHardwareStatic();
   },
 
   refreshLogs: async () => {
@@ -153,6 +249,7 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
 
   startBackend: async () => {
     if (!isTauriRuntime() || get().actionBusy) return;
+    bumpHardwareSessionGeneration(true);
     set({ actionBusy: true });
     try {
       const next = await invokeBackendStart();
@@ -169,10 +266,11 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
 
   stopBackend: async () => {
     if (!isTauriRuntime() || get().actionBusy) return;
+    bumpHardwareSessionGeneration(true);
     set({ actionBusy: true });
     try {
       const next = await invokeBackendStop();
-      set({ snapshot: next, metadataLoaded: false, hardwareMetrics: null });
+      set({ snapshot: next, metadataLoaded: false });
       await get().refreshLogs();
     } finally {
       set({ actionBusy: false });
@@ -181,6 +279,7 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
 
   restartBackend: async () => {
     if (!isTauriRuntime() || get().actionBusy) return;
+    bumpHardwareSessionGeneration(true);
     set({ actionBusy: true, metadataLoaded: false });
     try {
       const next = await invokeBackendRestart();
@@ -234,6 +333,7 @@ export function acquireBackendTelemetrySubscription(): () => void {
             snapshot: current,
             telemetry: parsedLast ?? state.telemetry,
             lastPacketReceivedAt: parsedLast ? Date.now() : state.lastPacketReceivedAt,
+            hardwareMetrics: parsedLast?.hardware ?? state.hardwareMetrics,
           }));
           if (current.state === "CONNECTED") {
             await useBackendStore.getState().refreshMetadata();
@@ -247,13 +347,20 @@ export function acquireBackendTelemetrySubscription(): () => void {
         const unsub = await subscribeBackendEvents({
           onState: (nextSnap) => {
             if (currentGen !== initGeneration || subscriberCount === 0) return;
+            const prevSnap = useBackendStore.getState().snapshot;
+            const sessionChanged =
+              prevSnap.instanceId !== nextSnap.instanceId ||
+              prevSnap.managedPid !== nextSnap.managedPid;
+            if (sessionChanged || nextSnap.state === "DISCONNECTED") {
+              bumpHardwareSessionGeneration(true);
+            }
             const prevMetaLoaded = useBackendStore.getState().metadataLoaded;
             useBackendStore.setState({ snapshot: nextSnap });
-            if (nextSnap.state === "CONNECTED" && !prevMetaLoaded) {
+            if (nextSnap.state === "CONNECTED" && (!prevMetaLoaded || sessionChanged)) {
               void useBackendStore.getState().refreshMetadata();
             }
             if (nextSnap.state === "DISCONNECTED") {
-              useBackendStore.setState({ metadataLoaded: false, hardwareMetrics: null });
+              useBackendStore.setState({ metadataLoaded: false });
             }
           },
           onTelemetry: (packet) => {
