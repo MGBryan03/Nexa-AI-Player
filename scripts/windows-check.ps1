@@ -5,6 +5,10 @@ foreach ($Tool in @("bun", "cargo", "rustc", "git")) {
 }
 bun run test -- --maxWorkers=2
 if ($LASTEXITCODE -ne 0) { throw "Testes TypeScript falharam." }
+bunx tsc --noEmit
+if ($LASTEXITCODE -ne 0) { throw "Verificação de tipos falhou." }
+bun run backend:test
+if ($LASTEXITCODE -ne 0) { throw "Testes Python falharam." }
 bun run desktop:check
 if ($LASTEXITCODE -ne 0) { throw "Verificação Tauri falhou." }
 cargo test --manifest-path src-tauri/Cargo.toml --jobs 2

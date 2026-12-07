@@ -45,7 +45,7 @@ class MetricsSourceProvider(Protocol):
 
 
 class ResourceManagementEngine:
-    """Orquestrador central de recursos locais (Fase 06 - v0.6.2; contrato v0.7.0 na Fase 07)."""
+    """Orquestrador central de recursos locais (Fase 06 - v0.6.2; contrato v0.7.1 na Fase 07.1)."""
 
     def __init__(
         self,
@@ -101,6 +101,20 @@ class ResourceManagementEngine:
         self._analyzer.reset()
         self._scheduler.initialize()
         self._registry.reset()
+        # Fase 07.1 (item 10): o Window Manager (Rust, desktop) é um
+        # consumidor efetivo de recursos durante todo o ciclo de vida do
+        # app, com prioridade P1, estado operacional e orçamento de 10 MB
+        # de RAM (meta do item 25). A suspensão de descobertas opcionais
+        # em estado CRÍTICO é aplicada pelo lado Rust; o registro aqui
+        # torna o consumidor visível no diagnóstico de recursos.
+        self._registry.update_consumer(
+            "window_manager",
+            implemented=True,
+            operational=True,
+            state="ACTIVE",
+            requested_ram_mb=10.0,
+            granted_ram_mb=10.0,
+        )
         self._decisions.reset(max_history=self._policy.max_decision_history)
 
         info: HardwareInfoResponse | None = None

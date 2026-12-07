@@ -20,6 +20,7 @@ import { detectEnvironment } from "@/desktop/environment";
 import { BackendStatusBadge } from "@/components/BackendStatusBadge";
 import { DiagnosticsCenterModal } from "@/components/DiagnosticsCenterModal";
 import { useBackendTelemetry } from "@/hooks/useBackendTelemetry";
+import { useWindowResourceSync } from "@/hooks/useWindowResourceSync";
 import { cn } from "@/lib/utils";
 
 export function AppShell({ children }: { children: ReactNode }) {
@@ -38,6 +39,10 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [notifications, setNotifications] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const backend = useBackendTelemetry();
+  // Fase 07.1 (item 10): o Window Manager é um consumidor de recursos
+  // durante todo o ciclo de vida do app — a sincronização do perfil não
+  // depende da página Windows estar aberta.
+  useWindowResourceSync();
   useEffect(() => {
     setEnvironment(detectEnvironment().environment === "tauri" ? "Tauri" : "Web");
     void initializeDesktop()

@@ -43,6 +43,20 @@ class ResourceRegistry:
     def list_consumers(self) -> list[ConsumerModuleEntry]:
         return [item.model_copy() for item in self._consumers.values()]
 
+    def update_consumer(self, module_id: str, **changes: object) -> ConsumerModuleEntry:
+        """Atualiza campos de um consumidor registrado (Fase 07.1, item 10).
+
+        Devolve uma cópia da entrada atualizada. Levanta ``KeyError`` para
+        um módulo desconhecido — nunca cria entradas fora da lista
+        planejada.
+        """
+        current = self._consumers.get(module_id)
+        if current is None:
+            raise KeyError(f"consumidor de recursos desconhecido: {module_id}")
+        updated = current.model_copy(update=changes)  # type: ignore[arg-type]
+        self._consumers[module_id] = updated
+        return updated.model_copy()
+
     def total_allocated_ram_mb(self) -> float:
         return round(sum(item.granted_ram_mb for item in self._consumers.values()), 2)
 

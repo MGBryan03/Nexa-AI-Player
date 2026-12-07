@@ -52,6 +52,33 @@ powershell -NoProfile -File .\scripts\windows-build.ps1
 
 Scripts disponíveis: desktop:web, desktop:frontend, desktop:preview, desktop:dev, desktop:build, desktop:check e desktop:test:rust. O script Windows aborta quando um comando falha; teste Rust limitado a 2 jobs para o hardware de referência.
 
+## Homologação da Fase 07.1 (v0.7.1) — comandos e verificações
+
+A Fase 07.1 corrige geometria por eventos, reutilização de HWND, ciclo de vida dos hooks, estados iniciais da seleção, integração com o Resource Management Engine, concorrência/revisões, deduplicação e DPI. Rode na ordem:
+
+```powershell
+bun run test -- --maxWorkers=2
+bunx tsc --noEmit
+bun run backend:test
+bun run desktop:check
+cargo check --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path src-tauri/Cargo.toml --jobs 2
+bun run desktop:dev
+bun run desktop:build
+```
+
+O `scripts/windows-check.ps1` já executa `bun run test`, `bunx tsc --noEmit`, `bun run backend:test`, `bun run desktop:check` e `cargo test` (o `desktop:dev` e o `desktop:build` continuam manuais, pois abrem janela e geram o instalador).
+
+Verificações manuais no Windows (além do checklist geral):
+
+- **Geometria por evento:** mover/redimensionar a janela selecionada atualiza a geometria na página sem depender da descoberta periódica; o título muda sem re-listar.
+- **HWND reutilizado:** fechar a janela selecionada e abrir outra que reutilize o HWND invalida a seleção (LOST) e pede nova autorização — nunca associa à janela errada.
+- **Hook:** sair da página Windows e voltar não duplica listeners; fechar o app não deixa a thread `nexa-win-events` pendurada; o status mostra `hook_events_dropped: 0` em uso normal.
+- **Estados iniciais:** selecionar uma janela já minimizada mostra MINIMIZED; uma oculta, HIDDEN.
+- **Recursos fora da página:** com o app em estado CRÍTICO, a descoberta opcional fica suspensa mesmo sem a página Windows aberta; o consumidor `window_manager` aparece como `ACTIVE` (P1, 10 MB) no diagnóstico de recursos.
+- **DPI:** mover a janela entre monitores com escalas diferentes atualiza monitor, DPI e geometria; `status.dpi_awareness` mostra `per_monitor_v2`.
+- **Limitação conhecida:** não existe garantia absoluta de identidade baseada só em HWND e PID — se uma janela for destruída e recriada pelo mesmo processo com o mesmo HWND, o registro gera uma nova identidade e a seleção anterior é invalidada (ver `docs/relatorio-fase-07.md`, seção 0.1, item 6).
+
 ## Artefatos após compilação bem-sucedida
 
 - Executável: `src-tauri\target\release\nexa-ai-player.exe`.

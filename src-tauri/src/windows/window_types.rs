@@ -8,8 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Versão do contrato de janelas (padronizada com a versão do app, 0.7.0).
-pub const WINDOW_CONTRACT_VERSION: &str = "0.7.0";
+/// Versão do contrato de janelas (padronizada com a versão do app, 0.7.1).
+pub const WINDOW_CONTRACT_VERSION: &str = "0.7.1";
 
 /// Unidade das coordenadas em cada contrato de geometria.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +95,16 @@ pub enum WindowTrackingState {
 /// identidade inclui PID, instante de criação do processo (FILETIME, em
 /// intervalos de 100 ns desde 1601-01-01; `0` = desconhecido) e uma geração
 /// interna do registro. Título nunca é identidade.
+///
+/// Limitação documentada (Fase 07.1, item 6): não existe garantia absoluta
+/// de identidade baseada só em HWND e PID. Um HWND pode ser reutilizado
+/// pelo mesmo processo (mesmo PID, mesmo início de processo) depois que a
+/// janela original foi destruída e recriada; nesse caso os dados
+/// observáveis são idênticos aos da janela anterior. O registro mitiga
+/// isso com tombstones (identidades removidas, limitadas a 64) e a seleção
+/// é invalidada sempre que a identidade não puder ser distinguida com
+/// segurança — nunca é reassociada silenciosamente. A confirmação final
+/// de que a janela é a autorizada cabe ao usuário, com nova seleção.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowIdentity {
     pub hwnd: u64,
@@ -221,6 +231,13 @@ pub struct WindowManagerStatus {
     pub hook_active: bool,
     pub provider: String,
     pub last_error: Option<String>,
+    /// Contexto de DPI Awareness verificado da thread de consulta
+    /// ("per_monitor_v2" | "unaware" | "mock" | "unsupported" | "unknown").
+    /// Fase 07.1, item 13.
+    pub dpi_awareness: String,
+    /// Eventos nativos descartados por saturação da fila limitada do hook
+    /// (item 8). Quando > 0, o manager executa reconciliação segura.
+    pub hook_events_dropped: u64,
 }
 
 /// Uma transição da máquina de estados (item 18).

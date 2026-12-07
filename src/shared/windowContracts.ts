@@ -18,7 +18,7 @@ import type {
   WindowManagerStatus,
 } from "@/types/windows";
 
-export const WINDOW_CONTRACT_VERSION = "0.7.0" as const;
+export const WINDOW_CONTRACT_VERSION = "0.7.1" as const;
 
 export const WindowContractVersionSchema = z.literal(WINDOW_CONTRACT_VERSION);
 
@@ -155,6 +155,10 @@ export const WindowManagerStatusSchema = z.object({
   hook_active: z.boolean(),
   provider: z.string(),
   last_error: z.string().nullable(),
+  // Fase 07.1: contexto de DPI Awareness (item 13) e eventos descartados
+  // por saturação da fila do hook (item 8).
+  dpi_awareness: z.string(),
+  hook_events_dropped: z.number().int().nonnegative(),
 });
 
 export const StateTransitionSchema = z.object({

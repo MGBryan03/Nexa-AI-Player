@@ -30,7 +30,7 @@ describe("backendBridge contracts & sanitization", () => {
       timestamp: "2026-12-06T20:00:00Z",
       health: {
         status: "ok",
-        version: "0.7.0",
+        version: "0.7.1",
         uptime_seconds: 12.5,
         monitoring_enabled: true,
         stale: false,
@@ -62,7 +62,7 @@ describe("backendBridge contracts & sanitization", () => {
         ...createDisconnectedSnapshot(),
         state: "CONNECTED",
         managedPid: 4321,
-        backendVersion: "0.7.0",
+        backendVersion: "0.7.1",
         httpLatencyMs: 6,
         wsConnected: true,
       },
@@ -183,7 +183,7 @@ describe("BackendStatusBadge & DiagnosticsCenterModal UI", () => {
 
   it("valida estrutura e tipos do payload hardware no TelemetryPacket e rejeita tipos incorretos", () => {
     const validHardware = {
-      contract_version: "0.7.0",
+      contract_version: "0.7.1",
       timestamp: "2026-12-07T10:00:00Z",
       sample_sequence: 7,
       sample_age_seconds: 0.04,
@@ -270,7 +270,7 @@ describe("BackendStatusBadge & DiagnosticsCenterModal UI", () => {
       timestamp: "2026-12-07T10:00:00Z",
       health: {
         status: "ok",
-        version: "0.7.0",
+        version: "0.7.1",
         uptime_seconds: 12,
         monitoring_enabled: true,
         stale: false,
@@ -327,7 +327,7 @@ describe("BackendStatusBadge & DiagnosticsCenterModal UI", () => {
     useBackendStore.setState((s) => ({
       snapshot: { ...s.snapshot, state: "CONNECTED", instanceId: "sess-1", managedPid: 1001 },
       hardwareInfo: {
-        contract_version: "0.7.0",
+        contract_version: "0.7.1",
         revision: 1,
         is_stale: false,
         stale_reason: null,
@@ -368,7 +368,7 @@ describe("BackendStatusBadge & DiagnosticsCenterModal UI", () => {
     }));
 
     const wsHw = {
-      contract_version: "0.7.0",
+      contract_version: "0.7.1",
       timestamp: "2026-12-07T10:00:01Z",
       sample_sequence: 42,
       sample_age_seconds: 0.02,
@@ -417,7 +417,7 @@ describe("BackendStatusBadge & DiagnosticsCenterModal UI", () => {
       timestamp: "2026-12-07T10:00:01Z",
       health: {
         status: "ok",
-        version: "0.7.0",
+        version: "0.7.1",
         uptime_seconds: 5,
         monitoring_enabled: true,
         stale: false,
@@ -438,7 +438,7 @@ describe("BackendStatusBadge & DiagnosticsCenterModal UI", () => {
       }) as never,
     );
     getCapsSpy.mockResolvedValueOnce({
-      contract_version: "0.7.0",
+      contract_version: "0.7.1",
       revision: 1,
       is_stale: false,
       stale_reason: null,
@@ -482,7 +482,7 @@ describe("Fase 06.2 — contratos de recursos (Zod) e store", () => {
   };
 
   const validSummary = {
-    contract_version: "0.7.0",
+    contract_version: "0.7.1",
     operational_state: "NORMAL",
     selection_mode: "Automatic",
     hardware_tier: "Balanced",
@@ -569,7 +569,7 @@ describe("Fase 06.2 — contratos de recursos (Zod) e store", () => {
 
   it("valida ResourceStatusResponse completo e rejeita versão divergente", () => {
     const validStatus = {
-      contract_version: "0.7.0",
+      contract_version: "0.7.1",
       timestamp: "2026-12-07T10:00:00Z",
       operational_state: "NORMAL",
       selection_mode: "Automatic",
@@ -618,7 +618,7 @@ describe("Fase 06.2 — contratos de recursos (Zod) e store", () => {
   it("applyResourceTelemetry mescla status, só substitui orçamento completo e descarta sessão anterior", () => {
     const store = useBackendStore;
     const baseStatus = {
-      contract_version: "0.7.0",
+      contract_version: "0.7.1",
       timestamp: "2026-12-07T10:00:00Z",
       operational_state: "NORMAL",
       selection_mode: "Automatic",
@@ -659,7 +659,7 @@ describe("Fase 06.2 — contratos de recursos (Zod) e store", () => {
       evaluation_count: 2,
     };
     const baseBudget = {
-      contract_version: "0.7.0",
+      contract_version: "0.7.1",
       timestamp: "2026-12-07T10:00:00Z",
       operational_state: "NORMAL",
       effective_profile: "Balanced",

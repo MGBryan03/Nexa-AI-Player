@@ -57,7 +57,7 @@ export type BackendLogEntry = z.infer<typeof BackendLogEntrySchema>;
 // versão diferente é rejeitado em vez de ser aceito com cast inseguro.
 // ---------------------------------------------------------------------------
 
-export const CONTRACT_VERSION = "0.7.0" as const;
+export const CONTRACT_VERSION = "0.7.1" as const;
 
 export const ContractVersionSchema = z.literal(CONTRACT_VERSION);
 
@@ -583,7 +583,7 @@ export function createDisconnectedSnapshot(): BackendBridgeSnapshot {
     managedPid: null,
     instanceId: null,
     backendVersion: null,
-    expectedVersion: "0.7.0",
+    expectedVersion: "0.7.1",
     host: "127.0.0.1",
     port: 8765,
     httpLatencyMs: null,
@@ -689,7 +689,7 @@ export function buildSanitizedDiagnosticsReport(params: {
 }): string {
   const report = {
     generatedAt: new Date().toISOString(),
-    appVersion: "0.7.0",
+    appVersion: "0.7.1",
     runtime: isTauriRuntime() ? "tauri-desktop" : "browser-preview",
     connection: {
       state: params.snapshot.state,

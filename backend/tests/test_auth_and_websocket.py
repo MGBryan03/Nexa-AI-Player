@@ -25,7 +25,7 @@ def test_http_endpoints_reject_missing_or_invalid_token():
     with TestClient(app) as client:
         root = client.get("/")
         assert root.status_code == 200
-        assert root.json()["version"] == "0.7.0"
+        assert root.json()["version"] == "0.7.1"
 
         res_missing = client.get("/api/v1/health")
         assert res_missing.status_code == 401
@@ -84,7 +84,7 @@ def test_websocket_authenticated_telemetry_and_ping_pong():
             msg = ws.receive_json()
             assert msg["type"] == "telemetry"
             assert msg["sequence"] >= 1
-            assert msg["protocol_version"] == "0.7.0"
+            assert msg["protocol_version"] == "0.7.1"
             assert len(msg["instance_id"]) >= 32
             assert msg["pid"] >= 1
             assert "cpu" in msg["metrics"]

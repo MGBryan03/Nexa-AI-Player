@@ -133,6 +133,10 @@ export interface WindowManagerStatus {
   hook_active: boolean;
   provider: string;
   last_error: string | null;
+  /** Contexto de DPI Awareness verificado da thread de consulta (Fase 07.1, item 13). */
+  dpi_awareness: string;
+  /** Eventos nativos descartados por saturação da fila do hook (Fase 07.1, item 8). */
+  hook_events_dropped: number;
 }
 
 export interface StateTransition {

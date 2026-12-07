@@ -48,6 +48,12 @@ pub trait WindowProvider: Send + Sync {
     fn read_window(&self, hwnd: u64) -> WindowResult<Option<RawWindow>>;
     /// Nome do provedor (diagnóstico).
     fn provider_name(&self) -> &'static str;
+    /// Contexto de DPI Awareness configurado pelo provedor na thread de
+    /// consulta (Fase 07.1, item 13): "per_monitor_v2" | "unaware" |
+    /// "mock" | "unsupported" | "unknown".
+    fn dpi_awareness(&self) -> &'static str {
+        "unknown"
+    }
 }
 
 /// Provedor indisponível fora do Windows.
@@ -65,6 +71,10 @@ impl WindowProvider for UnsupportedWindowProvider {
     fn provider_name(&self) -> &'static str {
         "unsupported"
     }
+
+    fn dpi_awareness(&self) -> &'static str {
+        "unsupported"
+    }
 }
 
 /// Provedor simulado (testes e homologação sem Windows).
@@ -75,20 +85,28 @@ impl WindowProvider for UnsupportedWindowProvider {
 #[derive(Debug, Default)]
 pub struct MockWindowProvider {
     windows: std::sync::Mutex<Vec<RawWindow>>,
+    enumerate_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl MockWindowProvider {
     pub fn new(windows: Vec<RawWindow>) -> Self {
-        Self { windows: std::sync::Mutex::new(windows) }
+        Self { windows: std::sync::Mutex::new(windows), enumerate_calls: std::sync::atomic::AtomicUsize::new(0) }
     }
 
     pub fn set_windows(&self, windows: Vec<RawWindow>) {
         *self.windows.lock().expect("mock travado") = windows;
     }
+
+    /// Quantas vezes `enumerate_windows` foi chamado (prova de que uma
+    /// operação não executou enumeração desnecessária, item 10).
+    pub fn enumerate_calls(&self) -> usize {
+        self.enumerate_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl WindowProvider for MockWindowProvider {
     fn enumerate_windows(&self) -> WindowResult<Vec<RawWindow>> {
+        self.enumerate_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self.windows.lock().expect("mock travado").clone())
     }
 
@@ -97,6 +115,10 @@ impl WindowProvider for MockWindowProvider {
     }
 
     fn provider_name(&self) -> &'static str {
+        "mock"
+    }
+
+    fn dpi_awareness(&self) -> &'static str {
         "mock"
     }
 }
@@ -129,13 +151,158 @@ impl RawWindow {
     }
 }
 
+/// Transforma uma janela bruta em contrato `WindowInfo`.
+///
+/// Aplica as exclusões padrão de elegibilidade (item 13): janelas do
+/// próprio processo Nexa, janelas sem título (salvo `include_untitled`),
+/// superfícies ocultas pelo compositor (salvo `include_cloaked`) e janelas
+/// auxiliares sem área visual. O `monitor_id` é associado pelo centro da
+/// janela, quando há monitores. A geração da identidade é 0 aqui; o
+/// registro atribui a geração real.
+///
+/// As coordenadas são pixels físicos (DWM/Win32, item 13): o fator de
+/// escala do DPI **não** é aplicado sobre elas — `dpi`/`scale_factor`
+/// apenas descrevem o monitor. Retorna `None` quando a janela não é
+/// elegível para o inventário central.
+pub fn raw_to_info(
+    raw: &RawWindow,
+    monitors: &[MonitorInfo],
+    own_pid: u32,
+    own_exe_name: &str,
+    include_untitled: bool,
+    include_cloaked: bool,
+) -> Option<WindowInfo> {
+    if raw.pid == own_pid {
+        return None;
+    }
+    if let Some(name) = raw.process_name.as_deref() {
+        if !own_exe_name.is_empty() && name.eq_ignore_ascii_case(own_exe_name) {
+            return None;
+        }
+    }
+    if !include_untitled && raw.title.trim().is_empty() {
+        return None;
+    }
+    if !include_cloaked && raw.cloaked {
+        return None;
+    }
+    let has_area = (raw.outer_right > raw.outer_left && raw.outer_bottom > raw.outer_top)
+        || (raw.client_right > raw.client_left && raw.client_bottom > raw.client_top);
+    if !has_area && !raw.visible {
+        return None;
+    }
+    Some(transform_raw(raw, monitors))
+}
+
+/// Releitura de uma janela já conhecida, sem exclusões de elegibilidade
+/// (Fase 07.1, item 5/9): usada para atualizar a janela selecionada a
+/// partir de um evento nativo ou da reconciliação. Uma janela minimizada,
+/// oculta ou sem título continua legível quando já foi selecionada pelo
+/// usuário — a elegibilidade de inventário não se aplica aqui.
+pub fn raw_to_info_for_refresh(raw: &RawWindow, monitors: &[MonitorInfo]) -> WindowInfo {
+    transform_raw(raw, monitors)
+}
+
+/// Transformação bruta → contrato (sem elegibilidade).
+fn transform_raw(raw: &RawWindow, monitors: &[MonitorInfo]) -> WindowInfo {
+    let window_bounds = bounds_from_rect(
+        raw.outer_left,
+        raw.outer_top,
+        raw.outer_right,
+        raw.outer_bottom,
+        CoordinateUnit::PhysicalPx,
+        CoordinateSystem::Screen,
+    )
+    .unwrap_or_else(|| Bounds::physical_screen(raw.outer_left, raw.outer_top, 0, 0));
+    let client_bounds = bounds_from_rect(
+        raw.client_left,
+        raw.client_top,
+        raw.client_right,
+        raw.client_bottom,
+        CoordinateUnit::PhysicalPx,
+        CoordinateSystem::Screen,
+    )
+    .unwrap_or_else(|| Bounds::physical_client(raw.client_left, raw.client_top, 0, 0));
+    let monitor_id = monitor_for_point(
+        monitors,
+        window_bounds.x + (window_bounds.width / 2) as i32,
+        window_bounds.y + (window_bounds.height / 2) as i32,
+    );
+    let availability = if raw.minimized {
+        WindowAvailability::Minimized
+    } else if raw.cloaked {
+        WindowAvailability::Cloaked
+    } else if !raw.visible {
+        WindowAvailability::Hidden
+    } else {
+        WindowAvailability::Available
+    };
+    let identity = WindowIdentity {
+        hwnd: raw.hwnd,
+        pid: raw.pid,
+        process_start_time: raw.process_start_time,
+        generation: 0,
+    };
+    WindowInfo {
+        window_id: identity.window_id(),
+        hwnd: raw.hwnd,
+        pid: raw.pid,
+        title: raw.title.clone(),
+        class_name: raw.class_name.clone(),
+        process_name: raw.process_name.clone(),
+        visible: raw.visible,
+        minimized: raw.minimized,
+        maximized: raw.maximized,
+        focused: raw.focused,
+        cloaked: raw.cloaked,
+        window_bounds,
+        client_bounds,
+        monitor_id,
+        dpi: if raw.dpi == 0 { 96 } else { raw.dpi },
+        scale_factor: dpi_scale_factor(if raw.dpi == 0 { 96 } else { raw.dpi }),
+        last_updated: format_rfc3339(std::time::SystemTime::now()),
+        availability,
+        identity,
+    }
+}
+
+/// Aplica o filtro de usuário sobre uma projeção do inventário central
+/// (Fase 07.1, item 7): consulta por texto (título ou processo),
+/// visibilidade e monitor. A filtragem **não** modifica o inventário —
+/// o chamador filtra uma cópia do snapshot.
+pub fn apply_window_filter(windows: Vec<WindowInfo>, filter: &WindowFilter) -> Vec<WindowInfo> {
+    let query = filter.query.as_deref().map(str::to_lowercase);
+    windows
+        .into_iter()
+        .filter(|w| {
+            match filter.visibility.as_deref() {
+                Some("visible") if !(w.visible && !w.minimized) => return false,
+                Some("minimized") if !w.minimized => return false,
+                _ => {}
+            }
+            if let Some(q) = query.as_deref() {
+                let hay_title = w.title.to_lowercase();
+                let hay_proc = w.process_name.as_deref().unwrap_or("").to_lowercase();
+                if !hay_title.contains(q) && !hay_proc.contains(q) {
+                    return false;
+                }
+            }
+            if let Some(want) = filter.monitor_id.as_deref() {
+                if w.monitor_id.as_deref() != Some(want) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
 /// Enumera e transforma janelas brutas em contratos `WindowInfo`.
 ///
-/// Aplica as exclusões padrão (item 13): janelas do próprio processo Nexa,
-/// janelas sem título (salvo `include_untitled`), superfícies ocultas pelo
-/// compositor (salvo `include_cloaked`) e janelas auxiliares sem área visual.
-/// O `monitor_id` é associado pelo centro da janela, quando há monitores.
-/// A geração da identidade é 0 aqui; o registro atribui a geração real.
+/// Composição de `raw_to_info` (elegibilidade) + `apply_window_filter`
+/// (filtro de usuário). Usado pela descoberta completa; a atualização de
+/// uma única janela (releitura nativa da selecionada) usa `raw_to_info`
+/// diretamente, sem enumeração.
 pub fn discover_windows(
     provider: &dyn WindowProvider,
     filter: &WindowFilter,
@@ -144,108 +311,20 @@ pub fn discover_windows(
     own_exe_name: &str,
 ) -> WindowResult<Vec<WindowInfo>> {
     let raws = provider.enumerate_windows()?;
-    let query = filter.query.as_deref().map(str::to_lowercase);
     let mut out: Vec<WindowInfo> = Vec::new();
     for raw in raws {
-        // Exclusões padrão (item 13).
-        if raw.pid == own_pid {
-            continue;
-        }
-        if let Some(name) = raw.process_name.as_deref() {
-            if !own_exe_name.is_empty() && name.eq_ignore_ascii_case(own_exe_name) {
-                continue;
-            }
-        }
-        if !filter.include_untitled && raw.title.trim().is_empty() {
-            continue;
-        }
-        if !filter.include_cloaked && raw.cloaked {
-            continue;
-        }
-        let has_area = (raw.outer_right > raw.outer_left && raw.outer_bottom > raw.outer_top)
-            || (raw.client_right > raw.client_left && raw.client_bottom > raw.client_top);
-        if !has_area && !raw.visible {
-            continue;
-        }
-        // Filtro por visibilidade.
-        match filter.visibility.as_deref() {
-            Some("visible") if !(raw.visible && !raw.minimized) => continue,
-            Some("minimized") if !raw.minimized => continue,
-            _ => {}
-        }
-        // Filtro por texto (título ou processo).
-        if let Some(q) = query.as_deref() {
-            let hay_title = raw.title.to_lowercase();
-            let hay_proc = raw.process_name.as_deref().unwrap_or("").to_lowercase();
-            if !hay_title.contains(q) && !hay_proc.contains(q) {
-                continue;
-            }
-        }
-        let window_bounds = bounds_from_rect(
-            raw.outer_left,
-            raw.outer_top,
-            raw.outer_right,
-            raw.outer_bottom,
-            CoordinateUnit::PhysicalPx,
-            CoordinateSystem::Screen,
-        )
-        .unwrap_or_else(|| Bounds::physical_screen(raw.outer_left, raw.outer_top, 0, 0));
-        let client_bounds = bounds_from_rect(
-            raw.client_left,
-            raw.client_top,
-            raw.client_right,
-            raw.client_bottom,
-            CoordinateUnit::PhysicalPx,
-            CoordinateSystem::Screen,
-        )
-        .unwrap_or_else(|| Bounds::physical_client(raw.client_left, raw.client_top, 0, 0));
-        let monitor_id = monitor_for_point(
+        if let Some(info) = raw_to_info(
+            &raw,
             monitors,
-            window_bounds.x + (window_bounds.width / 2) as i32,
-            window_bounds.y + (window_bounds.height / 2) as i32,
-        );
-        if let Some(want) = filter.monitor_id.as_deref() {
-            if monitor_id.as_deref() != Some(want) {
-                continue;
-            }
+            own_pid,
+            own_exe_name,
+            filter.include_untitled,
+            filter.include_cloaked,
+        ) {
+            out.push(info);
         }
-        let availability = if raw.minimized {
-            WindowAvailability::Minimized
-        } else if raw.cloaked {
-            WindowAvailability::Cloaked
-        } else if !raw.visible {
-            WindowAvailability::Hidden
-        } else {
-            WindowAvailability::Available
-        };
-        let identity = WindowIdentity {
-            hwnd: raw.hwnd,
-            pid: raw.pid,
-            process_start_time: raw.process_start_time,
-            generation: 0,
-        };
-        out.push(WindowInfo {
-            window_id: identity.window_id(),
-            hwnd: raw.hwnd,
-            pid: raw.pid,
-            title: raw.title.clone(),
-            class_name: raw.class_name.clone(),
-            process_name: raw.process_name.clone(),
-            visible: raw.visible,
-            minimized: raw.minimized,
-            maximized: raw.maximized,
-            focused: raw.focused,
-            cloaked: raw.cloaked,
-            window_bounds,
-            client_bounds,
-            monitor_id,
-            dpi: if raw.dpi == 0 { 96 } else { raw.dpi },
-            scale_factor: dpi_scale_factor(if raw.dpi == 0 { 96 } else { raw.dpi }),
-            last_updated: format_rfc3339(std::time::SystemTime::now()),
-            availability,
-            identity,
-        });
     }
+    out = apply_window_filter(out, filter);
     out.sort_by(|a, b| {
         a.title.to_lowercase().cmp(&b.title.to_lowercase()).then(a.pid.cmp(&b.pid))
     });
@@ -267,12 +346,42 @@ fn monitor_for_point(monitors: &[MonitorInfo], x: i32, y: i32) -> Option<String>
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "windows")]
-pub struct Win32WindowProvider;
+pub struct Win32WindowProvider {
+    /// Marcado quando a configuração de DPI Awareness já falhou alguma
+    /// vez (o status passa a relatar "unaware"). A verificação é por
+    /// chamada, porque o contexto é por thread (item 13).
+    dpi_unavailable: std::sync::atomic::AtomicBool,
+}
 
 #[cfg(target_os = "windows")]
 impl Win32WindowProvider {
     pub fn new() -> Self {
-        Self
+        Self { dpi_unavailable: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// Garante o contexto de DPI Awareness da thread que consulta.
+    ///
+    /// `SetThreadDpiAwarenessContext(PER_MONITOR_AWARE_V2)` faz com que
+    /// `GetWindowRect`/`GetClientRect`/`GetDpiForWindow` devolvam pixels
+    /// físicos — sem ele, o Windows pode virtualizar as coordenadas para
+    /// 96 DPI e a geometria fica errada em monitores com escala. A
+    /// verificação é feita com `GetThreadDpiAwarenessContext` após a
+    /// configuração; uma falha marca o provedor como "unaware" (o status
+    /// expõe isso) sem falhar a enumeração.
+    fn ensure_dpi_awareness(&self) -> bool {
+        use windows::Win32::UI::HiDpi::{
+            GetThreadDpiAwarenessContext, SetThreadDpiAwarenessContext,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let current = GetThreadDpiAwarenessContext();
+            let ok = current == DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
+            if !ok {
+                self.dpi_unavailable.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            ok
+        }
     }
 
     fn read_raw(&self, hwnd: windows::Win32::Foundation::HWND) -> Option<RawWindow> {
@@ -433,6 +542,9 @@ impl WindowProvider for Win32WindowProvider {
         use windows::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE};
         use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
 
+        // A enumeração roda na thread chamadora: garante o contexto de DPI
+        // antes de qualquer leitura de geometria (item 13).
+        let _ = self.ensure_dpi_awareness();
         struct EnumCtx<'a> {
             provider: &'a Win32WindowProvider,
             out: Vec<RawWindow>,
@@ -459,11 +571,20 @@ impl WindowProvider for Win32WindowProvider {
 
     fn read_window(&self, hwnd: u64) -> WindowResult<Option<RawWindow>> {
         use windows::Win32::Foundation::HWND;
+        let _ = self.ensure_dpi_awareness();
         Ok(self.read_raw(HWND(hwnd as usize as *mut std::ffi::c_void)))
     }
 
     fn provider_name(&self) -> &'static str {
         "win32"
+    }
+
+    fn dpi_awareness(&self) -> &'static str {
+        if self.dpi_unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+            "unaware"
+        } else {
+            "per_monitor_v2"
+        }
     }
 }
 
@@ -530,5 +651,48 @@ mod tests {
         .expect("descoberta");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Visual Studio Code");
+    }
+
+    #[test]
+    fn raw_to_info_keeps_physical_bounds_at_high_dpi() {
+        // Fase 07.1 (item 13): em DPI 144 (escala 150%), as coordenadas
+        // continuam em pixels físicos — o fator de escala não é aplicado
+        // sobre elas, só descrito no contrato.
+        let mut raw = RawWindow::test_window(100, 111, "App");
+        raw.dpi = 144;
+        let info = raw_to_info(&raw, &[], 9999, "", false, false).expect("elegível");
+        assert_eq!((info.window_bounds.x, info.window_bounds.y), (100, 100));
+        assert_eq!((info.window_bounds.width, info.window_bounds.height), (800, 600));
+        assert_eq!(info.dpi, 144);
+        assert!((info.scale_factor - 1.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn apply_window_filter_does_not_modify_inventory() {
+        // Fase 07.1 (item 7): o filtro atua sobre uma projeção; o
+        // inventário central (aqui, a lista de entrada) permanece intacto.
+        let provider = provider_with(vec![
+            RawWindow::test_window(100, 111, "Visual Studio Code"),
+            RawWindow::test_window(200, 222, "Bloco de Notas"),
+        ]);
+        let all = discover_windows(&provider, &WindowFilter::default(), &[], 9999, "")
+            .expect("descoberta");
+        assert_eq!(all.len(), 2);
+        let projected = apply_window_filter(
+            all.clone(),
+            &WindowFilter { query: Some("code".to_string()), ..Default::default() },
+        );
+        assert_eq!(projected.len(), 1);
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn mock_provider_reports_dpi_awareness_and_enumerate_calls() {
+        let provider = provider_with(vec![RawWindow::test_window(100, 111, "App")]);
+        assert_eq!(provider.dpi_awareness(), "mock");
+        assert_eq!(provider.enumerate_calls(), 0);
+        let _ = discover_windows(&provider, &WindowFilter::default(), &[], 9999, "")
+            .expect("descoberta");
+        assert_eq!(provider.enumerate_calls(), 1);
     }
 }

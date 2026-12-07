@@ -15,7 +15,7 @@ afterEach(() => {
 });
 
 const listPayload = {
-  contract_version: "0.7.0",
+  contract_version: "0.7.1",
   revision: 2,
   timestamp: "2026-12-07T19:00:00Z",
   windows: [],

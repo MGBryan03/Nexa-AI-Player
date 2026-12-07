@@ -142,6 +142,8 @@ describe("Fase 07 — contratos de janelas (Zod)", () => {
       hook_active: true,
       provider: "win32",
       last_error: null,
+      dpi_awareness: "per_monitor_v2",
+      hook_events_dropped: 0,
     };
     expect(WindowManagerStatusSchema.safeParse(status).success).toBe(true);
     expect(

@@ -220,7 +220,7 @@ fn window_select(
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::windows::WindowManager>>,
     window_id: String,
-) -> NativeResult<crate::windows::WindowSelection> {
+) -> NativeResult<crate::windows::SelectedWindowInfo> {
     check_main(&window)?;
     ready(&runtime)?;
     if window_id.trim().is_empty() {

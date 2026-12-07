@@ -87,6 +87,18 @@ export const useWindowStore = create<WindowStoreState>((set, get) => ({
     // avança; um evento com revisão menor que a atual nunca sobrescreve
     // dados mais recentes.
     if (payload.revision < state.inventoryRevision) return;
+    // Evento de seleção anterior (item 11): eventos de estado, geometria
+    // ou perda de alvo que se referem a outra janela que não a seleção
+    // atual são descartados — a seleção anterior nunca afeta a atual.
+    if (
+      (payload.event === "state-changed" ||
+        payload.event === "geometry-changed" ||
+        payload.event === "target-lost") &&
+      payload.window_id !== null &&
+      (state.selected === null || payload.window_id !== state.selected.window.window_id)
+    ) {
+      return;
+    }
     const now = Date.now();
     set((prev) => {
       const next: Partial<WindowStoreState> = {
@@ -247,12 +259,16 @@ export const useWindowStore = create<WindowStoreState>((set, get) => ({
   refreshDiagnostics: async () => {
     try {
       const diagnostics = await windowService.getDiagnostics();
-      set((prev) => ({
-        diagnostics,
-        status: diagnostics.status,
-        eventHistory: diagnostics.event_history.slice(-MAX_EVENT_HISTORY),
-        inventoryRevision: Math.max(prev.inventoryRevision, diagnostics.status.revision),
-      }));
+      set((prev) => {
+        // Diagnósticos antigos não sobrescrevem estados recentes (item 11).
+        if (diagnostics.status.revision < prev.inventoryRevision) return {};
+        return {
+          diagnostics,
+          status: diagnostics.status,
+          eventHistory: diagnostics.event_history.slice(-MAX_EVENT_HISTORY),
+          inventoryRevision: Math.max(prev.inventoryRevision, diagnostics.status.revision),
+        };
+      });
     } catch (err) {
       set({ error: extractErrorMessage(err, "Erro ao carregar diagnósticos.") });
     }
@@ -302,6 +318,10 @@ export const useWindowStore = create<WindowStoreState>((set, get) => ({
     const state = get();
     if (state.effectiveProfile === profile && state.optionalDiscoverySuspended === suspend) return;
     set({ effectiveProfile: profile, optionalDiscoverySuspended: suspend });
+    // Navegador: sem operações nativas — o estado local é atualizado, mas
+    // nenhuma chamada IPC é feita (item 10: a sincronização não depende
+    // da página Windows estar aberta nem do runtime).
+    if (!isTauriRuntime()) return;
     try {
       const list = await windowService.refreshWindows({
         profile,

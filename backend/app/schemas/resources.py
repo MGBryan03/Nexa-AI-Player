@@ -146,7 +146,7 @@ class CustomProfileOverrides(BaseModel):
 
 
 class ResourcePolicyConfig(BaseModel):
-    contract_version: str = "0.7.0"
+    contract_version: str = "0.7.1"
     selection_mode: ProfileSelectionMode = ProfileSelectionMode.AUTOMATIC
     requested_profile: OperationalProfileId = OperationalProfileId.BALANCED
     windows_ram_reserve_mb: int = Field(default=1536, ge=512, le=32768)
@@ -224,7 +224,7 @@ class CPUBudgetSnapshot(BaseModel):
 
 
 class ResourceBudgetResponse(BaseModel):
-    contract_version: str = "0.7.0"
+    contract_version: str = "0.7.1"
     timestamp: str
     operational_state: ResourceOperationalState
     effective_profile: OperationalProfileId
@@ -318,7 +318,7 @@ class SchedulerStatsSnapshot(BaseModel):
 
 
 class ResourceStatusResponse(BaseModel):
-    contract_version: str = "0.7.0"
+    contract_version: str = "0.7.1"
     timestamp: str
     operational_state: ResourceOperationalState
     selection_mode: ProfileSelectionMode
@@ -342,7 +342,7 @@ class ResourceStatusResponse(BaseModel):
 
 
 class ResourceProfilesResponse(BaseModel):
-    contract_version: str = "0.7.0"
+    contract_version: str = "0.7.1"
     selection_mode: ProfileSelectionMode
     hardware_tier: str
     requested_profile: OperationalProfileId
@@ -351,20 +351,20 @@ class ResourceProfilesResponse(BaseModel):
 
 
 class ResourceDecisionsResponse(BaseModel):
-    contract_version: str = "0.7.0"
+    contract_version: str = "0.7.1"
     total_recorded: int
     max_history: int
     decisions: list[ResourceDecisionRecord]
 
 
 class ResourceWorkloadsResponse(BaseModel):
-    contract_version: str = "0.7.0"
+    contract_version: str = "0.7.1"
     consumers: list[ConsumerModuleEntry]
     scheduler: SchedulerStatsSnapshot
 
 
 class ResourceDiagnosticsResponse(BaseModel):
-    contract_version: str = "0.7.0"
+    contract_version: str = "0.7.1"
     timestamp: str
     operational_state: ResourceOperationalState
     engine_running: bool
@@ -383,7 +383,7 @@ class ResourceDiagnosticsResponse(BaseModel):
 
 
 class ResourceStreamSummary(BaseModel):
-    contract_version: str = "0.7.0"
+    contract_version: str = "0.7.1"
     operational_state: ResourceOperationalState
     selection_mode: ProfileSelectionMode
     hardware_tier: str

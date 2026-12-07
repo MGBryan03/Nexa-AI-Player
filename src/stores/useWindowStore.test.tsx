@@ -53,7 +53,7 @@ function makeWindow(overrides: Partial<WindowInfo> = {}): WindowInfo {
 }
 
 const listPayload = (windows: WindowInfo[], revision = 2) => ({
-  contract_version: "0.7.0",
+  contract_version: "0.7.1",
   revision,
   timestamp: "2026-12-07T19:00:00Z",
   windows,
@@ -62,7 +62,7 @@ const listPayload = (windows: WindowInfo[], revision = 2) => ({
 });
 
 const statusPayload = {
-  contract_version: "0.7.0",
+  contract_version: "0.7.1",
   state: "UNSELECTED",
   revision: 2,
   tracked_window_id: null,
@@ -73,6 +73,8 @@ const statusPayload = {
   hook_active: true,
   provider: "mock",
   last_error: null,
+  dpi_awareness: "mock",
+  hook_events_dropped: 0,
 };
 
 beforeEach(() => {
@@ -207,7 +209,7 @@ describe("useWindowStore — Fase 07", () => {
       if (cmd === "window_get_monitors") return [];
       if (cmd === "window_get_diagnostics")
         return {
-          contract_version: "0.7.0",
+          contract_version: "0.7.1",
           status: statusPayload,
           event_history: [],
           recent_errors: [],
@@ -249,5 +251,129 @@ describe("useWindowStore — Fase 07", () => {
     });
     expect(useWindowStore.getState().selected).toBeNull();
     expect(useWindowStore.getState().actionBusy).toBe(false);
+  });
+});
+
+describe("useWindowStore — Fase 07.1", () => {
+  it("descarta eventos da seleção anterior (item 11)", () => {
+    const store = useWindowStore.getState();
+    const winA = makeWindow();
+    const winB = makeWindow({
+      window_id: "w-200-222-0",
+      hwnd: 200,
+      pid: 222,
+      title: "App B",
+      identity: { hwnd: 200, pid: 222, process_start_time: 1, generation: 0 },
+    });
+    store.applyWindowEvent({
+      event: "selection-changed",
+      revision: 6,
+      window_id: winA.window_id,
+      state: "TRACKING",
+      window: winA,
+      windows: null,
+      monitors: null,
+      at: "2026-12-07T19:00:00Z",
+    });
+    store.applyWindowEvent({
+      event: "selection-changed",
+      revision: 7,
+      window_id: winB.window_id,
+      state: "TRACKING",
+      window: winB,
+      windows: null,
+      monitors: null,
+      at: "2026-12-07T19:00:01Z",
+    });
+    expect(useWindowStore.getState().selected?.window.window_id).toBe(winB.window_id);
+    // Evento tardio da seleção anterior (A): descartado.
+    useWindowStore.getState().applyWindowEvent({
+      event: "state-changed",
+      revision: 8,
+      window_id: winA.window_id,
+      state: "MINIMIZED",
+      window: null,
+      windows: null,
+      monitors: null,
+      at: "2026-12-07T19:00:02Z",
+    });
+    expect(useWindowStore.getState().trackingState).toBe("TRACKING");
+    useWindowStore.getState().applyWindowEvent({
+      event: "target-lost",
+      revision: 9,
+      window_id: winA.window_id,
+      state: "LOST",
+      window: null,
+      windows: null,
+      monitors: null,
+      at: "2026-12-07T19:00:03Z",
+    });
+    expect(useWindowStore.getState().trackingState).toBe("TRACKING");
+    expect(useWindowStore.getState().selected?.window.window_id).toBe(winB.window_id);
+    // Evento de geometria da janela atual continua sendo aplicado.
+    const movedB = makeWindow({
+      window_id: winB.window_id,
+      hwnd: 200,
+      pid: 222,
+      title: "App B",
+      window_bounds: { ...winB.window_bounds, x: 300 },
+      identity: { hwnd: 200, pid: 222, process_start_time: 1, generation: 0 },
+    });
+    useWindowStore.getState().applyWindowEvent({
+      event: "geometry-changed",
+      revision: 10,
+      window_id: winB.window_id,
+      state: "TRACKING",
+      window: movedB,
+      windows: null,
+      monitors: null,
+      at: "2026-12-07T19:00:04Z",
+    });
+    expect(useWindowStore.getState().geometry?.window_bounds.x).toBe(300);
+  });
+
+  it("diagnósticos antigos não sobrescrevem estados recentes (item 11)", async () => {
+    useWindowStore.setState({ inventoryRevision: 10, diagnostics: null, status: null });
+    invoke.mockResolvedValue({
+      contract_version: "0.7.1",
+      status: { ...statusPayload, revision: 5 },
+      event_history: [],
+      recent_errors: [],
+      resource_profile: "Balanced",
+    });
+    await useWindowStore.getState().refreshDiagnostics();
+    expect(useWindowStore.getState().diagnostics).toBeNull();
+    expect(useWindowStore.getState().inventoryRevision).toBe(10);
+  });
+
+  it("applyOperationalProfile no navegador não chama IPC (item 10)", async () => {
+    Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+    invoke.mockResolvedValue(listPayload([]));
+    await useWindowStore.getState().applyOperationalProfile("Balanced", "CRITICAL");
+    expect(useWindowStore.getState().optionalDiscoverySuspended).toBe(true);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("filtro de pesquisa não destrói o inventário (projeção, item 7)", async () => {
+    const winA = makeWindow();
+    const winB = makeWindow({
+      window_id: "w-200-222-0",
+      hwnd: 200,
+      pid: 222,
+      title: "App B",
+      identity: { hwnd: 200, pid: 222, process_start_time: 1, generation: 0 },
+    });
+    invoke.mockImplementation(async (cmd: string, args?: { filter?: { query?: string } }) => {
+      if (cmd === "window_list") {
+        const query = args?.filter?.query;
+        return listPayload(query ? [winA] : [winA, winB], 3);
+      }
+      if (cmd === "window_get_status") return statusPayload;
+      throw new Error(`comando inesperado ${cmd}`);
+    });
+    await useWindowStore.getState().refreshInventory({ query: "bloco" });
+    expect(useWindowStore.getState().inventory).toHaveLength(1);
+    await useWindowStore.getState().refreshInventory({});
+    expect(useWindowStore.getState().inventory).toHaveLength(2);
   });
 });
