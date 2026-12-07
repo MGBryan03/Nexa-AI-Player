@@ -10,12 +10,13 @@ use super::window_geometry::dpi_scale_factor;
 use super::window_types::MonitorInfo;
 
 /// Provedor de dados de monitores.
-pub trait MonitorProvider: Send + Sync {
+pub trait MonitorProvider: Send + Sync + std::fmt::Debug {
     fn enumerate_monitors(&self) -> WindowResult<Vec<MonitorInfo>>;
     fn provider_name(&self) -> &'static str;
 }
 
 /// Provedor indisponível fora do Windows.
+#[derive(Debug)]
 pub struct UnsupportedMonitorProvider;
 
 impl MonitorProvider for UnsupportedMonitorProvider {
@@ -139,14 +140,15 @@ impl MonitorManager {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "windows")]
+#[derive(Debug)]
 pub struct Win32MonitorProvider;
 
 #[cfg(target_os = "windows")]
 impl MonitorProvider for Win32MonitorProvider {
     fn enumerate_monitors(&self) -> WindowResult<Vec<MonitorInfo>> {
-        use windows::Win32::Foundation::{BOOL, HDC, LPARAM, RECT, TRUE};
+        use windows::Win32::Foundation::{BOOL, LPARAM, RECT, TRUE};
         use windows::Win32::Graphics::Gdi::{
-            EnumDisplayMonitors, GetMonitorInfoW, HMONITOR, MONITORINFOEXW,
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
         };
         use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
@@ -161,7 +163,7 @@ impl MonitorProvider for Win32MonitorProvider {
         ) -> BOOL {
             let ctx = &mut *(lparam.0 as *mut Ctx);
             let mut info = MONITORINFOEXW::default();
-            info.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
             let ok = unsafe {
                 GetMonitorInfoW(monitor, &mut info as *mut MONITORINFOEXW as *mut windows::Win32::Graphics::Gdi::MONITORINFO)
             };
@@ -177,7 +179,7 @@ impl MonitorProvider for Win32MonitorProvider {
             } else {
                 device.trim_start_matches("\\\\.\\").to_string()
             };
-            let is_primary = info.dwFlags & 0x0000_0001 != 0;
+            let is_primary = info.monitorInfo.dwFlags & 0x0000_0001 != 0;
             let dpi = {
                 let mut dpi_x: u32 = 96;
                 let mut dpi_y: u32 = 96;
@@ -189,20 +191,20 @@ impl MonitorProvider for Win32MonitorProvider {
                 }
             };
             let (width, height) = (
-                (info.rcMonitor.right - info.rcMonitor.left).max(0) as u32,
-                (info.rcMonitor.bottom - info.rcMonitor.top).max(0) as u32,
+                (info.monitorInfo.rcMonitor.right - info.monitorInfo.rcMonitor.left).max(0) as u32,
+                (info.monitorInfo.rcMonitor.bottom - info.monitorInfo.rcMonitor.top).max(0) as u32,
             );
             ctx.out.push(MonitorInfo {
                 monitor_id,
                 is_primary,
-                x: info.rcMonitor.left,
-                y: info.rcMonitor.top,
+                x: info.monitorInfo.rcMonitor.left,
+                y: info.monitorInfo.rcMonitor.top,
                 width,
                 height,
-                work_x: info.rcWork.left,
-                work_y: info.rcWork.top,
-                work_width: (info.rcWork.right - info.rcWork.left).max(0) as u32,
-                work_height: (info.rcWork.bottom - info.rcWork.top).max(0) as u32,
+                work_x: info.monitorInfo.rcWork.left,
+                work_y: info.monitorInfo.rcWork.top,
+                work_width: (info.monitorInfo.rcWork.right - info.monitorInfo.rcWork.left).max(0) as u32,
+                work_height: (info.monitorInfo.rcWork.bottom - info.monitorInfo.rcWork.top).max(0) as u32,
                 dpi,
                 scale_factor: dpi_scale_factor(dpi),
                 orientation: if width >= height {
@@ -221,7 +223,7 @@ impl MonitorProvider for Win32MonitorProvider {
         let ok = unsafe {
             EnumDisplayMonitors(
                 HDC::default(),
-                std::ptr::null(),
+                None,
                 Some(enum_proc),
                 LPARAM(&mut ctx as *mut Ctx as isize),
             )

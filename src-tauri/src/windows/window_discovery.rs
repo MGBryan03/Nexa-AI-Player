@@ -276,7 +276,8 @@ impl Win32WindowProvider {
     }
 
     fn read_raw(&self, hwnd: windows::Win32::Foundation::HWND) -> Option<RawWindow> {
-        use windows::Win32::Foundation::{BOOL, HWND, POINT, RECT};
+        use windows::Win32::Foundation::{BOOL, POINT, RECT};
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
         use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
         use windows::Win32::System::Threading::{
             GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -284,7 +285,7 @@ impl Win32WindowProvider {
         };
         use windows::Win32::UI::HiDpi::GetDpiForWindow;
         use windows::Win32::UI::WindowsAndMessaging::{
-            ClientToScreen, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindowRect,
+            GetClassNameW, GetClientRect, GetForegroundWindow, GetWindowRect,
             GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
             IsZoomed,
         };
@@ -322,7 +323,7 @@ impl Win32WindowProvider {
         let focused = unsafe { GetForegroundWindow() } == hwnd;
         let (outer_left, outer_top, outer_right, outer_bottom) = {
             let mut rect = RECT::default();
-            if unsafe { GetWindowRect(hwnd, &mut rect) }.as_bool() {
+            if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
                 (rect.left, rect.top, rect.right, rect.bottom)
             } else {
                 (0, 0, 0, 0)
@@ -330,7 +331,7 @@ impl Win32WindowProvider {
         };
         let (client_left, client_top, client_right, client_bottom) = {
             let mut rect = RECT::default();
-            if unsafe { GetClientRect(hwnd, &mut rect) }.as_bool() {
+            if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {
                 let mut top_left = POINT { x: rect.left, y: rect.top };
                 let mut bottom_right = POINT { x: rect.right, y: rect.bottom };
                 let ok_tl = unsafe { ClientToScreen(hwnd, &mut top_left) }.as_bool();
@@ -372,7 +373,7 @@ impl Win32WindowProvider {
                                 &mut size,
                             )
                         }
-                        .as_bool();
+                        .is_ok();
                         if ok && size > 0 {
                             let full = String::from_utf16_lossy(&buf[..size as usize]);
                             full.rsplit(['\\', '/']).next().map(str::to_string)
@@ -386,7 +387,7 @@ impl Win32WindowProvider {
                         let mut kernel = windows::Win32::Foundation::FILETIME::default();
                         let mut user = windows::Win32::Foundation::FILETIME::default();
                         let ok = unsafe { GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user) }
-                            .as_bool();
+                            .is_ok();
                         if ok {
                             ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64
                         } else {
@@ -402,7 +403,7 @@ impl Win32WindowProvider {
             }
         };
         Some(RawWindow {
-            hwnd: hwnd.0 as u64,
+            hwnd: hwnd.0 as usize as u64,
             pid,
             title,
             class_name,
@@ -450,7 +451,7 @@ impl WindowProvider for Win32WindowProvider {
                 LPARAM(&mut ctx as *mut EnumCtx as isize),
             )
         };
-        if !ok.as_bool() {
+        if ok.is_err() {
             return Err(WindowError::api_failed("EnumWindows", "a enumeração de janelas falhou"));
         }
         Ok(ctx.out)
@@ -458,7 +459,7 @@ impl WindowProvider for Win32WindowProvider {
 
     fn read_window(&self, hwnd: u64) -> WindowResult<Option<RawWindow>> {
         use windows::Win32::Foundation::HWND;
-        Ok(self.read_raw(HWND(hwnd as isize)))
+        Ok(self.read_raw(HWND(hwnd as usize as *mut std::ffi::c_void)))
     }
 
     fn provider_name(&self) -> &'static str {

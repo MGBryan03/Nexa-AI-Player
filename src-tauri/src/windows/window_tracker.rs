@@ -128,8 +128,8 @@ impl WindowTracker {
         self.selected.as_ref()
     }
 
-    pub fn history(&self) -> &[StateTransition] {
-        self.history.as_slice()
+    pub fn history(&self) -> &VecDeque<StateTransition> {
+        &self.history
     }
 
     pub fn revision(&self) -> u64 {
@@ -267,7 +267,12 @@ unsafe extern "system" fn win_event_proc(
     _thread: u32,
     _time_ms: u32,
 ) {
-    use windows::Win32::UI::Accessibility::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
+        EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+        EVENT_SYSTEM_MINIMIZESTART,
+    };
     if id_object != 0 {
         return; // OBJID_WINDOW apenas.
     }
@@ -286,7 +291,7 @@ unsafe extern "system" fn win_event_proc(
     };
     if let Some(sender) = HOOK_SENDER.get().and_then(|m| m.lock().ok()) {
         let _ = sender.send(NativeWindowEvent {
-            hwnd: hwnd.0 as u64,
+            hwnd: hwnd.0 as usize as u64,
             kind,
             at_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -310,11 +315,12 @@ impl Win32EventHook {
 #[cfg(target_os = "windows")]
 impl NativeHook for Win32EventHook {
     fn start(&mut self, sender: Sender<NativeWindowEvent>) -> WindowResult<()> {
-        use windows::Win32::Foundation::{HWND, MSG};
+        use windows::Win32::Foundation::HWND;
         use windows::Win32::System::Threading::GetCurrentThreadId;
-        use windows::Win32::UI::Accessibility::*;
+        use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
         use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, GetMessageW, TranslateMessage, WM_QUIT,
+            DispatchMessageW, GetMessageW, TranslateMessage, EVENT_MAX, EVENT_MIN, MSG,
+            WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
         };
         if self.is_active() {
             return Ok(());
@@ -337,7 +343,7 @@ impl NativeHook for Win32EventHook {
                         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
                     )
                 };
-                if hook.0 == 0 {
+                if hook.is_invalid() {
                     let _ = ready_tx.send(Err(WindowError::hook_failed(
                         "SetWinEventHook não retornou um hook válido.",
                     )));

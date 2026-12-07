@@ -183,7 +183,7 @@ mod tests {
         raw2.title = "App Renomeado".to_string();
         let second = reg.replace_all(vec![info_for(&raw2)]);
         assert!(second.added.is_empty());
-        assert_eq!(second.updated, vec![id]);
+        assert_eq!(second.updated, vec![id.clone()]);
         assert_eq!(reg.get(&id).unwrap().title, "App Renomeado");
     }
 

@@ -10,8 +10,8 @@
 //! Extreme 500ms) e, em estado crítico, as descobertas opcionais são
 //! suspensas, preservando a validação essencial da janela selecionada.
 
-use super::monitor_manager::{MonitorManager, MonitorProvider, MockMonitorProvider, UnsupportedMonitorProvider};
-use super::window_discovery::{discover_windows, MockWindowProvider, UnsupportedWindowProvider, WindowProvider};
+use super::monitor_manager::{MonitorManager, MonitorProvider};
+use super::window_discovery::{discover_windows, WindowProvider};
 use super::window_errors::{WindowError, WindowResult};
 use super::window_events::{event_name, EventCoalescer};
 use super::window_geometry::dpi_scale_factor;
@@ -382,7 +382,13 @@ impl WindowManager {
                 WindowError::api_failed("WindowTracker", "rastreador indisponível")
             })?;
             match tracker.selected() {
-                Some(id) => (id.clone(), tracker.state()),
+                Some(id) => {
+                    let st = tracker.state();
+                    if matches!(st, WindowTrackingState::Lost | WindowTrackingState::Unselected) {
+                        return Ok(None);
+                    }
+                    (id.clone(), st)
+                }
                 None => return Ok(None),
             }
         };
@@ -487,7 +493,7 @@ impl WindowManager {
         let history: Vec<StateTransition> = self
             .tracker
             .lock()
-            .map(|t| t.history().to_vec())
+            .map(|t| t.history().iter().cloned().collect())
             .unwrap_or_default();
         let recent_errors: Vec<String> = self
             .recent_errors

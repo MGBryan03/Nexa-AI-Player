@@ -220,7 +220,7 @@ fn window_select(
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::windows::WindowManager>>,
     window_id: String,
-) -> NativeResult<crate::windows::SelectedWindowInfo> {
+) -> NativeResult<crate::windows::WindowSelection> {
     check_main(&window)?;
     ready(&runtime)?;
     if window_id.trim().is_empty() {
@@ -263,7 +263,7 @@ fn window_refresh(
     check_main(&window)?;
     ready(&runtime)?;
     manager
-        .refresh(profile.as_deref(), suspend_optional_discovery)
+        .refresh(profile, suspend_optional_discovery)
         .map_err(window_error)
 }
 
