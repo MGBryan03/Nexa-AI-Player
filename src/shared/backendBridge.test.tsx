@@ -175,7 +175,7 @@ describe("BackendStatusBadge & DiagnosticsCenterModal UI", () => {
 
   it("valida estrutura e tipos do payload hardware no TelemetryPacket e rejeita tipos incorretos", () => {
     const validHardware = {
-      contract_version: "0.5.3",
+      contract_version: "0.6.0",
       timestamp: "2026-12-07T10:00:00Z",
       sample_sequence: 7,
       sample_age_seconds: 0.04,
@@ -260,7 +260,7 @@ describe("BackendStatusBadge & DiagnosticsCenterModal UI", () => {
       timestamp: "2026-12-07T10:00:00Z",
       health: {
         status: "ok",
-        version: "0.5.3",
+        version: "0.6.0",
         uptime_seconds: 12,
         monitoring_enabled: true,
         stale: false,
@@ -301,7 +301,7 @@ describe("BackendStatusBadge & DiagnosticsCenterModal UI", () => {
     useBackendStore.setState((s) => ({
       snapshot: { ...s.snapshot, state: "CONNECTED", instanceId: "sess-1", managedPid: 1001 },
       hardwareInfo: {
-        contract_version: "0.5.3",
+        contract_version: "0.6.0",
         revision: 1,
         is_stale: false,
         stale_reason: null,
@@ -335,7 +335,7 @@ describe("BackendStatusBadge & DiagnosticsCenterModal UI", () => {
     }));
 
     const wsHw = {
-      contract_version: "0.5.3",
+      contract_version: "0.6.0",
       timestamp: "2026-12-07T10:00:01Z",
       sample_sequence: 42,
       sample_age_seconds: 0.02,
@@ -358,7 +358,7 @@ describe("BackendStatusBadge & DiagnosticsCenterModal UI", () => {
     useBackendStore.getState().appendTelemetryPacket({
       type: "telemetry",
       timestamp: "2026-12-07T10:00:01Z",
-      health: { status: "ok", version: "0.5.3", uptime_seconds: 5, monitoring_enabled: true, stale: false },
+      health: { status: "ok", version: "0.6.0", uptime_seconds: 5, monitoring_enabled: true, stale: false },
       metrics: null,
       hardware: wsHw,
     });
@@ -371,7 +371,7 @@ describe("BackendStatusBadge & DiagnosticsCenterModal UI", () => {
     let resolveStaleInfo!: (val: unknown) => void;
     getInfoSpy.mockReturnValueOnce(new Promise((res) => { resolveStaleInfo = res; }) as never);
     getCapsSpy.mockResolvedValueOnce({
-      contract_version: "0.5.3",
+      contract_version: "0.6.0",
       revision: 1,
       is_stale: false,
       stale_reason: null,

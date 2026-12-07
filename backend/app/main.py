@@ -7,6 +7,7 @@ from app.core.exceptions import register_exception_handlers
 from app.core.logger import configure_logging, log_event, shutdown_logging
 from app.schemas.system import RootIdentityResponse, ServiceStatus
 from app.services.hardware_monitor import hardware_monitor
+from app.services.resources import resource_manager
 from app.services.service_registry import service_registry
 
 ALLOWED_LOCAL_CLIENTS = {"127.0.0.1", "localhost"}
@@ -19,6 +20,7 @@ async def lifespan(app: FastAPI):
     try:
         service_registry.set_status("backend", ServiceStatus.INITIALIZING, "Inicializando núcleo FastAPI")
         await hardware_monitor.start()
+        await resource_manager.start()
         service_registry.set_status("backend", ServiceStatus.RUNNING, "Servidor local ASGI ativo")
 
         log_event(
@@ -42,6 +44,7 @@ async def lifespan(app: FastAPI):
     finally:
         log_event("INFO", "main", "shutdown", "Iniciando encerramento controlado dos serviços...")
         try:
+            await resource_manager.stop()
             await hardware_monitor.stop()
         finally:
             svc = service_registry.get("backend")

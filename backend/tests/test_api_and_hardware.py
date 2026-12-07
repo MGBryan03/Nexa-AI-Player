@@ -27,14 +27,14 @@ def test_root_identity_and_health_contract(auth_headers):
         assert root.status_code == 200
         r_data = root.json()
         assert r_data["name"] == settings.app_name
-        assert r_data["version"] == "0.5.3"
+        assert r_data["version"] == "0.6.0"
 
         health = client.get("/api/v1/health", headers=auth_headers)
         assert health.status_code == 200
         h_data = health.json()
         assert h_data["status"] == "healthy"
-        assert h_data["version"] == "0.5.3"
-        assert h_data["protocol_version"] == "0.5.3"
+        assert h_data["version"] == "0.6.0"
+        assert h_data["protocol_version"] == "0.6.0"
         assert len(h_data["instance_id"]) >= 32
         assert h_data["pid"] >= 1
 
@@ -64,7 +64,7 @@ def test_services_registry_and_cpu_dedicated_thread(auth_headers):
         svc_res = client.get("/api/v1/services", headers=auth_headers)
         assert svc_res.status_code == 200
         svc_data = svc_res.json()
-        assert svc_data["total"] == 10
+        assert svc_data["total"] == 11
 
         worker_tid = hardware_monitor.worker_thread_id
         assert worker_tid is not None

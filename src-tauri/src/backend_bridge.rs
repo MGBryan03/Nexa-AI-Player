@@ -29,8 +29,8 @@ use tokio_tungstenite::{
 
 pub const BACKEND_HOST: &str = "127.0.0.1";
 pub const BACKEND_PORT: u16 = 8765;
-pub const EXPECTED_BACKEND_VERSION: &str = "0.5.3";
-pub const EXPECTED_PROTOCOL_VERSION: &str = "0.5.3";
+pub const EXPECTED_BACKEND_VERSION: &str = "0.6.0";
+pub const EXPECTED_PROTOCOL_VERSION: &str = "0.6.0";
 pub const MAX_LOG_ENTRIES: usize = 500;
 pub const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 
@@ -1849,6 +1849,64 @@ impl BackendBridge {
         self.start_managed_inner(app.as_ref()).await
     }
 
+    pub async fn fetch_authenticated_post(&self, path: &str, body: Option<Value>) -> Result<Value, BackendDiagnosticIssue> {
+        if !path.starts_with("/api/v1/resources/") {
+            return Err(BackendDiagnosticIssue {
+                code: "ENDPOINT_NOT_ALLOWED".into(),
+                severity: "error".into(),
+                title: "Endpoint POST nao homologado".into(),
+                detail: format!("O endpoint {} nao esta autorizado no bridge.", path),
+                action_hint: "Use apenas endpoints homologados.".into(),
+            });
+        }
+
+        let token = {
+            let guard = self.inner.lock().unwrap();
+            guard
+                .active_session
+                .as_ref()
+                .map(|s| s.token.clone())
+                .ok_or_else(|| BackendDiagnosticIssue {
+                    code: "NOT_CONNECTED".into(),
+                    severity: "warning".into(),
+                    title: "Backend nao esta conectado".into(),
+                    detail: "Inicie o backend local antes de enviar comandos.".into(),
+                    action_hint: "Clique em Iniciar Backend na barra superior.".into(),
+                })?
+        };
+
+        let url = format!("http://{}:{}{}", BACKEND_HOST, self.port, path);
+        let mut req = self.http.post(&url).header("X-Nexa-Token", &token);
+        if let Some(payload) = body {
+            req = req.json(&payload);
+        }
+
+        let resp = req.send().await.map_err(|e| BackendDiagnosticIssue {
+            code: "HTTP_UNREACHABLE".into(),
+            severity: "error".into(),
+            title: "Falha de comunicacao HTTP local".into(),
+            detail: format!("Erro ao acessar {}: {}", path, e),
+            action_hint: "Verifique o status do backend Python na Central de Diagnostico.".into(),
+        })?;
+
+        if !resp.status().is_success() {
+            return Err(BackendDiagnosticIssue {
+                code: format!("HTTP_{}", resp.status().as_u16()),
+                severity: "error".into(),
+                title: "Endpoint retornou erro".into(),
+                detail: format!("POST {} respondeu com status HTTP {}.", path, resp.status()),
+                action_hint: "Inspecione os logs do backend para mais detalhes.".into(),
+            });
+        }
+
+        resp.json::<Value>().await.map_err(|e| BackendDiagnosticIssue {
+            code: "INVALID_CONTRACT".into(),
+            severity: "error".into(),
+            title: "Contrato HTTP invalido retornado pelo backend".into(),
+            detail: format!("Payload incompativel em {}: {}", path, e),
+            action_hint: "Verifique a compatibilidade de versao do backend.".into(),
+        })
+    }
     pub async fn fetch_authenticated_get(&self, path: &str) -> Result<Value, BackendDiagnosticIssue> {
         let token = {
             let guard = self.inner.lock().unwrap();
@@ -1908,6 +1966,7 @@ impl BackendBridge {
             "/api/v1/hardware/capabilities" => serde_json::to_value(resp.json::<HardwareCapabilitiesResponse>().await.map_err(contract_err)?),
             "/api/v1/hardware/gpus" => serde_json::to_value(resp.json::<HardwareGPUsResponse>().await.map_err(contract_err)?),
             "/api/v1/hardware/diagnostics" => serde_json::to_value(resp.json::<HardwareDiagnosticsResponse>().await.map_err(contract_err)?),
+            p if p.starts_with("/api/v1/resources/") => Ok(resp.json::<Value>().await.map_err(contract_err)?),
             _ => {
                 return Err(BackendDiagnosticIssue {
                     code: "ENDPOINT_NOT_ALLOWED".into(),
@@ -2007,7 +2066,7 @@ mod tests {
 
     #[test]
     fn test_backend_version_validation() {
-        assert!(validate_backend_version("0.5.3").is_ok());
+        assert!(validate_backend_version("0.6.0").is_ok());
         let err = validate_backend_version("0.1.0").unwrap_err();
         assert_eq!(err.code, "VERSION_MISMATCH");
         assert!(err.is_permanent());
@@ -2021,7 +2080,7 @@ mod tests {
             "sequence": 7,
             "instance_id": "inst-abc",
             "pid": 1234,
-            "protocol_version": "0.5.3",
+            "protocol_version": "0.6.0",
             "metrics": {
                 "timestamp": "2026-01-01T00:00:00Z",
                 "cache": {},
@@ -2044,7 +2103,7 @@ mod tests {
             "status": "ok",
             "id": "hb-1-1",
             "instance_id": "inst-abc",
-            "protocol_version": "0.5.3",
+            "protocol_version": "0.6.0",
             "pid": 1234,
             "timestamp": "2026-01-01T00:00:00Z"
         })
@@ -2063,7 +2122,7 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = [0u8; 512];
                 let _ = stream.read(&mut buf).await;
-                let body = r#"{"name":"nexa-backend","version":"0.5.3","environment":"dev"}"#;
+                let body = r#"{"name":"nexa-backend","version":"0.6.0","environment":"dev"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -2238,7 +2297,7 @@ mod tests {
             "sequence": 12,
             "instance_id": "inst-hw-1",
             "pid": 4321,
-            "protocol_version": "0.5.3",
+            "protocol_version": "0.6.0",
             "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
             "services": {},
             "hardware": base_hardware
@@ -2280,7 +2339,7 @@ mod tests {
                 "sequence": 13,
                 "instance_id": "inst-hw-1",
                 "pid": 4321,
-                "protocol_version": "0.5.3",
+                "protocol_version": "0.6.0",
                 "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
                 "services": {},
                 "hardware": invalid_hw

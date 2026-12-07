@@ -1,4 +1,4 @@
-﻿from datetime import datetime, timezone
+from datetime import datetime, timezone
 from app.core.config import settings
 from app.core.logger import log_event
 from app.schemas.system import ServiceInfo, ServiceStatus, ServicesSummaryResponse
@@ -21,6 +21,7 @@ class ServiceRegistry:
                 "Fase 03",
                 "Coleta periÃ³dica de CPU, RAM, SO e Processo via psutil",
             ),
+            ("resources", "Gerenciamento de Recursos", True, True, "Fase 06", "Orçamentos adaptativos de CPU, RAM, VRAM, energia e temperatura"),
             ("visual_capture", "Captura Visual", False, settings.enable_visual_capture, "Fase 07", "Captura de janela/tela ainda nÃ£o implementada"),
             ("computer_vision", "VisÃ£o Computacional", False, settings.enable_computer_vision, "Fase 11", "Pipeline OpenCV/YOLO ainda nÃ£o implementado"),
             ("simulation", "Simulador EstratÃ©gico", False, settings.enable_simulation, "Fase 17", "Ambiente de simulaÃ§Ã£o ainda nÃ£o implementado"),

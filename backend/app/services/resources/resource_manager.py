@@ -1,0 +1,446 @@
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+import contextlib
+from datetime import datetime, timezone
+import time
+from typing import Protocol
+from app.core.config import settings
+from app.core.logger import log_event
+from app.schemas.hardware import HardwareInfoResponse, HardwareMetricsResponse
+from app.schemas.resources import (
+    DecisionOutcomeStatus,
+    OperationalProfileId,
+    ProfileSelectionMode,
+    ProfileSelectRequest,
+    ResourceBudgetResponse,
+    ResourceDecisionsResponse,
+    ResourceDiagnosticsResponse,
+    ResourceOperationalState,
+    ResourcePolicyConfig,
+    ResourcePolicyUpdateRequest,
+    ResourceProfilesResponse,
+    ResourceStatusResponse,
+    ResourceStreamSummary,
+    ResourceWorkloadsResponse,
+)
+from app.schemas.system import ServiceStatus
+from app.services.hardware_monitor import hardware_monitor
+from app.services.resources.adaptive_controller import AdaptiveResourceController
+from app.services.resources.decision_engine import ResourceDecisionEngine
+from app.services.resources.profile_manager import ProfileManager, clamp_profile
+from app.services.resources.resource_analyzer import ResourcePressureAnalysis, ResourceStateAnalyzer
+from app.services.resources.resource_budget import ResourceBudgetCoordinator
+from app.services.resources.resource_registry import ResourceRegistry
+from app.services.resources.workload_scheduler import WorkloadScheduler
+from app.services.service_registry import service_registry
+
+
+class ClockProvider(Protocol):
+    def __call__(self) -> float: ...
+
+
+class MetricsSourceProvider(Protocol):
+    def get_hardware_info(self) -> HardwareInfoResponse: ...
+    async def get_hardware_metrics(self) -> HardwareMetricsResponse: ...
+
+
+class ResourceManagementEngine:
+    """Orquestrador central de recursos locais (Fase 06 - v0.6.0)."""
+
+    def __init__(
+        self,
+        clock: ClockProvider | None = None,
+        metrics_provider: MetricsSourceProvider | None = None,
+    ) -> None:
+        self._clock: ClockProvider = clock or time.monotonic
+        self._metrics_provider: MetricsSourceProvider = metrics_provider or hardware_monitor
+        self._policy = ResourcePolicyConfig(
+            hysteresis={
+                "evaluation_interval_seconds": settings.resource_evaluation_interval_seconds,
+            }
+        )
+        self._analyzer = ResourceStateAnalyzer()
+        self._profile_manager = ProfileManager()
+        self._budget_coordinator = ResourceBudgetCoordinator()
+        self._decisions = ResourceDecisionEngine(max_history=self._policy.max_decision_history)
+        self._registry = ResourceRegistry()
+        self._scheduler = WorkloadScheduler(
+            max_queue_size=self._policy.max_scheduler_queue_size,
+            max_concurrency=2,
+            clock=self._clock,
+        )
+        self._controller = AdaptiveResourceController(clock=self._clock)
+        self._last_analysis: ResourcePressureAnalysis | None = None
+        self._last_budget: ResourceBudgetResponse | None = None
+        self._hardware_tier: str = "Balanced"
+        self._eval_durations_ms: deque[float] = deque(maxlen=100)
+        self._eval_count: int = 0
+        self._running: bool = False
+        self._task: asyncio.Task[None] | None = None
+        self._lock = asyncio.Lock()
+
+    @property
+    def scheduler(self) -> WorkloadScheduler:
+        return self._scheduler
+
+    @property
+    def registry(self) -> ResourceRegistry:
+        return self._registry
+
+    @property
+    def policy(self) -> ResourcePolicyConfig:
+        return self._policy.model_copy(deep=True)
+    async def start(self) -> None:
+        if self._running:
+            return
+        if not settings.enable_resource_management:
+            service_registry.set_status("resources", ServiceStatus.DISABLED, "Gerenciamento de recursos desativado")
+            return
+        self._running = True
+        service_registry.set_status("resources", ServiceStatus.INITIALIZING, "Inicializando motor de recursos")
+        self._analyzer.reset()
+        self._registry.reset()
+        self._decisions.reset(max_history=self._policy.max_decision_history)
+
+        info: HardwareInfoResponse | None = None
+        try:
+            info = self._metrics_provider.get_hardware_info()
+            self._hardware_tier = (info.profile.tier.value if hasattr(info.profile.tier, 'value') else str(info.profile.tier)) if info and info.profile else "Balanced"
+        except Exception:
+            self._hardware_tier = "Balanced"
+
+        baseline = self._profile_manager.baseline_profile_for_hardware_tier(self._hardware_tier)
+        self._controller.reset(initial_profile=baseline)
+        await self.evaluate_once()
+        service_registry.set_status("resources", ServiceStatus.RUNNING, "Motor adaptativo de recursos operacional")
+        self._task = asyncio.create_task(self._run_loop(), name="resource_management_loop")
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+        await self._scheduler.shutdown()
+        service_registry.set_status("resources", ServiceStatus.STOPPED, "Motor de recursos encerrado de forma controlada")
+
+    async def _run_loop(self) -> None:
+        while self._running:
+            interval = self._policy.hysteresis.evaluation_interval_seconds
+            try:
+                await asyncio.sleep(interval)
+                if not self._running:
+                    break
+                await self.evaluate_once()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                log_event("ERROR", "resources", "evaluation_loop_error", f"Erro no loop de recursos: {type(exc).__name__}")
+
+    async def evaluate_once(self) -> ResourceStatusResponse:
+        async with self._lock:
+            t0 = time.perf_counter()
+            info: HardwareInfoResponse | None = None
+            metrics: HardwareMetricsResponse | None = None
+            try:
+                info = self._metrics_provider.get_hardware_info()
+                if info and info.profile:
+                    self._hardware_tier = info.profile.tier.value if hasattr(info.profile.tier, 'value') else str(info.profile.tier)
+            except Exception:
+                info = None
+
+            try:
+                metrics = await self._metrics_provider.get_hardware_metrics()
+            except Exception:
+                metrics = None
+
+            logical_cores = info.cpu.logical_cores if info else 4
+            baseline = self._profile_manager.baseline_profile_for_hardware_tier(self._hardware_tier)
+            target_for_cfg = (
+                self._policy.requested_profile
+                if self._policy.selection_mode == ProfileSelectionMode.MANUAL
+                else baseline
+            )
+            baseline_cfg = self._profile_manager.get_profile_config(
+                profile=target_for_cfg,
+                policy=self._policy,
+                logical_cores=logical_cores,
+            )
+
+            analysis = self._analyzer.analyze(
+                info=info,
+                metrics=metrics,
+                policy=self._policy,
+                baseline_profile=baseline,
+                baseline_cfg=baseline_cfg,
+                allocated_ram_mb=self._registry.total_allocated_ram_mb(),
+                allocated_vram_mb=self._registry.total_allocated_vram_mb(),
+            )
+            transition = self._controller.step(
+                analysis=analysis,
+                policy=self._policy,
+                baseline_profile=baseline,
+                decisions=self._decisions,
+            )
+            eff_cfg = self._profile_manager.get_profile_config(
+                profile=transition.effective_profile,
+                policy=self._policy,
+                logical_cores=logical_cores,
+            )
+            budget = self._budget_coordinator.build_budget(
+                operational_state=transition.state,
+                effective_profile=transition.effective_profile,
+                profile_cfg=eff_cfg,
+                cpu=analysis.cpu,
+                ram=analysis.ram,
+                vram=analysis.vram,
+                optional_workloads_paused=transition.optional_workloads_paused,
+            )
+            self._scheduler.set_max_concurrency(budget.allowed_workers)
+            self._scheduler.set_accepting_optional(not transition.optional_workloads_paused)
+
+            self._last_analysis = analysis
+            self._last_budget = budget
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            self._eval_durations_ms.append(elapsed_ms)
+            self._eval_count += 1
+            return self._build_status_unlocked()
+    async def select_profile(self, payload: ProfileSelectRequest) -> ResourceStatusResponse:
+        async with self._lock:
+            prev_profile = self._controller.effective_profile
+            self._policy.selection_mode = payload.mode
+            if payload.custom_profile is not None:
+                self._policy.custom_profile = payload.custom_profile
+
+            if payload.mode == ProfileSelectionMode.MANUAL and payload.profile is not None:
+                self._policy.requested_profile = payload.profile
+                target = payload.profile
+                if self._last_analysis is not None:
+                    safe = clamp_profile(target, self._last_analysis.target_profile)
+                    if safe != target and (self._last_analysis.emergency_detected or self._last_analysis.pressure_detected):
+                        self._decisions.record(
+                            origin="Manual Policy Guard",
+                            reason=f"Perfil {target.value} excede limite seguro atual",
+                            previous_profile=prev_profile,
+                            recommended_profile=safe,
+                            applied_profile=safe,
+                            outcome=DecisionOutcomeStatus.REJECTED,
+                            evidence=self._last_analysis.restriction_reasons or ["Restrição de hardware/memória ativa"],
+                            result_summary=f"Perfil limitado a {safe.value} para preservar estabilidade do sistema.",
+                            recovery_condition="Liberação de recursos ou normalização térmica",
+                        )
+                    else:
+                        self._controller._effective_profile = target
+                        self._controller._last_change_ts = self._clock()
+                        self._decisions.record(
+                            origin="User Manual Selection",
+                            reason=f"Seleção manual do perfil {target.value}",
+                            previous_profile=prev_profile,
+                            recommended_profile=target,
+                            applied_profile=target,
+                            outcome=DecisionOutcomeStatus.APPLIED,
+                            evidence=["Solicitação explícita do operador"],
+                            result_summary=f"Perfil manual {target.value} aplicado.",
+                            recovery_condition="Alteração manual ou condição crítica de segurança",
+                        )
+            else:
+                baseline = self._profile_manager.baseline_profile_for_hardware_tier(self._hardware_tier)
+                self._policy.requested_profile = baseline
+                self._decisions.record(
+                    origin="Profile Mode Switch",
+                    reason="Modo automático ativado",
+                    previous_profile=prev_profile,
+                    recommended_profile=baseline,
+                    applied_profile=self._controller.effective_profile,
+                    outcome=DecisionOutcomeStatus.APPLIED,
+                    evidence=[f"Hardware tier {self._hardware_tier}"],
+                    result_summary="Controle adaptativo automático assumiu a seleção de perfil.",
+                    recovery_condition="Monitoramento contínuo",
+                )
+        return await self.evaluate_once()
+
+    async def update_policy(self, payload: ResourcePolicyUpdateRequest) -> ResourcePolicyConfig:
+        async with self._lock:
+            if payload.windows_ram_reserve_mb is not None:
+                self._policy.windows_ram_reserve_mb = payload.windows_ram_reserve_mb
+            if payload.vram_reserve_mb is not None:
+                self._policy.vram_reserve_mb = payload.vram_reserve_mb
+            if payload.hysteresis is not None:
+                self._policy.hysteresis = payload.hysteresis
+            if payload.power is not None:
+                self._policy.power = payload.power
+            if payload.thermal is not None:
+                self._policy.thermal = payload.thermal
+            if payload.custom_profile is not None:
+                self._policy.custom_profile = payload.custom_profile
+        await self.evaluate_once()
+        return self.policy
+
+    async def pause_optional(self) -> ResourceStatusResponse:
+        async with self._lock:
+            prev = self._controller.effective_profile
+            self._controller.set_manual_paused(True)
+            self._decisions.record(
+                origin="Manual Pause Control",
+                reason="Pausa manual de cargas opcionais solicitada",
+                previous_profile=prev,
+                recommended_profile=prev,
+                applied_profile=prev,
+                outcome=DecisionOutcomeStatus.APPLIED,
+                evidence=["Comando POST /api/v1/resources/pause"],
+                result_summary="Tarefas opcionais (P3/P4) suspensas; monitoramento e telemetria preservados.",
+                recovery_condition="Comando manual de retomada (/resume)",
+            )
+        return await self.evaluate_once()
+
+    async def resume_operation(self) -> ResourceStatusResponse:
+        async with self._lock:
+            prev = self._controller.effective_profile
+            self._controller.set_manual_paused(False)
+            self._decisions.record(
+                origin="Manual Resume Control",
+                reason="Retomada operacional solicitada",
+                previous_profile=prev,
+                recommended_profile=self._controller.recommended_profile,
+                applied_profile=prev,
+                outcome=DecisionOutcomeStatus.APPLIED,
+                evidence=["Comando POST /api/v1/resources/resume"],
+                result_summary="Operação retomada sob avaliação das condições atuais.",
+                recovery_condition="Monitoramento contínuo",
+            )
+        return await self.evaluate_once()
+    def _build_status_unlocked(self) -> ResourceStatusResponse:
+        assert self._last_analysis is not None and self._last_budget is not None
+        a = self._last_analysis
+        b = self._last_budget
+        last_ms = self._eval_durations_ms[-1] if self._eval_durations_ms else 0.0
+        return ResourceStatusResponse(
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            operational_state=self._controller.state,
+            selection_mode=self._policy.selection_mode,
+            hardware_tier=self._hardware_tier,
+            requested_profile=self._policy.requested_profile,
+            recommended_profile=self._controller.recommended_profile,
+            effective_profile=self._controller.effective_profile,
+            target_fps=b.target_fps,
+            processing_resolution=b.processing_resolution,
+            allowed_workers=b.allowed_workers,
+            optional_workloads_paused=b.optional_workloads_paused,
+            restriction_reasons=list(a.restriction_reasons),
+            cpu_pressure=a.cpu.pressure,
+            ram_pressure=a.ram.pressure,
+            vram_pressure=a.vram.pressure,
+            thermal=a.thermal,
+            power=a.power,
+            scheduler=self._scheduler.snapshot(),
+            last_evaluation_duration_ms=last_ms,
+            evaluation_count=self._eval_count,
+        )
+
+    async def get_status(self) -> ResourceStatusResponse:
+        if self._last_analysis is None:
+            return await self.evaluate_once()
+        async with self._lock:
+            return self._build_status_unlocked()
+
+    async def get_budget(self) -> ResourceBudgetResponse:
+        if self._last_budget is None:
+            await self.evaluate_once()
+        async with self._lock:
+            assert self._last_budget is not None
+            return self._last_budget.model_copy(deep=True)
+
+    async def get_profiles(self) -> ResourceProfilesResponse:
+        info = self._metrics_provider.get_hardware_info()
+        cores = info.cpu.logical_cores if info else 4
+        return ResourceProfilesResponse(
+            selection_mode=self._policy.selection_mode,
+            hardware_tier=self._hardware_tier,
+            requested_profile=self._policy.requested_profile,
+            effective_profile=self._controller.effective_profile,
+            profiles=self._profile_manager.list_profiles(policy=self._policy, logical_cores=cores),
+        )
+
+    async def get_decisions(self, limit: int = 100) -> ResourceDecisionsResponse:
+        return ResourceDecisionsResponse(
+            total_recorded=self._decisions.total_recorded(),
+            max_history=self._decisions.max_history,
+            decisions=self._decisions.list_decisions(limit=limit),
+        )
+
+    async def get_workloads(self) -> ResourceWorkloadsResponse:
+        return ResourceWorkloadsResponse(
+            consumers=self._registry.list_consumers(),
+            scheduler=self._scheduler.snapshot(),
+        )
+
+    async def get_diagnostics(self) -> ResourceDiagnosticsResponse:
+        if self._last_analysis is None:
+            await self.evaluate_once()
+        assert self._last_analysis is not None
+        a = self._last_analysis
+        avg_ms = round(sum(self._eval_durations_ms) / len(self._eval_durations_ms), 3) if self._eval_durations_ms else 0.0
+        last_ms = self._eval_durations_ms[-1] if self._eval_durations_ms else 0.0
+        return ResourceDiagnosticsResponse(
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            operational_state=self._controller.state,
+            engine_running=self._running,
+            evaluation_interval_seconds=self._policy.hysteresis.evaluation_interval_seconds,
+            last_evaluation_duration_ms=last_ms,
+            avg_evaluation_duration_ms=avg_ms,
+            evaluation_count=self._eval_count,
+            nvml_available=a.gpu.nvml_available,
+            reliable_thermal_sensors=a.thermal.reliable_sensors_count,
+            telemetry_stale=a.thermal.is_stale,
+            hysteresis_active_hold=(
+                self._controller.persistent_pressure_seconds() > 0.0
+                or self._controller.recovery_stable_seconds() > 0.0
+            ),
+            seconds_since_last_profile_change=self._controller.seconds_since_last_change(),
+            persistent_pressure_duration_seconds=self._controller.persistent_pressure_seconds(),
+            recovery_stable_duration_seconds=self._controller.recovery_stable_seconds(),
+            safety_guarantees=[
+                "Sem overclock ou undervolt automático",
+                "Sem alteração de registro ou planos de energia do Windows",
+                "Sem alteração global de afinidade ou prioridade de processos externos",
+                "Sem encerramento de aplicativos do usuário",
+            ],
+        )
+
+    async def get_stream_summary(self) -> ResourceStreamSummary:
+        if self._last_analysis is None or self._last_budget is None:
+            await self.evaluate_once()
+        async with self._lock:
+            assert self._last_analysis is not None and self._last_budget is not None
+            a = self._last_analysis
+            b = self._last_budget
+            return ResourceStreamSummary(
+                operational_state=self._controller.state,
+                selection_mode=self._policy.selection_mode,
+                hardware_tier=self._hardware_tier,
+                requested_profile=self._policy.requested_profile,
+                effective_profile=self._controller.effective_profile,
+                target_fps=b.target_fps,
+                processing_resolution=b.processing_resolution,
+                allowed_workers=b.allowed_workers,
+                optional_workloads_paused=b.optional_workloads_paused,
+                cpu_moving_average_percent=a.cpu.moving_average_percent,
+                cpu_pressure=a.cpu.pressure,
+                ram_available_mb=a.ram.os_available_mb,
+                nexa_ram_budget_mb=a.ram.nexa_additional_budget_mb,
+                ram_pressure=a.ram.pressure,
+                vram_available=a.vram.available,
+                vram_free_mb=a.vram.free_mb,
+                nexa_vram_budget_mb=a.vram.nexa_additional_budget_mb,
+                vram_pressure=a.vram.pressure,
+                thermal_state=a.thermal.state,
+                highest_temp_celsius=a.thermal.highest_celsius,
+                power_mode=a.power.mode,
+                restriction_reasons=list(a.restriction_reasons),
+                recent_decisions=self._decisions.list_decisions(limit=8),
+            )
+
+resource_manager = ResourceManagementEngine()

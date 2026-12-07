@@ -14,6 +14,7 @@ import { Route as AgentsRouteImport } from './routes/agents'
 import { Route as CaptureRouteImport } from './routes/capture'
 import { Route as ModelsRouteImport } from './routes/models'
 import { Route as MonitoringRouteImport } from './routes/monitoring'
+import { Route as ResourcesRouteImport } from './routes/resources'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as TrainingRouteImport } from './routes/training'
 import { Route as VisionRouteImport } from './routes/vision'
@@ -43,6 +44,11 @@ const MonitoringRoute = MonitoringRouteImport.update({
   path: '/monitoring',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ResourcesRoute = ResourcesRouteImport.update({
+  id: '/resources',
+  path: '/resources',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const SettingsRoute = SettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
@@ -65,6 +71,7 @@ export interface FileRoutesByFullPath {
   '/capture': typeof CaptureRoute
   '/models': typeof ModelsRoute
   '/monitoring': typeof MonitoringRoute
+  '/resources': typeof ResourcesRoute
   '/settings': typeof SettingsRoute
   '/training': typeof TrainingRoute
   '/vision': typeof VisionRoute
@@ -75,6 +82,7 @@ export interface FileRoutesByTo {
   '/capture': typeof CaptureRoute
   '/models': typeof ModelsRoute
   '/monitoring': typeof MonitoringRoute
+  '/resources': typeof ResourcesRoute
   '/settings': typeof SettingsRoute
   '/training': typeof TrainingRoute
   '/vision': typeof VisionRoute
@@ -86,6 +94,7 @@ export interface FileRoutesById {
   '/capture': typeof CaptureRoute
   '/models': typeof ModelsRoute
   '/monitoring': typeof MonitoringRoute
+  '/resources': typeof ResourcesRoute
   '/settings': typeof SettingsRoute
   '/training': typeof TrainingRoute
   '/vision': typeof VisionRoute
@@ -98,6 +107,7 @@ export interface FileRouteTypes {
     | '/capture'
     | '/models'
     | '/monitoring'
+    | '/resources'
     | '/settings'
     | '/training'
     | '/vision'
@@ -108,6 +118,7 @@ export interface FileRouteTypes {
     | '/capture'
     | '/models'
     | '/monitoring'
+    | '/resources'
     | '/settings'
     | '/training'
     | '/vision'
@@ -118,6 +129,7 @@ export interface FileRouteTypes {
     | '/capture'
     | '/models'
     | '/monitoring'
+    | '/resources'
     | '/settings'
     | '/training'
     | '/vision'
@@ -129,6 +141,7 @@ export interface RootRouteChildren {
   CaptureRoute: typeof CaptureRoute
   ModelsRoute: typeof ModelsRoute
   MonitoringRoute: typeof MonitoringRoute
+  ResourcesRoute: typeof ResourcesRoute
   SettingsRoute: typeof SettingsRoute
   TrainingRoute: typeof TrainingRoute
   VisionRoute: typeof VisionRoute
@@ -171,6 +184,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof MonitoringRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/resources': {
+      id: '/resources'
+      path: '/resources'
+      fullPath: '/resources'
+      preLoaderRoute: typeof ResourcesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/settings': {
       id: '/settings'
       path: '/settings'
@@ -201,6 +221,7 @@ const rootRouteChildren: RootRouteChildren = {
   CaptureRoute: CaptureRoute,
   ModelsRoute: ModelsRoute,
   MonitoringRoute: MonitoringRoute,
+  ResourcesRoute: ResourcesRoute,
   SettingsRoute: SettingsRoute,
   TrainingRoute: TrainingRoute,
   VisionRoute: VisionRoute,

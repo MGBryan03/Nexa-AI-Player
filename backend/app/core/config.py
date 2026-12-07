@@ -15,8 +15,8 @@ class Settings(BaseSettings):
 
     # Identificação
     app_name: str = Field(default="Nexa AI Player Backend", min_length=1)
-    app_version: str = Field(default="0.5.3", min_length=1)
-    protocol_version: str = Field(default="0.5.3", min_length=1)
+    app_version: str = Field(default="0.6.0", min_length=1)
+    protocol_version: str = Field(default="0.6.0", min_length=1)
     environment: Literal["development", "testing", "production"] = "development"
 
     # Rede e Servidor (Segurança: suporte oficial estritamente IPv4 loopback)
@@ -45,6 +45,8 @@ class Settings(BaseSettings):
 
     # Feature flags dos serviços
     enable_hardware_monitoring: bool = True
+    enable_resource_management: bool = True
+    resource_evaluation_interval_seconds: float = Field(default=2.0, ge=0.2, le=30.0)
     enable_visual_capture: bool = False
     enable_computer_vision: bool = False
     enable_simulation: bool = False

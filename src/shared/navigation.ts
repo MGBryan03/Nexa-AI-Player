@@ -6,6 +6,7 @@ import {
   FlaskConical,
   Boxes,
   Activity,
+  Cpu,
   Settings2,
 } from "lucide-react";
 export const navigation = [
@@ -46,6 +47,11 @@ export const navigation = [
     description: "Registro local e versionamento de modelos de inteligência artificial.",
   },
   {
+    to: "/resources",
+    label: "Recursos",
+    icon: Cpu,
+    description: "Orçamentos de CPU/RAM/VRAM, perfis operacionais e controle adaptativo.",
+  },  {
     to: "/monitoring",
     label: "Monitoramento",
     icon: Activity,

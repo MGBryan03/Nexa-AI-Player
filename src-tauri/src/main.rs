@@ -151,6 +151,13 @@ async fn backend_restart(app: tauri::AppHandle, bridge: tauri::State<'_, Backend
 }
 
 #[tauri::command]
+async fn backend_post(endpoint: String, body: Option<serde_json::Value>, bridge: tauri::State<'_, BackendBridge>) -> Result<serde_json::Value, NativeError> {
+    bridge.fetch_authenticated_post(&endpoint, body).await.map_err(|issue| NativeError {
+        code: ErrorCode::Io,
+        message: format!("[{}] {}: {}", issue.code, issue.title, issue.detail),
+    })
+}
+#[tauri::command]
 async fn backend_fetch(endpoint: String, bridge: tauri::State<'_, BackendBridge>) -> Result<serde_json::Value, NativeError> {
     bridge.fetch_authenticated_get(&endpoint).await.map_err(|issue| NativeError {
         code: ErrorCode::Io,
@@ -190,7 +197,7 @@ fn main() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_refresh_hardware, backend_logs])
+        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_post, backend_refresh_hardware, backend_logs])
         .on_window_event(|window,event| {
             if window.label() != "main" { return; }
             if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
