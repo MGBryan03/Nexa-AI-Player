@@ -31,11 +31,14 @@ class CapabilityEntry(BaseModel):
     provider: str
     reason: str | None = None
     last_checked_at: datetime
-    contract_version: str = "0.5.1"
+    contract_version: str = "0.5.2"
 
 
 class HardwareCapabilitiesResponse(BaseModel):
-    contract_version: str = "0.5.1"
+    contract_version: str = "0.5.2"
+    revision: int = Field(default=1, ge=0)
+    is_stale: bool = False
+    stale_reason: str | None = None
     updated_at: datetime
     summary_by_state: dict[str, int]
     capabilities: list[CapabilityEntry]
@@ -91,6 +94,7 @@ class GPUAdapterInfo(BaseModel):
     dedicated_vram_mb: float | None = Field(default=None, ge=0.0)
     shared_system_memory_bytes: int | None = Field(default=None, ge=0)
     shared_system_memory_mb: float | None = Field(default=None, ge=0.0)
+    vram_source: str | None = None
     provider: str
     state: CapabilityState
     state_reason: str | None = None
@@ -118,6 +122,8 @@ class GPUAdapterMetrics(BaseModel):
     memory_clock_mhz: float | None = Field(default=None, ge=0.0)
     power_watts: float | None = Field(default=None, ge=0.0)
     fan_speed_percent: float | None = Field(default=None, ge=0.0, le=100.0)
+    throttling: bool | None = None
+    throttle_reasons: list[str] = Field(default_factory=list)
     metric_states: dict[str, CapabilityState]
 
 
@@ -193,10 +199,12 @@ class ThermalSensorReading(BaseModel):
     sensor_id: str
     label: str
     component: Literal["cpu", "gpu", "storage", "system"]
+    source_type: Literal["cpu_package", "acpi_thermal_zone", "gpu_core", "storage_smart", "unknown"] | None = None
     state: CapabilityState
     temperature_celsius: float | None = None
     throttle_limit_celsius: float | None = None
     throttling: bool | None = None
+    throttle_reasons: list[str] = Field(default_factory=list)
     provider: str
     reason: str | None = None
 
@@ -221,7 +229,10 @@ class PowerBatteryMetrics(BaseModel):
 
 
 class HardwareInfoResponse(BaseModel):
-    contract_version: str = "0.5.1"
+    contract_version: str = "0.5.2"
+    revision: int = Field(default=1, ge=0)
+    is_stale: bool = False
+    stale_reason: str | None = None
     discovered_at: datetime
     discovery_duration_ms: float = Field(ge=0.0)
     cpu: AdvancedCPUInfo
@@ -235,7 +246,7 @@ class HardwareInfoResponse(BaseModel):
 
 
 class HardwareMetricsResponse(BaseModel):
-    contract_version: str = "0.5.1"
+    contract_version: str = "0.5.2"
     timestamp: datetime
     sample_sequence: int = Field(ge=1)
     sample_age_seconds: float = Field(ge=0.0)
@@ -251,7 +262,7 @@ class HardwareMetricsResponse(BaseModel):
 
 
 class HardwareGPUsResponse(BaseModel):
-    contract_version: str = "0.5.1"
+    contract_version: str = "0.5.2"
     updated_at: datetime
     primary_gpu_id: str | None = None
     adapters: list[GPUAdapterInfo]
@@ -259,7 +270,7 @@ class HardwareGPUsResponse(BaseModel):
 
 
 class HardwareDiagnosticsResponse(BaseModel):
-    contract_version: str = "0.5.1"
+    contract_version: str = "0.5.2"
     generated_at: datetime
     overall_state: CapabilityState
     nvml_available: bool
@@ -275,6 +286,9 @@ class HardwareDiagnosticsResponse(BaseModel):
 
 class HardwareRefreshResponse(BaseModel):
     status: Literal["refreshed"] = "refreshed"
+    revision: int = Field(default=1, ge=0)
+    is_stale: bool = False
+    stale_reason: str | None = None
     discovered_at: datetime
     discovery_duration_ms: float = Field(ge=0.0)
     capabilities_summary: dict[str, int]

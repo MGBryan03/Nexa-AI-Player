@@ -48,11 +48,11 @@ export function MonitoringPage() {
   const httpTone = isConnected
     ? "success"
     : backend.snapshot.state === "ERROR"
-      ? "danger"
+      ? "destructive"
       : "warning";
 
   const httpLabel = isConnected
-    ? `Conectado · v${backend.snapshot.backendVersion ?? "0.4.0"}${
+    ? `Conectado · v${backend.snapshot.backendVersion ?? "0.5.2"}${
         backend.snapshot.httpLatencyMs !== null ? ` (${backend.snapshot.httpLatencyMs}ms)` : ""
       }`
     : backend.snapshot.state;

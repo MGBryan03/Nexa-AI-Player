@@ -27,14 +27,14 @@ def test_root_identity_and_health_contract(auth_headers):
         assert root.status_code == 200
         r_data = root.json()
         assert r_data["name"] == settings.app_name
-        assert r_data["version"] == "0.5.1"
+        assert r_data["version"] == "0.5.2"
 
         health = client.get("/api/v1/health", headers=auth_headers)
         assert health.status_code == 200
         h_data = health.json()
         assert h_data["status"] == "healthy"
-        assert h_data["version"] == "0.5.1"
-        assert h_data["protocol_version"] == "0.5.1"
+        assert h_data["version"] == "0.5.2"
+        assert h_data["protocol_version"] == "0.5.2"
         assert len(h_data["instance_id"]) >= 32
         assert h_data["pid"] >= 1
 

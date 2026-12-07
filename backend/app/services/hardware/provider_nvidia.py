@@ -1,4 +1,4 @@
-﻿import importlib
+import importlib
 import importlib.util
 import os
 import re
@@ -18,6 +18,23 @@ def _decode_str(value: Any) -> str:
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace").strip()
     return str(value).strip()
+
+
+def _decode_nvml_throttle_reasons(nvml_mod: Any, raw_mask: int) -> tuple[bool, list[str]]:
+    flag_specs = [
+        ("NVML_CLOCKS_THROTTLE_REASON_SW_POWER_CAP", 0x0000000000000004, "sw_power_cap"),
+        ("NVML_CLOCKS_THROTTLE_REASON_HW_SLOWDOWN", 0x0000000000000008, "hw_slowdown"),
+        ("NVML_CLOCKS_THROTTLE_REASON_SYNC_BOOST", 0x0000000000000010, "sync_boost"),
+        ("NVML_CLOCKS_THROTTLE_REASON_SW_THERMAL_SLOWDOWN", 0x0000000000000020, "sw_thermal_slowdown"),
+        ("NVML_CLOCKS_THROTTLE_REASON_HW_THERMAL_SLOWDOWN", 0x0000000000000040, "hw_thermal_slowdown"),
+        ("NVML_CLOCKS_THROTTLE_REASON_HW_POWER_BRAKE_SLOWDOWN", 0x0000000000000080, "hw_power_brake_slowdown"),
+    ]
+    active: list[str] = []
+    for attr_name, default_bit, label in flag_specs:
+        bit = int(getattr(nvml_mod, attr_name, default_bit))
+        if raw_mask & bit:
+            active.append(label)
+    return (len(active) > 0), active
 
 
 @dataclass(slots=True)
@@ -59,10 +76,6 @@ class NvidiaNVMLProvider:
     @property
     def driver_version(self) -> str | None:
         return self._driver_version
-
-    @property
-    def cuda_driver_version(self) -> str | None:
-        return self._cuda_driver_version
 
     @property
     def devices(self) -> list[NVMLDeviceRecord]:
@@ -187,7 +200,6 @@ class NvidiaNVMLProvider:
                 pass
         self._initialized = False
 
-
     def build_adapter_infos(self) -> list[GPUAdapterInfo]:
         infos: list[GPUAdapterInfo] = []
         for dev in self._devices:
@@ -205,8 +217,9 @@ class NvidiaNVMLProvider:
                     dedicated_vram_mb=vram_mb,
                     shared_system_memory_bytes=None,
                     shared_system_memory_mb=None,
+                    vram_source="pynvml",
                     provider="pynvml",
-                    state=CapabilityState.AVAILABLE,
+                    state=CapabilityState.AVAILABLE if dev.total_vram_bytes is not None else CapabilityState.DEGRADED,
                     state_reason="GPU dedicada NVIDIA monitorada via NVML",
                     inference_candidate=True,
                 )
@@ -300,6 +313,17 @@ class NvidiaNVMLProvider:
             except Exception:
                 metric_states["fan_speed"] = CapabilityState.UNSUPPORTED
 
+            throttling_flag: bool | None = None
+            throttle_reasons: list[str] = []
+            try:
+                raw_reasons = int(self._nvml.nvmlDeviceGetCurrentClocksThrottleReasons(handle))
+                throttling_flag, throttle_reasons = _decode_nvml_throttle_reasons(self._nvml, raw_reasons)
+                metric_states["throttling"] = CapabilityState.AVAILABLE
+            except Exception:
+                throttling_flag = None
+                throttle_reasons = []
+                metric_states["throttling"] = CapabilityState.UNSUPPORTED
+
             has_core = metric_states.get("vram") == CapabilityState.AVAILABLE
             has_unsupported = any(s != CapabilityState.AVAILABLE for s in metric_states.values())
             adapter_state = (
@@ -335,6 +359,8 @@ class NvidiaNVMLProvider:
                     memory_clock_mhz=mem_clock,
                     power_watts=power_w,
                     fan_speed_percent=fan_pct,
+                    throttling=throttling_flag,
+                    throttle_reasons=throttle_reasons,
                     metric_states=metric_states,
                 )
             )

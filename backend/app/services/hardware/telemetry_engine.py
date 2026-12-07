@@ -1,4 +1,3 @@
-﻿import os
 import time
 from datetime import datetime, timezone
 import psutil
@@ -8,10 +7,8 @@ from app.schemas.hardware import (
     AdvancedRAMMetrics,
     CapabilityState,
     GPUAdapterMetrics,
-    GPUAdapterType,
     HardwareDiagnosticsResponse,
     HardwareGPUsResponse,
-    HardwareInfoResponse,
     HardwareMetricsResponse,
     StorageMetrics,
     ThermalDiagnostics,
@@ -26,7 +23,6 @@ from app.services.hardware.providers_windows import (
 )
 from app.services.hardware.registry import HardwareCapabilityRegistry
 
-
 def _compute_memory_pressure(usage_percent: float) -> str:
     if usage_percent >= 92.0:
         return "critical"
@@ -35,7 +31,6 @@ def _compute_memory_pressure(usage_percent: float) -> str:
     if usage_percent >= 70.0:
         return "moderate"
     return "low"
-
 
 class HardwareTelemetryEngine:
     def __init__(
@@ -50,10 +45,8 @@ class HardwareTelemetryEngine:
         self._cached_metrics: HardwareMetricsResponse | None = None
         self._last_sample_monotonic: float = 0.0
         self._sequence: int = 0
-
         self._last_thermal_monotonic: float = 0.0
         self._cached_thermal: ThermalDiagnostics | None = None
-
         self._last_disk_io: tuple[float, int, int] | None = None
 
     @property
@@ -88,56 +81,83 @@ class HardwareTelemetryEngine:
         sensors: list[ThermalSensorReading] = []
         any_throttling: bool | None = None
 
-        # 1. Sensor térmico CPU (ACPI quando acessível sem admin)
-        info = self._discovery.cached_info
-        if info is not None and not force and self._last_thermal_monotonic == 0.0:
-            cpu_temp, cpu_state, cpu_reason = self._discovery.last_acpi_temp
-        else:
-            cpu_temp, cpu_state, cpu_reason = probe_windows_acpi_cpu_temp()
-
+        # 1A. CPU Package (somente se houver driver OEM/kernel dedicado; nunca confundir com ACPI)
         sensors.append(
             ThermalSensorReading(
                 sensor_id="thermal_cpu_package",
-                label="CPU Package / ACPI Zone",
+                label="CPU Package",
                 component="cpu",
-                state=cpu_state,
-                temperature_celsius=cpu_temp,
+                source_type="cpu_package",
+                state=CapabilityState.UNAVAILABLE,
+                temperature_celsius=None,
                 throttle_limit_celsius=None,
                 throttling=None,
-                provider="windows_acpi",
-                reason=cpu_reason,
+                provider="windows_cpu_package",
+                reason="Temperatura interna do pacote da CPU indisponível sem driver OEM/kernel no Windows.",
             )
         )
         self._registry.register(
             "thermal.cpu",
             "thermal",
-            "Sensor Térmico da CPU",
-            cpu_state,
-            "windows_acpi",
-            cpu_reason or "Temperatura ACPI acessível.",
+            "Sensor Térmico da CPU (Package)",
+            CapabilityState.UNAVAILABLE,
+            "windows_cpu_package",
+            "Temperatura interna do pacote da CPU indisponível sem driver OEM/kernel no Windows.",
         )
 
-        # 2. Sensor(es) térmico(s) GPU NVIDIA
+        # 1B. ACPI Thermal Zone (zona térmica do sistema / placa-mãe)
+        info = self._discovery.cached_info
+        if info is not None and not force and self._last_thermal_monotonic == 0.0:
+            acpi_temp, acpi_state, acpi_reason = self._discovery.last_acpi_temp
+        else:
+            acpi_temp, acpi_state, acpi_reason = probe_windows_acpi_cpu_temp()
+
+        sensors.append(
+            ThermalSensorReading(
+                sensor_id="thermal_acpi_zone",
+                label="ACPI Thermal Zone",
+                component="system",
+                source_type="acpi_thermal_zone",
+                state=acpi_state,
+                temperature_celsius=acpi_temp,
+                throttle_limit_celsius=None,
+                throttling=None,
+                provider="windows_acpi",
+                reason=acpi_reason,
+            )
+        )
+        self._registry.register(
+            "thermal.acpi",
+            "thermal",
+            "Zona Térmica ACPI do Sistema",
+            acpi_state,
+            "windows_acpi",
+            acpi_reason or "Zona térmica ACPI acessível.",
+        )
+
+        # 2. GPU NVIDIA: temperatura + motivos reais de throttling (NVML)
         throttle_limits = {d.adapter_id: d.throttle_temp_celsius for d in self._nvidia.devices}
         for gm in gpu_metrics:
             if gm.vendor != "NVIDIA":
                 continue
             limit_c = throttle_limits.get(gm.adapter_id)
+            if gm.throttling is True:
+                any_throttling = True
+            elif gm.throttling is False and any_throttling is None:
+                any_throttling = False
+
             if gm.temperature_celsius is not None:
-                is_throt = (limit_c is not None and gm.temperature_celsius >= limit_c)
-                if is_throt:
-                    any_throttling = True
-                elif any_throttling is None:
-                    any_throttling = False
                 sensors.append(
                     ThermalSensorReading(
                         sensor_id=f"thermal_{gm.adapter_id}",
                         label=f"{gm.name} Core",
                         component="gpu",
+                        source_type="gpu_core",
                         state=CapabilityState.AVAILABLE,
                         temperature_celsius=gm.temperature_celsius,
                         throttle_limit_celsius=limit_c,
-                        throttling=is_throt,
+                        throttling=gm.throttling,
+                        throttle_reasons=list(gm.throttle_reasons),
                         provider="pynvml",
                         reason=None,
                     )
@@ -148,21 +168,24 @@ class HardwareTelemetryEngine:
                         sensor_id=f"thermal_{gm.adapter_id}",
                         label=f"{gm.name} Core",
                         component="gpu",
+                        source_type="gpu_core",
                         state=gm.metric_states.get("temperature", CapabilityState.UNAVAILABLE),
                         temperature_celsius=None,
                         throttle_limit_celsius=limit_c,
-                        throttling=None,
+                        throttling=gm.throttling,
+                        throttle_reasons=list(gm.throttle_reasons),
                         provider="pynvml",
                         reason="Sensor térmico da GPU não retornou leitura.",
                     )
                 )
 
-        # 3. Sensor térmico de armazenamento (sem admin)
+        # 3. Armazenamento SMART
         sensors.append(
             ThermalSensorReading(
                 sensor_id="thermal_storage_primary",
                 label="Armazenamento Principal (SMART)",
                 component="storage",
+                source_type="storage_smart",
                 state=CapabilityState.UNAVAILABLE,
                 temperature_celsius=None,
                 throttle_limit_celsius=None,
@@ -183,7 +206,6 @@ class HardwareTelemetryEngine:
         self._last_thermal_monotonic = now_mono
         return diag
 
-
     def collect_sample(self, python_proc: psutil.Process, force_thermal: bool = False) -> HardwareMetricsResponse:
         now_utc = datetime.now(timezone.utc)
         now_mono = time.monotonic()
@@ -192,7 +214,6 @@ class HardwareTelemetryEngine:
         if info is None:
             info = self._discovery.discover()
 
-        # 1. GPU(s) dinâmicas
         nv_metrics = self._nvidia.collect_metrics()
         nv_by_id = {m.adapter_id: m for m in nv_metrics}
         all_gpu_metrics: list[GPUAdapterMetrics] = []
@@ -210,28 +231,15 @@ class HardwareTelemetryEngine:
                         provider=adapter.provider,
                         state=CapabilityState.DEGRADED,
                         state_reason="Adaptador integrado sem métricas dinâmicas dedicadas nesta fase.",
-                        vram_total_bytes=None,
-                        vram_used_bytes=None,
-                        vram_available_bytes=None,
-                        vram_total_mb=None,
-                        vram_used_mb=None,
-                        vram_available_mb=None,
-                        vram_usage_percent=None,
-                        gpu_utilization_percent=None,
-                        temperature_celsius=None,
-                        graphics_clock_mhz=None,
-                        memory_clock_mhz=None,
-                        power_watts=None,
-                        fan_speed_percent=None,
+                        throttling=None,
+                        throttle_reasons=[],
                         metric_states={"telemetry": CapabilityState.UNSUPPORTED},
                     )
                 )
 
-        # 2. Térmico (cadência própria de 5s)
         thermal = self._collect_thermal(now_utc, now_mono, all_gpu_metrics, force=force_thermal)
         cpu_thermal = next((s for s in thermal.sensors if s.component == "cpu"), None)
 
-        # 3. CPU dinâmico
         per_core = [round(float(v), 1) for v in psutil.cpu_percent(interval=None, percpu=True)]
         total_cpu = round(sum(per_core) / len(per_core), 1) if per_core else round(float(psutil.cpu_percent(interval=None)), 1)
         cur_freq: float | None = None
@@ -258,7 +266,6 @@ class HardwareTelemetryEngine:
             throttling_state=CapabilityState.UNAVAILABLE if (cpu_thermal is None or cpu_thermal.throttling is None) else CapabilityState.AVAILABLE,
         )
 
-        # 4. RAM e processos Nexa
         vm = psutil.virtual_memory()
         swap = psutil.swap_memory()
         nexa_mem = collect_nexa_process_memory(python_proc)
@@ -285,7 +292,6 @@ class HardwareTelemetryEngine:
             nexa_processes=nexa_mem,
         )
 
-        # 5. Armazenamento e I/O
         volumes = _build_storage_volumes(PROJECT_ROOT, self._discovery.cached_media_by_drive)
         read_bps: float | None = None
         write_bps: float | None = None
@@ -313,7 +319,6 @@ class HardwareTelemetryEngine:
             io_state=io_state,
         )
 
-        # 6. Energia / Bateria
         power_metrics = probe_power_and_battery()
 
         self._sequence += 1
@@ -380,7 +385,8 @@ class HardwareTelemetryEngine:
         notes: list[str] = [
             f"Perfil preliminar de capacidade: {info.profile.tier.value} (apenas informativo; sem carregamento de modelos).",
             "VRAM dedicada e memória compartilhada de GPU integrada nunca são somadas.",
-            "Sensores ausentes ou bloqueados no Windows sem privilégios administrativos são reportados explicitamente como UNAVAILABLE ou UNSUPPORTED.",
+            "CPU Package e ACPI Thermal Zone são reportados como sensores distintos para evitar falsa atribuição.",
+            "Throttling de GPU é derivado exclusivamente de flags reais do NVML (nunca inferido pela temperatura).",
         ]
 
         return HardwareDiagnosticsResponse(

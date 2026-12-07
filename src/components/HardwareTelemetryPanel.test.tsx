@@ -7,8 +7,8 @@ vi.mock("@/hooks/useHardwareTelemetry", () => ({
     enabled
       ? {
           info: {
-            contract_version: "0.5.1",
-            discovered_at: "2026-12-06T21:00:00Z",
+            contract_version: "0.5.2",
+            discovered_at: "2026-12-06T21:00:00Z", revision: 1, is_stale: false, stale_reason: null,
             cpu: {
               vendor: "GenuineIntel",
               model: "Intel Core i7",
@@ -56,7 +56,7 @@ vi.mock("@/hooks/useHardwareTelemetry", () => ({
             },
           },
           metrics: {
-            contract_version: "0.5.1",
+            contract_version: "0.5.2",
             timestamp: "2026-12-06T21:00:02Z",
             sample_sequence: 12,
             sample_age_seconds: 0.2,
@@ -76,7 +76,7 @@ vi.mock("@/hooks/useHardwareTelemetry", () => ({
                 vram_usage_percent: 12.5,
                 gpu_utilization_percent: 9,
                 temperature_celsius: 46,
-                power_watts: 22.4,
+                power_watts: 22.4, throttling: false, throttle_reasons: [],
               },
             ],
             primary_gpu_id: "nvidia:0",
@@ -125,8 +125,8 @@ vi.mock("@/hooks/useHardwareTelemetry", () => ({
             },
           },
           capabilities: {
-            contract_version: "0.5.1",
-            updated_at: "2026-12-06T21:00:00Z",
+            contract_version: "0.5.2",
+            updated_at: "2026-12-06T21:00:00Z", revision: 1, is_stale: false, stale_reason: null,
             summary_by_state: { AVAILABLE: 1 },
             capabilities: [
               {
@@ -137,7 +137,7 @@ vi.mock("@/hooks/useHardwareTelemetry", () => ({
                 provider: "nvidia_nvml",
                 reason: null,
                 last_checked_at: "2026-12-06T21:00:00Z",
-                contract_version: "0.5.1",
+                contract_version: "0.5.2",
               },
             ],
           },
@@ -166,7 +166,7 @@ describe("HardwareTelemetryPanel", () => {
 
   it("exibe perfil, GPU, CUDA, sensores e capacidades quando conectado", () => {
     render(<HardwareTelemetryPanel backendConnected={true} />);
-    expect(screen.getByText(/Perfil de Capacidade: High/i)).toBeTruthy();
+    expect(screen.getByText(/Perfil Preliminar: High/i)).toBeTruthy();
     expect(screen.getByText(/NVIDIA GeForce RTX 4060/i)).toBeTruthy();
     expect(screen.getByText(/CUDA Runtime/i)).toBeTruthy();
     expect(screen.getByText(/345.6 MB/i)).toBeTruthy();

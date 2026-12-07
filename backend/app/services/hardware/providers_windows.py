@@ -93,6 +93,66 @@ def probe_windows_cpu_static() -> WindowsCPUStaticData:
         max_freq_mhz=max_freq_mhz,
     )
 
+def _read_registry_gpu_vram_map() -> dict[str, int]:
+    """Lê HardwareInformation.qwMemorySize (64-bit) na chave de classe de vídeo do Windows."""
+    vram_map: dict[str, int] = {}
+    if os.name != "nt" or winreg is None:
+        return vram_map
+    class_path = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, class_path) as base_key:
+            idx = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(base_key, idx)
+                except OSError:
+                    break
+                idx += 1
+                if not sub_name.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(base_key, sub_name) as sub_key:
+                        raw_qw, _ = winreg.QueryValueEx(sub_key, "HardwareInformation.qwMemorySize")
+                        if isinstance(raw_qw, bytes):
+                            qw_bytes = int.from_bytes(raw_qw, byteorder="little", signed=False)
+                        elif isinstance(raw_qw, int):
+                            qw_bytes = int(raw_qw)
+                        else:
+                            continue
+                        if qw_bytes <= 0:
+                            continue
+                        try:
+                            match_id, _ = winreg.QueryValueEx(sub_key, "MatchingDeviceId")
+                            if isinstance(match_id, str) and match_id.strip():
+                                vram_map[match_id.strip().lower()] = qw_bytes
+                        except Exception:
+                            pass
+                        try:
+                            desc, _ = winreg.QueryValueEx(sub_key, "DriverDesc")
+                            if isinstance(desc, str) and desc.strip():
+                                vram_map[f"name:{desc.strip().lower()}"] = qw_bytes
+                        except Exception:
+                            pass
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return vram_map
+
+
+def _lookup_registry_vram(vram_map: dict[str, int], name: str, pnp_id: str | None) -> int | None:
+    if not vram_map:
+        return None
+    by_name = vram_map.get(f"name:{name.strip().lower()}")
+    if by_name and by_name > 0:
+        return by_name
+    if pnp_id:
+        pnp_lower = pnp_id.lower()
+        for key, val in vram_map.items():
+            if not key.startswith("name:") and key in pnp_lower and val > 0:
+                return val
+    return None
+
 
 def _classify_gpu_vendor(name: str, pnp_id: str | None) -> str:
     combined = f"{name} {pnp_id or ''}".lower()
@@ -122,6 +182,65 @@ def _classify_gpu_type(name: str, vendor: str, dedicated_bytes: int | None) -> G
     return GPUAdapterType.UNKNOWN
 
 
+def _build_windows_gpu_adapter(
+    idx: int,
+    item: dict,
+    reg_vram_map: dict[str, int],
+) -> GPUAdapterInfo | None:
+    name = str(item.get("Name") or f"Display Adapter {idx}").strip()
+    pnp_id = str(item.get("PNPDeviceID") or "").strip() or None
+    driver_version = str(item.get("DriverVersion") or "").strip() or None
+    raw_ram = item.get("AdapterRAM")
+    cim_adapter_ram = int(raw_ram) if isinstance(raw_ram, (int, float)) and raw_ram > 0 else None
+
+    reg_qw_vram = _lookup_registry_vram(reg_vram_map, name, pnp_id)
+    vendor = _classify_gpu_vendor(name, pnp_id)
+    effective_probe_bytes = reg_qw_vram if reg_qw_vram is not None else cim_adapter_ram
+    adapter_type = _classify_gpu_type(name, vendor, effective_probe_bytes)
+    if adapter_type == GPUAdapterType.VIRTUAL:
+        return None
+
+    stable_key = re.sub(r"[^a-zA-Z0-9_-]+", "_", (pnp_id or f"{vendor}_{name}_{idx}").lower()).strip("_")
+    adapter_id = f"win_{stable_key[:48]}"
+
+    if adapter_type == GPUAdapterType.INTEGRATED:
+        dedicated_bytes = None
+        shared_bytes = reg_qw_vram or cim_adapter_ram
+        vram_source = "windows_registry_shared" if reg_qw_vram else ("windows_cim_auxiliary" if cim_adapter_ram else None)
+        state = CapabilityState.DEGRADED
+        state_reason = "GPU integrada detectada; memória compartilhada com o sistema (sem VRAM dedicada)"
+    elif reg_qw_vram is not None:
+        dedicated_bytes = reg_qw_vram
+        shared_bytes = None
+        vram_source = "windows_registry_qwMemorySize"
+        state = CapabilityState.AVAILABLE
+        state_reason = "Adaptador gráfico detectado com VRAM dedicada via Registro Windows (64-bit)"
+    else:
+        # AdapterRAM do CIM é uint32 e não garante VRAM dedicada real
+        dedicated_bytes = None
+        shared_bytes = cim_adapter_ram
+        vram_source = "windows_cim_adapter_ram_auxiliary" if cim_adapter_ram else None
+        state = CapabilityState.DEGRADED
+        state_reason = "VRAM dedicada não confirmada (apenas AdapterRAM auxiliar do CIM disponível)"
+
+    return GPUAdapterInfo(
+        adapter_id=adapter_id,
+        name=name,
+        vendor=vendor,
+        adapter_type=adapter_type,
+        device_id=pnp_id,
+        driver_version=driver_version,
+        dedicated_vram_bytes=dedicated_bytes,
+        dedicated_vram_mb=round(dedicated_bytes / (1024 * 1024), 2) if dedicated_bytes is not None else None,
+        shared_system_memory_bytes=shared_bytes,
+        shared_system_memory_mb=round(shared_bytes / (1024 * 1024), 2) if shared_bytes is not None else None,
+        vram_source=vram_source,
+        provider="windows_cim+reg" if reg_qw_vram is not None else "windows_cim",
+        state=state,
+        state_reason=state_reason,
+        inference_candidate=(adapter_type == GPUAdapterType.DEDICATED and vendor == "NVIDIA"),
+    )
+
 def probe_windows_display_adapters() -> list[GPUAdapterInfo]:
     if os.name != "nt":
         return []
@@ -135,116 +254,18 @@ def probe_windows_display_adapters() -> list[GPUAdapterInfo]:
     if payload is None:
         return []
 
+    reg_vram_map = _read_registry_gpu_vram_map()
     items = payload if isinstance(payload, list) else [payload]
     adapters: list[GPUAdapterInfo] = []
 
     for idx, item in enumerate(items):
         if not isinstance(item, dict):
             continue
-        name = str(item.get("Name") or f"Display Adapter {idx}").strip()
-        pnp_id = str(item.get("PNPDeviceID") or "").strip() or None
-        driver_version = str(item.get("DriverVersion") or "").strip() or None
-        raw_ram = item.get("AdapterRAM")
-        adapter_ram = int(raw_ram) if isinstance(raw_ram, (int, float)) and raw_ram > 0 else None
-
-        vendor = _classify_gpu_vendor(name, pnp_id)
-        adapter_type = _classify_gpu_type(name, vendor, adapter_ram)
-        if adapter_type == GPUAdapterType.VIRTUAL:
-            continue
-
-        stable_key = re.sub(r"[^a-zA-Z0-9_-]+", "_", (pnp_id or f"{vendor}_{name}_{idx}").lower()).strip("_")
-        adapter_id = f"win_{stable_key[:48]}"
-
-        if adapter_type == GPUAdapterType.INTEGRATED:
-            dedicated_bytes = None
-            shared_bytes = adapter_ram
-            state_reason = "GPU integrada detectada via Windows CIM (memória compartilhada com o sistema)"
-        else:
-            dedicated_bytes = adapter_ram
-            shared_bytes = None
-            state_reason = "Adaptador gráfico detectado via Windows CIM"
-
-        adapters.append(
-            GPUAdapterInfo(
-                adapter_id=adapter_id,
-                name=name,
-                vendor=vendor,
-                adapter_type=adapter_type,
-                device_id=pnp_id,
-                driver_version=driver_version,
-                dedicated_vram_bytes=dedicated_bytes,
-                dedicated_vram_mb=round(dedicated_bytes / (1024 * 1024), 2) if dedicated_bytes is not None else None,
-                shared_system_memory_bytes=shared_bytes,
-                shared_system_memory_mb=round(shared_bytes / (1024 * 1024), 2) if shared_bytes is not None else None,
-                provider="windows_cim",
-                state=CapabilityState.DEGRADED if adapter_type == GPUAdapterType.INTEGRATED else CapabilityState.AVAILABLE,
-                state_reason=state_reason,
-                inference_candidate=(adapter_type == GPUAdapterType.DEDICATED and vendor == "NVIDIA"),
-            )
-        )
+        built = _build_windows_gpu_adapter(idx, item, reg_vram_map)
+        if built is not None:
+            adapters.append(built)
 
     return adapters
-
-
-def probe_storage_volumes(project_root: Path) -> list[StorageVolumeInfo]:
-    volumes: list[StorageVolumeInfo] = []
-    project_drive = os.path.splitdrive(str(project_root.resolve()))[0].lower()
-
-    media_by_drive: dict[str, str] = {}
-    if os.name == "nt" and winreg is not None:
-        ps_cmd = (
-            "Get-Partition | Where-Object DriveLetter | ForEach-Object { "
-            "$disk = Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object DeviceId -eq $_.DiskNumber; "
-            "[PSCustomObject]@{ Drive = ($_.DriveLetter + ':'); MediaType = $disk.MediaType; BusType = $disk.BusType } "
-            "} | ConvertTo-Json -Compress"
-        )
-        disk_data = _run_powershell_json(ps_cmd, timeout=3.5)
-        if disk_data is not None:
-            entries = disk_data if isinstance(disk_data, list) else [disk_data]
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    continue
-                drv = str(entry.get("Drive") or "").lower()
-                media = str(entry.get("MediaType") or "").strip()
-                bus = str(entry.get("BusType") or "").strip()
-                if drv:
-                    label = f"{media} ({bus})".strip(" ()") if (media or bus) else None
-                    if label and label.lower() != "unspecified":
-                        media_by_drive[drv] = label
-
-    seen_mounts: set[str] = set()
-    for part in psutil.disk_partitions(all=False):
-        if not part.mountpoint or part.mountpoint in seen_mounts:
-            continue
-        if "cdrom" in part.opts.lower():
-            continue
-        try:
-            usage = psutil.disk_usage(part.mountpoint)
-        except Exception:
-            continue
-        if usage.total <= 0:
-            continue
-
-        seen_mounts.add(part.mountpoint)
-        drive_prefix = os.path.splitdrive(part.mountpoint)[0].lower()
-        vol_id = re.sub(r"[^a-zA-Z0-9]+", "_", part.mountpoint.lower()).strip("_") or "root"
-
-        volumes.append(
-            StorageVolumeInfo(
-                volume_id=f"vol_{vol_id}",
-                mountpoint=part.mountpoint,
-                device=part.device,
-                filesystem=part.fstype or None,
-                media_type=media_by_drive.get(drive_prefix),
-                total_bytes=int(usage.total),
-                used_bytes=int(usage.used),
-                free_bytes=int(usage.free),
-                usage_percent=round(float(usage.percent), 2),
-                is_project_volume=(bool(project_drive) and drive_prefix == project_drive),
-            )
-        )
-
-    return volumes
 
 
 def probe_power_and_battery() -> PowerBatteryMetrics:
@@ -315,12 +336,12 @@ def probe_windows_acpi_cpu_temp() -> tuple[float | None, CapabilityState, str | 
         raw_tenths_kelvin = float(data["CurrentTemperature"])
         celsius = round((raw_tenths_kelvin / 10.0) - 273.15, 1)
         if 0.0 < celsius < 130.0:
-            return celsius, CapabilityState.AVAILABLE, None
+            return celsius, CapabilityState.AVAILABLE, "Leitura da zona térmica ACPI do sistema (não equivale a CPU Package)."
 
     return (
         None,
         CapabilityState.UNAVAILABLE,
-        "Sensor térmico de CPU indisponível sem privilégios administrativos ou driver OEM no Windows.",
+        "Zona térmica ACPI indisponível sem privilégios administrativos ou driver OEM no Windows.",
     )
 
 
@@ -379,7 +400,7 @@ def collect_nexa_process_memory(python_proc: psutil.Process) -> NexaProcessMemor
 
 
 def probe_windows_cim_bundle() -> tuple[list[GPUAdapterInfo], dict[str, str], float | None, CapabilityState, str | None]:
-    """Executa uma única consulta PowerShell/CIM consolidada (GPUs, tipo de disco e ACPI) para manter o boot rápido."""
+    """Executa consulta consolidada Windows CIM + Registro para GPUs, discos e zona térmica ACPI."""
     if os.name != "nt":
         return [], {}, None, CapabilityState.UNSUPPORTED, "Provedor exclusivo do Windows."
 
@@ -398,9 +419,9 @@ try {
 """
     payload = _run_powershell_json(ps_script, timeout=4.0)
     if not isinstance(payload, dict):
-        return [], {}, None, CapabilityState.UNAVAILABLE, "Sensor térmico de CPU indisponível sem privilégios administrativos."
+        return [], {}, None, CapabilityState.UNAVAILABLE, "Zona térmica ACPI indisponível sem privilégios administrativos."
 
-    # 1. GPUs
+    reg_vram_map = _read_registry_gpu_vram_map()
     adapters: list[GPUAdapterInfo] = []
     raw_gpus = payload.get("gpus") or []
     if isinstance(raw_gpus, dict):
@@ -408,45 +429,10 @@ try {
     for idx, item in enumerate(raw_gpus):
         if not isinstance(item, dict):
             continue
-        name = str(item.get("Name") or f"Display Adapter {idx}").strip()
-        pnp_id = str(item.get("PNPDeviceID") or "").strip() or None
-        driver_version = str(item.get("DriverVersion") or "").strip() or None
-        raw_ram = item.get("AdapterRAM")
-        adapter_ram = int(raw_ram) if isinstance(raw_ram, (int, float)) and raw_ram > 0 else None
-        vendor = _classify_gpu_vendor(name, pnp_id)
-        adapter_type = _classify_gpu_type(name, vendor, adapter_ram)
-        if adapter_type == GPUAdapterType.VIRTUAL:
-            continue
-        stable_key = re.sub(r"[^a-zA-Z0-9_-]+", "_", (pnp_id or f"{vendor}_{name}_{idx}").lower()).strip("_")
-        adapter_id = f"win_{stable_key[:48]}"
-        if adapter_type == GPUAdapterType.INTEGRATED:
-            dedicated_bytes = None
-            shared_bytes = adapter_ram
-            state_reason = "GPU integrada detectada via Windows CIM (memória compartilhada com o sistema)"
-        else:
-            dedicated_bytes = adapter_ram
-            shared_bytes = None
-            state_reason = "Adaptador gráfico detectado via Windows CIM"
-        adapters.append(
-            GPUAdapterInfo(
-                adapter_id=adapter_id,
-                name=name,
-                vendor=vendor,
-                adapter_type=adapter_type,
-                device_id=pnp_id,
-                driver_version=driver_version,
-                dedicated_vram_bytes=dedicated_bytes,
-                dedicated_vram_mb=round(dedicated_bytes / (1024 * 1024), 2) if dedicated_bytes is not None else None,
-                shared_system_memory_bytes=shared_bytes,
-                shared_system_memory_mb=round(shared_bytes / (1024 * 1024), 2) if shared_bytes is not None else None,
-                provider="windows_cim",
-                state=CapabilityState.DEGRADED if adapter_type == GPUAdapterType.INTEGRATED else CapabilityState.AVAILABLE,
-                state_reason=state_reason,
-                inference_candidate=(adapter_type == GPUAdapterType.DEDICATED and vendor == "NVIDIA"),
-            )
-        )
+        built = _build_windows_gpu_adapter(idx, item, reg_vram_map)
+        if built is not None:
+            adapters.append(built)
 
-    # 2. Discos
     media_by_drive: dict[str, str] = {}
     raw_disks = payload.get("disks") or []
     if isinstance(raw_disks, dict):
@@ -462,17 +448,15 @@ try {
             if label and label.lower() != "unspecified":
                 media_by_drive[drv] = label
 
-    # 3. Temperatura ACPI
+    acpi_temp: float | None = None
+    acpi_state = CapabilityState.UNAVAILABLE
+    acpi_reason: str | None = "Zona térmica ACPI indisponível sem privilégios administrativos ou driver OEM no Windows."
     raw_temp = payload.get("acpi_temp")
     if isinstance(raw_temp, (int, float)):
         celsius = round((float(raw_temp) / 10.0) - 273.15, 1)
         if 0.0 < celsius < 130.0:
-            return adapters, media_by_drive, celsius, CapabilityState.AVAILABLE, None
+            acpi_temp = celsius
+            acpi_state = CapabilityState.AVAILABLE
+            acpi_reason = "Leitura da zona térmica ACPI do sistema (não equivale a CPU Package)."
 
-    return (
-        adapters,
-        media_by_drive,
-        None,
-        CapabilityState.UNAVAILABLE,
-        "Sensor térmico de CPU indisponível sem privilégios administrativos ou driver OEM no Windows.",
-    )
+    return adapters, media_by_drive, acpi_temp, acpi_state, acpi_reason

@@ -1,4 +1,4 @@
-﻿import sys
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from fastapi.testclient import TestClient

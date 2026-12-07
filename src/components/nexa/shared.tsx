@@ -6,17 +6,22 @@ export function Status({
   tone = "muted",
 }: {
   children: ReactNode;
-  tone?: "muted" | "warning" | "success" | "primary" | "destructive";
+  tone?: "muted" | "neutral" | "warning" | "success" | "primary" | "destructive" | "danger";
 }) {
+  const normalized =
+    tone === "danger" ? "destructive" : tone === "neutral" ? "muted" : tone;
   return (
     <span
-      className={cn("status-pill", {
-        "text-muted-foreground": tone === "muted",
-        "text-warning": tone === "warning",
-        "text-success": tone === "success",
-        "text-primary": tone === "primary",
-        "text-destructive": tone === "destructive",
-      })}
+      className={cn(
+        "status-pill inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold tracking-wide",
+        {
+          "border-slate-600/80 bg-slate-800/90 text-slate-200": normalized === "muted",
+          "border-amber-500/45 bg-amber-500/15 text-amber-300": normalized === "warning",
+          "border-emerald-500/45 bg-emerald-500/15 text-emerald-300": normalized === "success",
+          "border-cyan-500/45 bg-cyan-500/15 text-cyan-300": normalized === "primary",
+          "border-rose-500/45 bg-rose-500/15 text-rose-300": normalized === "destructive",
+        },
+      )}
     >
       <i className="status-dot" />
       {children}

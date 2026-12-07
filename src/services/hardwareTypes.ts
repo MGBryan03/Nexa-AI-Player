@@ -1,4 +1,4 @@
-﻿export type CapabilityState =
+export type CapabilityState =
   | "AVAILABLE"
   | "UNAVAILABLE"
   | "UNSUPPORTED"
@@ -24,6 +24,9 @@ export interface CapabilityEntry {
 
 export interface HardwareCapabilitiesResponse {
   contract_version: string;
+  revision: number;
+  is_stale: boolean;
+  stale_reason: string | null;
   updated_at: string;
   summary_by_state: Record<string, number>;
   capabilities: CapabilityEntry[];
@@ -46,6 +49,7 @@ export interface GPUAdapterInfo {
   adapter_type: GPUAdapterType;
   driver_version: string | null;
   dedicated_vram_mb: number | null;
+  shared_system_memory_mb?: number | null;
   provider: string;
   state: CapabilityState;
   state_reason: string | null;
@@ -66,6 +70,8 @@ export interface GPUAdapterMetrics {
   gpu_utilization_percent: number | null;
   temperature_celsius: number | null;
   power_watts: number | null;
+  throttling: boolean | null;
+  throttle_reasons: string[];
 }
 
 export interface CUDACapabilitiesInfo {
@@ -83,6 +89,9 @@ export interface CUDACapabilitiesInfo {
 
 export interface HardwareInfoResponse {
   contract_version: string;
+  revision: number;
+  is_stale: boolean;
+  stale_reason: string | null;
   discovered_at: string;
   cpu: {
     vendor: string;
@@ -132,8 +141,12 @@ export interface HardwareMetricsResponse {
       sensor_id: string;
       label: string;
       component: "cpu" | "gpu" | "storage" | "system";
+      source_type?: "cpu_package" | "acpi_thermal_zone" | "gpu_core" | "storage_smart" | "unknown";
       state: CapabilityState;
       temperature_celsius: number | null;
+      throttle_limit_celsius?: number | null;
+      throttling?: boolean | null;
+      throttle_reasons?: string[];
       provider: string;
       reason: string | null;
     }>;

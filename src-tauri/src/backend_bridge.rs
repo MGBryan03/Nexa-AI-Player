@@ -29,8 +29,8 @@ use tokio_tungstenite::{
 
 pub const BACKEND_HOST: &str = "127.0.0.1";
 pub const BACKEND_PORT: u16 = 8765;
-pub const EXPECTED_BACKEND_VERSION: &str = "0.5.1";
-pub const EXPECTED_PROTOCOL_VERSION: &str = "0.5.1";
+pub const EXPECTED_BACKEND_VERSION: &str = "0.5.2";
+pub const EXPECTED_PROTOCOL_VERSION: &str = "0.5.2";
 pub const MAX_LOG_ENTRIES: usize = 500;
 pub const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 
@@ -514,6 +514,31 @@ struct InnerBridge {
     next_log_id: u64,
 }
 
+fn kill_process_tree_sync(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}
+
+async fn kill_child_tree(pid: Option<u32>, child: &mut Child) {
+    if let Some(target_pid) = pid.or_else(|| child.id()) {
+        let _ = tokio::task::spawn_blocking(move || kill_process_tree_sync(target_pid)).await;
+    }
+    let _ = child.kill().await;
+}
+
 impl Drop for InnerBridge {
     fn drop(&mut self) {
         if let Some(mut session) = self.active_session.take() {
@@ -785,11 +810,11 @@ impl BackendBridge {
                             "ERROR",
                             &format!("Falha ao confirmar encerramento da sessao #{sid} (PID {pid}): {wait_err}"),
                         );
-                        let _ = child.kill().await;
+                        kill_child_tree(Some(pid), &mut child).await;
                         let _ = timeout(Duration::from_secs(2), child.wait()).await;
                     }
                     Err(_) => {
-                        let _ = child.kill().await;
+                        kill_child_tree(Some(pid), &mut child).await;
                         let kill_confirmed = timeout(Duration::from_secs(2), child.wait()).await;
                         let confirm_msg = match kill_confirmed {
                             Ok(Ok(status)) => format!("confirmado ({status})"),
@@ -807,7 +832,7 @@ impl BackendBridge {
                 }
             }
         } else if let Some(mut child) = session.child.take() {
-            let _ = child.kill().await;
+            kill_child_tree(None, &mut child).await;
             let _ = timeout(Duration::from_secs(1), child.wait()).await;
         }
 
@@ -1722,7 +1747,7 @@ mod tests {
 
     #[test]
     fn test_backend_version_validation() {
-        assert!(validate_backend_version("0.5.1").is_ok());
+        assert!(validate_backend_version("0.5.2").is_ok());
         let err = validate_backend_version("0.1.0").unwrap_err();
         assert_eq!(err.code, "VERSION_MISMATCH");
         assert!(err.is_permanent());
@@ -1736,7 +1761,7 @@ mod tests {
             "sequence": 7,
             "instance_id": "inst-abc",
             "pid": 1234,
-            "protocol_version": "0.5.1",
+            "protocol_version": "0.5.2",
             "metrics": {
                 "timestamp": "2026-01-01T00:00:00Z",
                 "cache": {},
@@ -1759,7 +1784,7 @@ mod tests {
             "status": "ok",
             "id": "hb-1-1",
             "instance_id": "inst-abc",
-            "protocol_version": "0.5.1",
+            "protocol_version": "0.5.2",
             "pid": 1234,
             "timestamp": "2026-01-01T00:00:00Z"
         })
@@ -1778,7 +1803,7 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = [0u8; 512];
                 let _ = stream.read(&mut buf).await;
-                let body = r#"{"name":"nexa-backend","version":"0.5.1","environment":"dev"}"#;
+                let body = r#"{"name":"nexa-backend","version":"0.5.2","environment":"dev"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),

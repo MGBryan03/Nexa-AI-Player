@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 from dataclasses import dataclass
 import os
 import platform
@@ -240,17 +240,21 @@ class HardwareMonitorService:
         async with self._refresh_lock:
             self._cached_system_info = None
             info = await asyncio.to_thread(self.discovery_engine.discover)
-            self._sequence += 1
-            adv = await asyncio.to_thread(self.telemetry_engine.collect_sample, self._process, True)
-            legacy = self._sync_legacy_from_advanced(adv)
-            self._cached_sample = _CachedSample(
-                collected_monotonic=time.monotonic(),
-                data=legacy,
-                advanced=adv,
-            )
+            if not info.is_stale:
+                self._sequence += 1
+                adv = await asyncio.to_thread(self.telemetry_engine.collect_sample, self._process, True)
+                legacy = self._sync_legacy_from_advanced(adv)
+                self._cached_sample = _CachedSample(
+                    collected_monotonic=time.monotonic(),
+                    data=legacy,
+                    advanced=adv,
+                )
             caps = self.capability_registry.snapshot()
-            log_event("INFO", "hardware_monitor", "hardware_refreshed", "Hardware atualizado")
+            log_event("INFO", "hardware_monitor", "hardware_refreshed", f"Hardware atualizado (rev={info.revision}, stale={info.is_stale})")
             return HardwareRefreshResponse(
+                revision=info.revision,
+                is_stale=info.is_stale,
+                stale_reason=info.stale_reason,
                 discovered_at=info.discovered_at,
                 discovery_duration_ms=info.discovery_duration_ms,
                 capabilities_summary=caps.summary_by_state,
