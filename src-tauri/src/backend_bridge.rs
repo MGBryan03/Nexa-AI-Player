@@ -29,8 +29,8 @@ use tokio_tungstenite::{
 
 pub const BACKEND_HOST: &str = "127.0.0.1";
 pub const BACKEND_PORT: u16 = 8765;
-pub const EXPECTED_BACKEND_VERSION: &str = "0.6.0";
-pub const EXPECTED_PROTOCOL_VERSION: &str = "0.6.0";
+pub const EXPECTED_BACKEND_VERSION: &str = "0.6.1";
+pub const EXPECTED_PROTOCOL_VERSION: &str = "0.6.1";
 pub const MAX_LOG_ENTRIES: usize = 500;
 pub const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 
@@ -481,6 +481,53 @@ pub struct TelemetryPacket {
     pub services: Value,
     #[serde(default)]
     pub hardware: Option<HardwareMetricsResponse>,
+    #[serde(default)]
+    pub resources: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResourceStatusResponse {
+    pub protocol_version: String,
+    pub operational_state: String,
+    pub desired_profile: String,
+    pub effective_profile: String,
+    pub selection_mode: String,
+    pub profile_reason: String,
+    pub restriction_reasons: Vec<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResourceBudgetResponse {
+    pub protocol_version: String,
+    pub effective_profile: String,
+    pub allowed_workers: u32,
+    pub max_batch_size: u32,
+    pub cache_limit_mb: f64,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResourceDecisionsResponse {
+    pub protocol_version: String,
+    pub total_recorded: usize,
+    pub decisions: Vec<Value>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[allow(dead_code)]
+pub struct ResourceProfileUpdateResponse {
+    pub accepted: bool,
+    pub desired_profile: String,
+    pub effective_profile: String,
+    pub selection_mode: String,
+    pub reason: String,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1849,16 +1896,111 @@ impl BackendBridge {
         self.start_managed_inner(app.as_ref()).await
     }
 
-    pub async fn fetch_authenticated_post(&self, path: &str, body: Option<Value>) -> Result<Value, BackendDiagnosticIssue> {
-        if !path.starts_with("/api/v1/resources/") {
+    pub fn validate_post_endpoint(path: &str) -> Result<(), BackendDiagnosticIssue> {
+        if path.contains("..") || path.contains('?') || path.contains('#') || path.contains('\\') {
             return Err(BackendDiagnosticIssue {
                 code: "ENDPOINT_NOT_ALLOWED".into(),
                 severity: "error".into(),
-                title: "Endpoint POST nao homologado".into(),
-                detail: format!("O endpoint {} nao esta autorizado no bridge.", path),
-                action_hint: "Use apenas endpoints homologados.".into(),
+                title: "Caminho POST invalido".into(),
+                detail: format!("O caminho {} contem caracteres ou segmentos nao permitidos.", path),
+                action_hint: "Use apenas rotas exatas homologadas.".into(),
             });
         }
+        match path {
+            "/api/v1/resources/profile" | "/api/v1/resources/profile/select" | "/api/v1/resources/policies" | "/api/v1/resources/pause" | "/api/v1/resources/resume" => Ok(()),
+            _ => Err(BackendDiagnosticIssue {
+                code: "ENDPOINT_NOT_ALLOWED".into(),
+                severity: "error".into(),
+                title: "Endpoint POST nao homologado".into(),
+                detail: format!("O endpoint {} nao esta na whitelist POST do bridge.", path),
+                action_hint: "Use apenas endpoints POST homologados.".into(),
+            }),
+        }
+    }
+
+    pub fn validate_get_endpoint(path: &str) -> Result<String, BackendDiagnosticIssue> {
+        if path.contains("..") || path.contains('#') || path.contains('\\') {
+            return Err(BackendDiagnosticIssue {
+                code: "ENDPOINT_NOT_ALLOWED".into(),
+                severity: "error".into(),
+                title: "Caminho GET invalido".into(),
+                detail: format!("O caminho {} contem segmentos nao permitidos.", path),
+                action_hint: "Use apenas rotas GET homologadas.".into(),
+            });
+        }
+        let (base_path, query_opt) = match path.split_once('?') {
+            Some((b, q)) => (b, Some(q)),
+            None => (path, None),
+        };
+        if let Some(query) = query_opt {
+            if base_path != "/api/v1/resources/decisions" {
+                return Err(BackendDiagnosticIssue {
+                    code: "ENDPOINT_NOT_ALLOWED".into(),
+                    severity: "error".into(),
+                    title: "Query string nao permitida nesta rota".into(),
+                    detail: format!("A rota {} nao aceita parametros de query.", base_path),
+                    action_hint: "Remova os parametros de query desta requisicao.".into(),
+                });
+            }
+            let mut parsed_limit: Option<usize> = None;
+            for pair in query.split('&') {
+                if pair.is_empty() { continue; }
+                let (k, v) = pair.split_once('=').ok_or_else(|| BackendDiagnosticIssue {
+                    code: "INVALID_QUERY_PARAM".into(),
+                    severity: "error".into(),
+                    title: "Parametro de query invalido".into(),
+                    detail: format!("Parametro malformado em {}", path),
+                    action_hint: "Use ?limit=<1..500>.".into(),
+                })?;
+                if k != "limit" {
+                    return Err(BackendDiagnosticIssue {
+                        code: "INVALID_QUERY_PARAM".into(),
+                        severity: "error".into(),
+                        title: "Parametro de query nao homologado".into(),
+                        detail: format!("Parametro '{}' nao e permitido.", k),
+                        action_hint: "Apenas o parametro 'limit' (1..500) e aceito.".into(),
+                    });
+                }
+                let val: usize = v.parse().map_err(|_| BackendDiagnosticIssue {
+                    code: "INVALID_QUERY_PARAM".into(),
+                    severity: "error".into(),
+                    title: "Valor de limit invalido".into(),
+                    detail: format!("limit='{}' deve ser um numero inteiro entre 1 e 500.", v),
+                    action_hint: "Informe um valor entre 1 e 500.".into(),
+                })?;
+                if !(1..=500).contains(&val) {
+                    return Err(BackendDiagnosticIssue {
+                        code: "INVALID_QUERY_PARAM".into(),
+                        severity: "error".into(),
+                        title: "Valor de limit fora do intervalo".into(),
+                        detail: format!("limit={} deve estar entre 1 e 500.", val),
+                        action_hint: "Informe um valor entre 1 e 500.".into(),
+                    });
+                }
+                parsed_limit = Some(val);
+            }
+            if let Some(lim) = parsed_limit {
+                return Ok(format!("/api/v1/resources/decisions?limit={}", lim));
+            }
+        }
+        match base_path {
+            "/api/v1/health" | "/api/v1/system/info" | "/api/v1/system/metrics"
+
+            | "/api/v1/services" | "/api/v1/hardware/info" | "/api/v1/hardware/metrics"
+            | "/api/v1/hardware/capabilities" | "/api/v1/hardware/gpus" | "/api/v1/hardware/diagnostics"
+            | "/api/v1/resources/status" | "/api/v1/resources/budget" | "/api/v1/resources/profiles" | "/api/v1/resources/decisions" | "/api/v1/resources/workloads" | "/api/v1/resources/policies" => Ok(base_path.to_string()),
+            _ => Err(BackendDiagnosticIssue {
+                code: "ENDPOINT_NOT_ALLOWED".into(),
+                severity: "error".into(),
+                title: "Endpoint nao homologado".into(),
+                detail: format!("A rota '{}' nao possui contrato validado.", path),
+                action_hint: "Use apenas endpoints documentados da API v1.".into(),
+            }),
+        }
+    }
+
+    pub async fn fetch_authenticated_post(&self, path: &str, body: Option<Value>) -> Result<Value, BackendDiagnosticIssue> {
+        Self::validate_post_endpoint(path)?;
 
         let token = {
             let guard = self.inner.lock().unwrap();
@@ -1899,15 +2041,27 @@ impl BackendBridge {
             });
         }
 
-        resp.json::<Value>().await.map_err(|e| BackendDiagnosticIssue {
+        let contract_err = |e: reqwest::Error| BackendDiagnosticIssue {
             code: "INVALID_CONTRACT".into(),
             severity: "error".into(),
             title: "Contrato HTTP invalido retornado pelo backend".into(),
             detail: format!("Payload incompativel em {}: {}", path, e),
             action_hint: "Verifique a compatibilidade de versao do backend.".into(),
+        };
+        let validated: Result<Value, serde_json::Error> = match path {
+            "/api/v1/resources/profile" | "/api/v1/resources/profile/select" | "/api/v1/resources/policies" | "/api/v1/resources/pause" | "/api/v1/resources/resume" => Ok(resp.json::<Value>().await.map_err(contract_err)?),
+            _ => unreachable!(),
+        };
+        validated.map_err(|e| BackendDiagnosticIssue {
+            code: "SERIALIZATION_ERROR".into(),
+            severity: "error".into(),
+            title: "Falha ao serializar contrato".into(),
+            detail: e.to_string(),
+            action_hint: "Reporte esta falha interna.".into(),
         })
     }
     pub async fn fetch_authenticated_get(&self, path: &str) -> Result<Value, BackendDiagnosticIssue> {
+        let normalized_path = Self::validate_get_endpoint(path)?;
         let token = {
             let guard = self.inner.lock().unwrap();
             guard
@@ -1923,7 +2077,7 @@ impl BackendBridge {
                 })?
         };
 
-        let url = format!("http://{}:{}{}", BACKEND_HOST, self.port, path);
+        let url = format!("http://{}:{}{}", BACKEND_HOST, self.port, normalized_path);
         let resp = self
             .http
             .get(&url)
@@ -1956,7 +2110,7 @@ impl BackendBridge {
             action_hint: "Verifique a compatibilidade de versao do backend.".into(),
         };
 
-        let validated = match path {
+        let base_route = normalized_path.split('?').next().unwrap_or(normalized_path.as_str()); let validated = match base_route {
             "/api/v1/health" => serde_json::to_value(resp.json::<HealthResponse>().await.map_err(contract_err)?),
             "/api/v1/system/info" => serde_json::to_value(resp.json::<SystemInformation>().await.map_err(contract_err)?),
             "/api/v1/system/metrics" => serde_json::to_value(resp.json::<HardwareMetrics>().await.map_err(contract_err)?),
@@ -1966,7 +2120,10 @@ impl BackendBridge {
             "/api/v1/hardware/capabilities" => serde_json::to_value(resp.json::<HardwareCapabilitiesResponse>().await.map_err(contract_err)?),
             "/api/v1/hardware/gpus" => serde_json::to_value(resp.json::<HardwareGPUsResponse>().await.map_err(contract_err)?),
             "/api/v1/hardware/diagnostics" => serde_json::to_value(resp.json::<HardwareDiagnosticsResponse>().await.map_err(contract_err)?),
-            p if p.starts_with("/api/v1/resources/") => Ok(resp.json::<Value>().await.map_err(contract_err)?),
+            "/api/v1/resources/status" => serde_json::to_value(resp.json::<ResourceStatusResponse>().await.map_err(contract_err)?),
+            "/api/v1/resources/budget" => serde_json::to_value(resp.json::<ResourceBudgetResponse>().await.map_err(contract_err)?),
+            "/api/v1/resources/decisions" => serde_json::to_value(resp.json::<ResourceDecisionsResponse>().await.map_err(contract_err)?),
+            "/api/v1/resources/profiles" | "/api/v1/resources/workloads" | "/api/v1/resources/policies" => Ok(resp.json::<Value>().await.map_err(contract_err)?),
             _ => {
                 return Err(BackendDiagnosticIssue {
                     code: "ENDPOINT_NOT_ALLOWED".into(),
@@ -2066,7 +2223,7 @@ mod tests {
 
     #[test]
     fn test_backend_version_validation() {
-        assert!(validate_backend_version("0.6.0").is_ok());
+        assert!(validate_backend_version("0.6.1").is_ok());
         let err = validate_backend_version("0.1.0").unwrap_err();
         assert_eq!(err.code, "VERSION_MISMATCH");
         assert!(err.is_permanent());
@@ -2080,7 +2237,7 @@ mod tests {
             "sequence": 7,
             "instance_id": "inst-abc",
             "pid": 1234,
-            "protocol_version": "0.6.0",
+            "protocol_version": "0.6.1",
             "metrics": {
                 "timestamp": "2026-01-01T00:00:00Z",
                 "cache": {},
@@ -2103,7 +2260,7 @@ mod tests {
             "status": "ok",
             "id": "hb-1-1",
             "instance_id": "inst-abc",
-            "protocol_version": "0.6.0",
+            "protocol_version": "0.6.1",
             "pid": 1234,
             "timestamp": "2026-01-01T00:00:00Z"
         })
@@ -2122,7 +2279,7 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = [0u8; 512];
                 let _ = stream.read(&mut buf).await;
-                let body = r#"{"name":"nexa-backend","version":"0.6.0","environment":"dev"}"#;
+                let body = r#"{"name":"nexa-backend","version":"0.6.1","environment":"dev"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -2297,7 +2454,7 @@ mod tests {
             "sequence": 12,
             "instance_id": "inst-hw-1",
             "pid": 4321,
-            "protocol_version": "0.6.0",
+            "protocol_version": "0.6.1",
             "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
             "services": {},
             "hardware": base_hardware
@@ -2339,7 +2496,7 @@ mod tests {
                 "sequence": 13,
                 "instance_id": "inst-hw-1",
                 "pid": 4321,
-                "protocol_version": "0.6.0",
+                "protocol_version": "0.6.1",
                 "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
                 "services": {},
                 "hardware": invalid_hw

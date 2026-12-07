@@ -15,8 +15,8 @@ class Settings(BaseSettings):
 
     # Identificação
     app_name: str = Field(default="Nexa AI Player Backend", min_length=1)
-    app_version: str = Field(default="0.6.0", min_length=1)
-    protocol_version: str = Field(default="0.6.0", min_length=1)
+    app_version: str = Field(default="0.6.1", min_length=1)
+    protocol_version: str = Field(default="0.6.1", min_length=1)
     environment: Literal["development", "testing", "production"] = "development"
 
     # Rede e Servidor (Segurança: suporte oficial estritamente IPv4 loopback)

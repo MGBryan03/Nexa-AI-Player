@@ -311,7 +311,7 @@ async def test_resources_api_endpoints_contract() -> None:
             r_status = await client.get("/api/v1/resources/status")
             assert r_status.status_code == 200
             body = r_status.json()
-            assert body["contract_version"] == "0.6.0"
+            assert body["contract_version"] == "0.6.1"
             assert "effective_profile" in body
 
             r_budget = await client.get("/api/v1/resources/budget")

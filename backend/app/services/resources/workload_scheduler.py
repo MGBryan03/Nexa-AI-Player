@@ -5,7 +5,11 @@ from collections import deque
 from dataclasses import dataclass, field
 import time
 from typing import Any, Awaitable, Callable, Protocol
-from app.schemas.resources import SchedulerStatsSnapshot, TaskPriority
+from app.schemas.resources import (
+    SchedulerLifecycleState,
+    SchedulerStatsSnapshot,
+    TaskPriority,
+)
 
 PRIORITY_RANK: dict[TaskPriority, int] = {
     TaskPriority.P0: 0,
@@ -21,7 +25,7 @@ class ClockFn(Protocol):
 
 
 class BackpressureRejectedError(RuntimeError):
-    """Fila do agendador saturada ou cargas opcionais suspensas."""
+    """Fila saturada, orçamento insuficiente ou cargas opcionais suspensas."""
 
 
 @dataclass
@@ -33,34 +37,90 @@ class ScheduledTaskItem:
     timeout_seconds: float
     enqueued_at: float
     future: asyncio.Future[Any]
+    estimated_ram_mb: float = 0.0
+    estimated_vram_mb: float = 0.0
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     cancelled: bool = field(default=False)
 
 
 class WorkloadScheduler:
-    """Agendador interno com filas limitadas, cancelamento, prioridades P0..P4, timeout, concorrência, anti-starvation e contrapressão."""
+    """Agendador interno com ciclo de vida explícito, P0 limitado, cancelamento ativo, anti-starvation e controle de admissão."""
 
     def __init__(
         self,
         max_queue_size: int = 64,
         max_concurrency: int = 2,
+        max_p0_concurrency: int = 1,
+        aging_threshold_seconds: float = 0.25,
         clock: ClockFn | None = None,
     ) -> None:
         self._max_queue_size = max(4, min(512, max_queue_size))
         self._max_concurrency = max(1, min(16, max_concurrency))
+        self._max_p0_concurrency = max(1, min(4, max_p0_concurrency))
+        self._aging_threshold_seconds = max(0.01, aging_threshold_seconds)
         self._clock: ClockFn = clock or time.monotonic
+
+        self._lifecycle_state: SchedulerLifecycleState = SchedulerLifecycleState.RUNNING
         self._queues: dict[TaskPriority, deque[ScheduledTaskItem]] = {
             prio: deque() for prio in TaskPriority
         }
         self._items_by_id: dict[str, ScheduledTaskItem] = {}
         self._running_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._running_items: dict[str, ScheduledTaskItem] = {}
+
+        self._available_ram_budget_mb: float | None = None
+        self._available_vram_budget_mb: float | None = None
+        self._vram_available: bool = True
+        self._reserved_ram_mb: float = 0.0
+        self._reserved_vram_mb: float = 0.0
+        self._last_admission_reason: str | None = None
+
         self._accepting_optional = True
-        self._shutting_down = False
         self._completed = 0
         self._cancelled = 0
         self._rejected = 0
+        self._admission_denied = 0
         self._timed_out = 0
         self._high_prio_streak = 0
+        self._low_prio_toggle = 0
         self._counter = 0
+
+    @property
+    def lifecycle_state(self) -> SchedulerLifecycleState:
+        return self._lifecycle_state
+
+    @property
+    def reserved_ram_mb(self) -> float:
+        return round(max(0.0, self._reserved_ram_mb), 2)
+
+    @property
+    def reserved_vram_mb(self) -> float:
+        return round(max(0.0, self._reserved_vram_mb), 2)
+
+    def initialize(self) -> None:
+        self._lifecycle_state = SchedulerLifecycleState.INITIALIZING
+        for prio in TaskPriority:
+            self._queues[prio].clear()
+        self._items_by_id.clear()
+        self._running_tasks.clear()
+        self._running_items.clear()
+        self._reserved_ram_mb = 0.0
+        self._reserved_vram_mb = 0.0
+        self._high_prio_streak = 0
+        self._low_prio_toggle = 0
+        self._accepting_optional = True
+        self._last_admission_reason = None
+        self._lifecycle_state = SchedulerLifecycleState.RUNNING
+
+    def update_budget_limits(
+        self,
+        available_ram_budget_mb: float | None,
+        available_vram_budget_mb: float | None,
+        vram_available: bool = True,
+    ) -> None:
+        self._available_ram_budget_mb = available_ram_budget_mb
+        self._available_vram_budget_mb = available_vram_budget_mb
+        self._vram_available = vram_available
 
     def set_max_queue_size(self, size: int) -> None:
         self._max_queue_size = max(4, min(512, size))
@@ -69,20 +129,87 @@ class WorkloadScheduler:
         self._max_concurrency = max(1, min(16, concurrency))
         self._pump()
 
+    def set_max_p0_concurrency(self, concurrency: int) -> None:
+        self._max_p0_concurrency = max(1, min(4, concurrency))
+        self._pump()
+
     def set_accepting_optional(self, accepting: bool) -> None:
         self._accepting_optional = accepting
+        if self._lifecycle_state not in (SchedulerLifecycleState.STOPPING, SchedulerLifecycleState.STOPPED):
+            self._lifecycle_state = (
+                SchedulerLifecycleState.RUNNING if accepting else SchedulerLifecycleState.PAUSED
+            )
         if not accepting:
             for prio in (TaskPriority.P3, TaskPriority.P4):
                 while self._queues[prio]:
                     item = self._queues[prio].popleft()
                     item.cancelled = True
+                    item.cancel_event.set()
                     self._items_by_id.pop(item.task_id, None)
+                    self._release_reservation(item)
                     self._cancelled += 1
                     if not item.future.done():
                         item.future.cancel()
 
+            for task_id, item in list(self._running_items.items()):
+                if item.priority in (TaskPriority.P3, TaskPriority.P4):
+                    item.cancelled = True
+                    item.cancel_event.set()
+                    running = self._running_tasks.get(task_id)
+                    if running is not None and not running.done():
+                        running.cancel()
+                    self._cancelled += 1
+
     def total_queued(self) -> int:
         return sum(len(q) for q in self._queues.values())
+
+    def _active_p0_count(self) -> int:
+        return sum(1 for item in self._running_items.values() if item.priority == TaskPriority.P0)
+
+    def _active_normal_count(self) -> int:
+        return sum(1 for item in self._running_items.values() if item.priority != TaskPriority.P0)
+    def _check_and_reserve_admission(
+        self,
+        priority: TaskPriority,
+        estimated_ram_mb: float,
+        estimated_vram_mb: float,
+    ) -> tuple[bool, str]:
+        req_ram = max(0.0, float(estimated_ram_mb))
+        req_vram = max(0.0, float(estimated_vram_mb))
+
+        if priority == TaskPriority.P0 and req_ram == 0.0 and req_vram == 0.0:
+            return True, "Admissão P0 crítica autorizada"
+
+        if self._available_ram_budget_mb is not None and req_ram > 0.0:
+            free_logical_ram = self._available_ram_budget_mb - self._reserved_ram_mb
+            if req_ram > free_logical_ram:
+                return (
+                    False,
+                    f"Orçamento RAM insuficiente: solicitado {req_ram:.1f} MB, disponível lógico {max(0.0, free_logical_ram):.1f} MB.",
+                )
+
+        if req_vram > 0.0:
+            if not self._vram_available or self._available_vram_budget_mb is None:
+                return (
+                    False,
+                    "Política conservadora de VRAM: telemetria VRAM indisponível/desconhecida para carga GPU.",
+                )
+            free_logical_vram = self._available_vram_budget_mb - self._reserved_vram_mb
+            if req_vram > free_logical_vram:
+                return (
+                    False,
+                    f"Orçamento VRAM insuficiente: solicitado {req_vram:.1f} MB, disponível lógico {max(0.0, free_logical_vram):.1f} MB.",
+                )
+
+        self._reserved_ram_mb += req_ram
+        self._reserved_vram_mb += req_vram
+        return True, "Orçamento lógico reservado com sucesso"
+
+    def _release_reservation(self, item: ScheduledTaskItem) -> None:
+        if item.estimated_ram_mb > 0.0:
+            self._reserved_ram_mb = max(0.0, self._reserved_ram_mb - item.estimated_ram_mb)
+        if item.estimated_vram_mb > 0.0:
+            self._reserved_vram_mb = max(0.0, self._reserved_vram_mb - item.estimated_vram_mb)
 
     def submit(
         self,
@@ -90,20 +217,42 @@ class WorkloadScheduler:
         coro_factory: Callable[[], Awaitable[Any]],
         priority: TaskPriority = TaskPriority.P2,
         timeout_seconds: float = 5.0,
+        estimated_ram_mb: float = 0.0,
+        estimated_vram_mb: float = 0.0,
     ) -> tuple[str, asyncio.Future[Any]]:
-        if self._shutting_down and priority != TaskPriority.P0:
+        if self._lifecycle_state == SchedulerLifecycleState.STOPPED:
             self._rejected += 1
-            raise BackpressureRejectedError("Agendador em encerramento; apenas tarefas P0 são aceitas.")
+            raise BackpressureRejectedError("Agendador encerrado (STOPPED); reinicialize antes de submeter tarefas.")
+
+        if self._lifecycle_state == SchedulerLifecycleState.STOPPING and priority != TaskPriority.P0:
+            self._rejected += 1
+            raise BackpressureRejectedError("Agendador em encerramento (STOPPING); apenas tarefas P0 são aceitas.")
 
         if not self._accepting_optional and priority in (TaskPriority.P3, TaskPriority.P4):
             self._rejected += 1
             raise BackpressureRejectedError("Cargas opcionais (P3/P4) suspensas pela política operacional.")
 
-        if priority != TaskPriority.P0 and self.total_queued() >= self._max_queue_size:
+        if priority == TaskPriority.P0:
+            p0_limit = max(2, self._max_p0_concurrency * 2)
+            if len(self._queues[TaskPriority.P0]) >= p0_limit:
+                self._rejected += 1
+                raise BackpressureRejectedError(f"Fila crítica P0 saturada ({p0_limit} entradas).")
+        elif self.total_queued() >= self._max_queue_size:
             self._rejected += 1
             raise BackpressureRejectedError(
                 f"Contrapressão ativa: fila atingiu o limite máximo ({self._max_queue_size} entradas)."
             )
+
+        admitted, reason = self._check_and_reserve_admission(
+            priority=priority,
+            estimated_ram_mb=estimated_ram_mb,
+            estimated_vram_mb=estimated_vram_mb,
+        )
+        self._last_admission_reason = reason
+        if not admitted:
+            self._rejected += 1
+            self._admission_denied += 1
+            raise BackpressureRejectedError(reason)
 
         self._counter += 1
         task_id = f"task-{self._counter:05d}"
@@ -117,19 +266,22 @@ class WorkloadScheduler:
             timeout_seconds=max(0.05, timeout_seconds),
             enqueued_at=self._clock(),
             future=fut,
+            estimated_ram_mb=max(0.0, float(estimated_ram_mb)),
+            estimated_vram_mb=max(0.0, float(estimated_vram_mb)),
         )
         self._queues[priority].append(item)
         self._items_by_id[task_id] = item
         self._pump()
         return task_id, fut
-
     def cancel(self, task_id: str) -> bool:
         item = self._items_by_id.pop(task_id, None)
         if item is not None:
             item.cancelled = True
+            item.cancel_event.set()
             with_q = self._queues[item.priority]
             if item in with_q:
                 with_q.remove(item)
+            self._release_reservation(item)
             self._cancelled += 1
             if not item.future.done():
                 item.future.cancel()
@@ -137,41 +289,79 @@ class WorkloadScheduler:
 
         running = self._running_tasks.get(task_id)
         if running is not None and not running.done():
+            running_item = self._running_items.get(task_id)
+            if running_item is not None:
+                running_item.cancelled = True
+                running_item.cancel_event.set()
             running.cancel()
             self._cancelled += 1
             return True
         return False
 
-    def _pop_next_item(self) -> ScheduledTaskItem | None:
-        if self._queues[TaskPriority.P0]:
-            return self._queues[TaskPriority.P0].popleft()
+    def _pop_low_priority_fair(self, now: float) -> ScheduledTaskItem | None:
+        q3 = self._queues[TaskPriority.P3]
+        q4 = self._queues[TaskPriority.P4]
+        if not q3 and not q4:
+            return None
+        if not q3:
+            return q4.popleft()
+        if not q4:
+            return q3.popleft()
 
-        # Prevenção de starvation: a cada 4 tarefas de alta prioridade, cede 1 vaga se houver P3/P4 aguardando
+        p4_wait = now - q4[0].enqueued_at
+        if p4_wait >= self._aging_threshold_seconds:
+            self._low_prio_toggle = 0
+            return q4.popleft()
+
+        if self._low_prio_toggle >= 2:
+            self._low_prio_toggle = 0
+            return q4.popleft()
+        self._low_prio_toggle += 1
+        return q3.popleft()
+
+    def _pop_next_normal_item(self) -> ScheduledTaskItem | None:
+        now = self._clock()
         if self._high_prio_streak >= 4:
-            for low_prio in (TaskPriority.P3, TaskPriority.P4):
-                if self._queues[low_prio]:
-                    self._high_prio_streak = 0
-                    return self._queues[low_prio].popleft()
+            low_item = self._pop_low_priority_fair(now)
+            if low_item is not None:
+                self._high_prio_streak = 0
+                return low_item
 
-        for prio in (TaskPriority.P1, TaskPriority.P2, TaskPriority.P3, TaskPriority.P4):
+        for prio in (TaskPriority.P1, TaskPriority.P2):
             if self._queues[prio]:
-                if prio in (TaskPriority.P1, TaskPriority.P2):
-                    self._high_prio_streak += 1
-                else:
-                    self._high_prio_streak = 0
+                self._high_prio_streak += 1
                 return self._queues[prio].popleft()
+
+        low_item = self._pop_low_priority_fair(now)
+        if low_item is not None:
+            self._high_prio_streak = 0
+            return low_item
         return None
 
     def _pump(self) -> None:
-        while self._queues[TaskPriority.P0] or (
-            len(self._running_tasks) < self._max_concurrency and self.total_queued() > 0
-        ):
-            item = self._pop_next_item()
-            if item is None:
-                break
+        while self._queues[TaskPriority.P0] and self._active_p0_count() < self._max_p0_concurrency:
+            item = self._queues[TaskPriority.P0].popleft()
             self._items_by_id.pop(item.task_id, None)
             if item.cancelled or item.future.done():
+                self._release_reservation(item)
                 continue
+            self._running_items[item.task_id] = item
+            runner = asyncio.create_task(self._execute_item(item))
+            self._running_tasks[item.task_id] = runner
+
+        normal_queued = sum(
+            len(self._queues[p]) for p in (TaskPriority.P1, TaskPriority.P2, TaskPriority.P3, TaskPriority.P4)
+        )
+        while self._active_normal_count() < self._max_concurrency and normal_queued > 0:
+            item = self._pop_next_normal_item()
+            if item is None:
+                break
+            normal_queued -= 1
+            self._items_by_id.pop(item.task_id, None)
+            if item.cancelled or item.future.done():
+                self._release_reservation(item)
+                continue
+            self._running_items[item.task_id] = item
             runner = asyncio.create_task(self._execute_item(item))
             self._running_tasks[item.task_id] = runner
 
@@ -184,7 +374,9 @@ class WorkloadScheduler:
         except asyncio.TimeoutError:
             self._timed_out += 1
             if not item.future.done():
-                item.future.set_exception(TimeoutError(f"Tarefa {item.task_id} excedeu timeout de {item.timeout_seconds}s"))
+                item.future.set_exception(
+                    TimeoutError(f"Tarefa {item.task_id} excedeu timeout de {item.timeout_seconds}s")
+                )
         except asyncio.CancelledError:
             if not item.future.done():
                 item.future.cancel()
@@ -192,17 +384,20 @@ class WorkloadScheduler:
             if not item.future.done():
                 item.future.set_exception(exc)
         finally:
+            self._release_reservation(item)
+            self._running_items.pop(item.task_id, None)
             self._running_tasks.pop(item.task_id, None)
             self._pump()
 
     async def shutdown(self) -> None:
-        """Encerra todas as tarefas pendentes e em execução sem deixar tarefas abandonadas."""
-        self._shutting_down = True
+        self._lifecycle_state = SchedulerLifecycleState.STOPPING
         for prio in TaskPriority:
             while self._queues[prio]:
                 item = self._queues[prio].popleft()
                 item.cancelled = True
+                item.cancel_event.set()
                 self._items_by_id.pop(item.task_id, None)
+                self._release_reservation(item)
                 self._cancelled += 1
                 if not item.future.done():
                     item.future.cancel()
@@ -214,16 +409,28 @@ class WorkloadScheduler:
         if running:
             await asyncio.gather(*running, return_exceptions=True)
         self._running_tasks.clear()
+        self._running_items.clear()
+        self._reserved_ram_mb = 0.0
+        self._reserved_vram_mb = 0.0
+        self._lifecycle_state = SchedulerLifecycleState.STOPPED
 
     def snapshot(self) -> SchedulerStatsSnapshot:
         return SchedulerStatsSnapshot(
+            lifecycle_state=self._lifecycle_state,
             max_queue_size=self._max_queue_size,
+            max_concurrency=self._max_concurrency,
+            max_p0_concurrency=self._max_p0_concurrency,
             queued_tasks=self.total_queued(),
             running_tasks=len(self._running_tasks),
+            active_p0_tasks=self._active_p0_count(),
             completed_tasks=self._completed,
             cancelled_tasks=self._cancelled,
             rejected_backpressure_tasks=self._rejected,
+            admission_denied_tasks=self._admission_denied,
             timed_out_tasks=self._timed_out,
+            reserved_ram_mb=self.reserved_ram_mb,
+            reserved_vram_mb=self.reserved_vram_mb,
+            last_admission_reason=self._last_admission_reason,
             queue_by_priority={prio.value: len(self._queues[prio]) for prio in TaskPriority},
             accepting_optional_workloads=self._accepting_optional,
         )

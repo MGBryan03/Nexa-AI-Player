@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 from collections import deque
 import contextlib
 from datetime import datetime, timezone
@@ -10,6 +10,7 @@ from app.core.config import settings
 from app.core.logger import log_event
 from app.core.security import extract_ws_token, is_local_websocket_allowed, is_valid_token
 from app.services.hardware_monitor import hardware_monitor
+from app.services.resources import resource_manager
 from app.services.service_registry import service_registry
 
 ws_router = APIRouter(tags=["Telemetria WebSocket"])
@@ -109,6 +110,7 @@ async def telemetry_stream(websocket: WebSocket) -> None:
             metrics = await hardware_monitor.get_system_metrics()
             adv_metrics = await hardware_monitor.get_hardware_metrics()
             services = service_registry.get_summary()
+            resources_summary = await resource_manager.get_stream_summary()
 
             envelope = {
                 "type": "telemetry",
@@ -120,6 +122,7 @@ async def telemetry_stream(websocket: WebSocket) -> None:
                 "metrics": metrics.model_dump(mode="json"),
                 "hardware": adv_metrics.model_dump(mode="json"),
                 "services": services.model_dump(mode="json"),
+                "resources": resources_summary.model_dump(mode="json"),
             }
             await asyncio.wait_for(websocket.send_json(envelope), timeout=SEND_TIMEOUT_SECONDS)
 

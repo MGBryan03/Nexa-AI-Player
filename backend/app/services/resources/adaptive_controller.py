@@ -107,11 +107,7 @@ class AdaptiveResourceController:
             if policy.selection_mode == ProfileSelectionMode.MANUAL
             else baseline_profile
         )
-        safe_target = (
-            clamp_profile(desired_target, analysis.target_profile)
-            if (policy.selection_mode == ProfileSelectionMode.AUTOMATIC or analysis.emergency_detected or analysis.pressure_detected)
-            else desired_target
-        )
+        safe_target = clamp_profile(desired_target, analysis.target_profile)
 
         self._recommended_profile = safe_target
         previous_profile = self._effective_profile

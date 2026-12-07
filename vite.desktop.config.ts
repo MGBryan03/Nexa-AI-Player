@@ -18,5 +18,33 @@ export default defineConfig({
     outDir: path.resolve(import.meta.dirname, "dist-desktop"),
     emptyOutDir: true,
     target: "es2022",
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: "react-vendor",
+              test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+              priority: 30,
+            },
+            {
+              name: "tanstack-vendor",
+              test: /node_modules[\\/]@tanstack[\\/]/,
+              priority: 25,
+            },
+            {
+              name: "ui-vendor",
+              test: /node_modules[\\/](@radix-ui|lucide-react|framer-motion|recharts)[\\/]/,
+              priority: 20,
+            },
+            {
+              name: "vendor",
+              test: /node_modules[\\/]/,
+              priority: 10,
+            },
+          ],
+        },
+      },
+    },
   },
 });

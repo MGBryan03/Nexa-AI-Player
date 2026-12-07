@@ -52,6 +52,7 @@ interface BackendTelemetryStoreState {
   hardwareLoading: boolean;
   hardwareRefreshing: boolean;
   hardwareError: string | null;
+  resourceTelemetry: Record<string, unknown> | null;
   appendTelemetryPacket: (packet: TelemetryPacket) => void;
   refreshMetadata: () => Promise<void>;
   refreshHardwareStatic: () => Promise<void>;
@@ -81,8 +82,10 @@ export function bumpHardwareSessionGeneration(clearStatic = false): number {
   useBackendStore.setState((state) => ({
     hardwareMetrics: null,
     hardwareError: null,
+  resourceTelemetry: null,
     hardwareLoading: false,
     hardwareRefreshing: false,
+    resourceTelemetry: null,
     hardwareInfo: clearStatic ? null : state.hardwareInfo,
     hardwareCapabilities: clearStatic ? null : state.hardwareCapabilities,
   }));
@@ -106,6 +109,7 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
   hardwareLoading: false,
   hardwareRefreshing: false,
   hardwareError: null,
+  resourceTelemetry: null,
 
   appendTelemetryPacket: (packet) => {
     const now = Date.now();
@@ -120,6 +124,7 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
         hardwareMetrics: packet.hardware ?? state.hardwareMetrics,
         hardwareError: packet.hardware ? null : state.hardwareError,
         hardwareLoading: packet.hardware ? false : state.hardwareLoading,
+        resourceTelemetry: packet.resources ?? state.resourceTelemetry,
       };
     });
     if (get().snapshot.state === "CONNECTED" && isTauriRuntime() && !get().hardwareInfo && !staticSyncInFlight) {
@@ -149,6 +154,7 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
           hardwareCapabilities: capsData,
           hardwareMetrics: state.hardwareMetrics ?? metricsData,
           hardwareError: null,
+  resourceTelemetry: null,
         }));
       } else {
         const [infoData, capsData] = await Promise.all([
@@ -160,6 +166,7 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
           hardwareInfo: infoData,
           hardwareCapabilities: capsData,
           hardwareError: null,
+  resourceTelemetry: null,
         });
       }
     } catch (err) {
@@ -209,6 +216,7 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
         hardwareCapabilities: capsData,
         hardwareMetrics: metricsData,
         hardwareError: null,
+  resourceTelemetry: null,
       });
     } catch (err) {
       if (capturedGen !== hardwareSessionGen || get().snapshot.state !== "CONNECTED") return;

@@ -47,7 +47,7 @@ class MetricsSourceProvider(Protocol):
 
 
 class ResourceManagementEngine:
-    """Orquestrador central de recursos locais (Fase 06 - v0.6.0)."""
+    """Orquestrador central de recursos locais (Fase 06 - v0.6.1)."""
 
     def __init__(
         self,
@@ -101,6 +101,7 @@ class ResourceManagementEngine:
         self._running = True
         service_registry.set_status("resources", ServiceStatus.INITIALIZING, "Inicializando motor de recursos")
         self._analyzer.reset()
+        self._scheduler.initialize()
         self._registry.reset()
         self._decisions.reset(max_history=self._policy.max_decision_history)
 
@@ -200,6 +201,11 @@ class ResourceManagementEngine:
                 optional_workloads_paused=transition.optional_workloads_paused,
             )
             self._scheduler.set_max_concurrency(budget.allowed_workers)
+            self._scheduler.update_budget_limits(
+                available_ram_budget_mb=budget.ram.nexa_additional_budget_mb,
+                available_vram_budget_mb=budget.vram.nexa_additional_budget_mb,
+                vram_available=budget.vram.available,
+            )
             self._scheduler.set_accepting_optional(not transition.optional_workloads_paused)
 
             self._last_analysis = analysis
@@ -220,7 +226,7 @@ class ResourceManagementEngine:
                 target = payload.profile
                 if self._last_analysis is not None:
                     safe = clamp_profile(target, self._last_analysis.target_profile)
-                    if safe != target and (self._last_analysis.emergency_detected or self._last_analysis.pressure_detected):
+                    if safe != target:
                         self._decisions.record(
                             origin="Manual Policy Guard",
                             reason=f"Perfil {target.value} excede limite seguro atual",
@@ -233,7 +239,7 @@ class ResourceManagementEngine:
                             recovery_condition="Liberação de recursos ou normalização térmica",
                         )
                     else:
-                        self._controller._effective_profile = target
+                        self._controller._effective_profile = safe
                         self._controller._last_change_ts = self._clock()
                         self._decisions.record(
                             origin="User Manual Selection",
@@ -418,6 +424,9 @@ class ResourceManagementEngine:
             a = self._last_analysis
             b = self._last_budget
             return ResourceStreamSummary(
+                session_id=getattr(self._metrics_provider, "instance_id", hardware_monitor.instance_id),
+                evaluation_sequence=self._eval_count,
+                is_stale=a.thermal.is_stale,
                 operational_state=self._controller.state,
                 selection_mode=self._policy.selection_mode,
                 hardware_tier=self._hardware_tier,

@@ -146,7 +146,7 @@ class CustomProfileOverrides(BaseModel):
 
 
 class ResourcePolicyConfig(BaseModel):
-    contract_version: str = "0.6.0"
+    contract_version: str = "0.6.1"
     selection_mode: ProfileSelectionMode = ProfileSelectionMode.AUTOMATIC
     requested_profile: OperationalProfileId = OperationalProfileId.BALANCED
     windows_ram_reserve_mb: int = Field(default=1536, ge=512, le=32768)
@@ -224,7 +224,7 @@ class CPUBudgetSnapshot(BaseModel):
 
 
 class ResourceBudgetResponse(BaseModel):
-    contract_version: str = "0.6.0"
+    contract_version: str = "0.6.1"
     timestamp: str
     operational_state: ResourceOperationalState
     effective_profile: OperationalProfileId
@@ -289,20 +289,36 @@ class ConsumerModuleEntry(BaseModel):
     supports_cancellation: bool = True
 
 
+class SchedulerLifecycleState(str, Enum):
+    INITIALIZING = "INITIALIZING"
+    RUNNING = "RUNNING"
+    PAUSED = "PAUSED"
+    STOPPING = "STOPPING"
+    STOPPED = "STOPPED"
+
+
 class SchedulerStatsSnapshot(BaseModel):
+    lifecycle_state: SchedulerLifecycleState = SchedulerLifecycleState.RUNNING
     max_queue_size: int
+    max_concurrency: int = 2
+    max_p0_concurrency: int = 1
     queued_tasks: int
     running_tasks: int
+    active_p0_tasks: int = 0
     completed_tasks: int
     cancelled_tasks: int
     rejected_backpressure_tasks: int
+    admission_denied_tasks: int = 0
     timed_out_tasks: int
+    reserved_ram_mb: float = 0.0
+    reserved_vram_mb: float = 0.0
+    last_admission_reason: str | None = None
     queue_by_priority: dict[str, int]
     accepting_optional_workloads: bool
 
 
 class ResourceStatusResponse(BaseModel):
-    contract_version: str = "0.6.0"
+    contract_version: str = "0.6.1"
     timestamp: str
     operational_state: ResourceOperationalState
     selection_mode: ProfileSelectionMode
@@ -326,7 +342,7 @@ class ResourceStatusResponse(BaseModel):
 
 
 class ResourceProfilesResponse(BaseModel):
-    contract_version: str = "0.6.0"
+    contract_version: str = "0.6.1"
     selection_mode: ProfileSelectionMode
     hardware_tier: str
     requested_profile: OperationalProfileId
@@ -335,20 +351,20 @@ class ResourceProfilesResponse(BaseModel):
 
 
 class ResourceDecisionsResponse(BaseModel):
-    contract_version: str = "0.6.0"
+    contract_version: str = "0.6.1"
     total_recorded: int
     max_history: int
     decisions: list[ResourceDecisionRecord]
 
 
 class ResourceWorkloadsResponse(BaseModel):
-    contract_version: str = "0.6.0"
+    contract_version: str = "0.6.1"
     consumers: list[ConsumerModuleEntry]
     scheduler: SchedulerStatsSnapshot
 
 
 class ResourceDiagnosticsResponse(BaseModel):
-    contract_version: str = "0.6.0"
+    contract_version: str = "0.6.1"
     timestamp: str
     operational_state: ResourceOperationalState
     engine_running: bool
@@ -367,7 +383,7 @@ class ResourceDiagnosticsResponse(BaseModel):
 
 
 class ResourceStreamSummary(BaseModel):
-    contract_version: str = "0.6.0"
+    contract_version: str = "0.6.1"
     operational_state: ResourceOperationalState
     selection_mode: ProfileSelectionMode
     hardware_tier: str
@@ -389,5 +405,10 @@ class ResourceStreamSummary(BaseModel):
     thermal_state: ThermalPolicyState
     highest_temp_celsius: float | None = None
     power_mode: PowerPolicyMode
+    session_id: str = ""
+    evaluation_sequence: int = 0
+    is_stale: bool = False
     restriction_reasons: list[str]
     recent_decisions: list[ResourceDecisionRecord]
+    budget: ResourceBudgetResponse | None = None
+    scheduler: SchedulerStatsSnapshot | None = None

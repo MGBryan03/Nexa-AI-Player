@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { resourcesApi } from '../services/resourcesApi';
+import { useBackendStore } from '../stores/useBackendStore';
 import type {
   CustomProfileOverrides,
   OperationalProfileId,
@@ -72,13 +73,45 @@ export const ResourcesPage: React.FC = () => {
     }
   }, []);
 
+  const wsConnected = useBackendStore((state) => state.snapshot.wsConnected);
+  const resourceTelemetry = useBackendStore((state) => state.resourceTelemetry);
+
   useEffect(() => {
     void refreshAll();
-    const timer = window.setInterval(() => {
-      void refreshAll();
-    }, 2000);
-    return () => window.clearInterval(timer);
   }, [refreshAll]);
+
+  useEffect(() => {
+    if (!resourceTelemetry) return;
+    setStatus((prev) => (prev ? { ...prev, ...(resourceTelemetry as Partial<ResourceStatusResponse>) } : prev));
+    setBudget((prev) =>
+      prev
+        ? {
+            ...prev,
+            operational_state: (resourceTelemetry.operational_state as ResourceBudgetResponse['operational_state']) ?? prev.operational_state,
+            effective_profile: (resourceTelemetry.effective_profile as ResourceBudgetResponse['effective_profile']) ?? prev.effective_profile,
+            target_fps: typeof resourceTelemetry.target_fps === 'number' ? resourceTelemetry.target_fps : prev.target_fps,
+            processing_resolution:
+              typeof resourceTelemetry.processing_resolution === 'string'
+                ? resourceTelemetry.processing_resolution
+                : prev.processing_resolution,
+            allowed_workers:
+              typeof resourceTelemetry.allowed_workers === 'number' ? resourceTelemetry.allowed_workers : prev.allowed_workers,
+            optional_workloads_paused:
+              typeof resourceTelemetry.optional_workloads_paused === 'boolean'
+                ? resourceTelemetry.optional_workloads_paused
+                : prev.optional_workloads_paused,
+          }
+        : prev,
+    );
+  }, [resourceTelemetry]);
+
+  useEffect(() => {
+    if (wsConnected) return;
+    const fallbackTimer = window.setInterval(() => {
+      void refreshAll();
+    }, 8000);
+    return () => window.clearInterval(fallbackTimer);
+  }, [wsConnected, refreshAll]);
 
   const handleSelectProfile = async (mode: ProfileSelectionMode, profile?: OperationalProfileId) => {
     setBusyAction(true);
