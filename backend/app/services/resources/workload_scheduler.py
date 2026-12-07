@@ -169,31 +169,53 @@ class WorkloadScheduler:
         self._reevaluate_queued_after_budget_change()
 
     def _reevaluate_queued_after_budget_change(self) -> None:
-        """Reavalia tarefas enfileiradas após mudança de orçamento.
+        """Reavalia tarefas enfileiradas apos mudanca de orcamento.
 
-        Uma redução de orçamento pode tornar inviáveis reservas já feitas.
-        Tarefas que não cabem mais no orçamento são rejeitadas (reserva
-        liberada, futuro cancelado) em ordem de prioridade, preservando as
-        tarefas críticas P0 sem estimativa. Tarefas em execução não são
-        tocadas aqui — o encerramento/cancelamento trata delas.
+        Contabiliza apenas as tarefas em execucao e as tarefas de maior
+        prioridade ja preservadas nesta passada, evitando que reservas de
+        baixa prioridade ainda nao reavaliadas provoquem a rejeicao de
+        tarefas prioritarias.
         """
-        for prio in TaskPriority:
+        committed_ram = sum(item.estimated_ram_mb for item in self._running_items.values())
+        committed_vram = sum(item.estimated_vram_mb for item in self._running_items.values())
+
+        for prio in (TaskPriority.P0, TaskPriority.P1, TaskPriority.P2, TaskPriority.P3, TaskPriority.P4):
             queue = self._queues[prio]
             kept: deque[ScheduledTaskItem] = deque()
             while queue:
                 item = queue.popleft()
                 if item.cancelled or item.future.done():
-                    self._release_reservation(item)
                     self._items_by_id.pop(item.task_id, None)
                     continue
                 if item.priority == TaskPriority.P0 and item.estimated_ram_mb == 0.0 and item.estimated_vram_mb == 0.0:
                     kept.append(item)
                     continue
-                fits, reason = self._fits_current_budget(item)
+
+                fits = True
+                reason = ''
+                if item.estimated_ram_mb > 0.0:
+                    if self._available_ram_budget_mb is None:
+                        if item.estimated_ram_mb > UNKNOWN_RAM_HEAVY_THRESHOLD_MB:
+                            fits = False
+                            reason = 'Orcamento de RAM desconhecido para carga pesada.'
+                    elif committed_ram + item.estimated_ram_mb > self._available_ram_budget_mb + 1e-6:
+                        fits = False
+                        reason = 'Orcamento de RAM insuficiente apos reducao.'
+
+                if fits and item.estimated_vram_mb > 0.0:
+                    if not self._vram_available or self._available_vram_budget_mb is None:
+                        fits = False
+                        reason = 'VRAM indisponivel ou desconhecida apos reducao.'
+                    elif committed_vram + item.estimated_vram_mb > self._available_vram_budget_mb + 1e-6:
+                        fits = False
+                        reason = 'Orcamento de VRAM insuficiente apos reducao.'
+
                 if fits:
+                    committed_ram += item.estimated_ram_mb
+                    committed_vram += item.estimated_vram_mb
                     kept.append(item)
                     continue
-                self._release_reservation(item)
+
                 self._items_by_id.pop(item.task_id, None)
                 self._rejected += 1
                 self._admission_denied += 1
@@ -201,6 +223,9 @@ class WorkloadScheduler:
                 if not item.future.done():
                     item.future.cancel()
             self._queues[prio] = kept
+
+        self._reserved_ram_mb = round(max(0.0, committed_ram), 4)
+        self._reserved_vram_mb = round(max(0.0, committed_vram), 4)
 
     def _fits_current_budget(self, item: ScheduledTaskItem) -> tuple[bool, str]:
         """Verifica se a reserva de um item ainda cabe no orçamento atual."""

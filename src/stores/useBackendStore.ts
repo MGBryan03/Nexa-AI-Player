@@ -114,6 +114,7 @@ export function bumpHardwareSessionGeneration(clearStatic = false): number {
     resourceTelemetry: null,
     resourceSessionId: null,
     lastResourceTelemetryAt: null,
+    resourcesLoading: false,
     hardwareLoading: false,
     hardwareRefreshing: false,
     hardwareInfo: clearStatic ? null : state.hardwareInfo,
@@ -244,6 +245,7 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
 
   refreshResources: async () => {
     if (get().resourcesLoading) return;
+    const capturedGen = hardwareSessionGen;
     set({ resourcesLoading: true, resourcesError: null });
     try {
       const [status, budget, profiles, decisions, workloads, policies] = await Promise.all([
@@ -254,16 +256,25 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
         resourcesApi.getWorkloads(),
         resourcesApi.getPolicies(),
       ]);
-      set({
-        resourcesStatus: status,
-        resourcesBudget: budget,
-        resourcesProfiles: profiles,
-        resourcesDecisions: decisions,
-        resourcesWorkloads: workloads,
-        resourcesPolicies: policies,
-        resourcesLoading: false,
+      if (capturedGen !== hardwareSessionGen) return;
+      set((prev) => {
+        const wsSummary = prev.resourceTelemetry;
+        const wsIsNewer =
+          Boolean(wsSummary) &&
+          (wsSummary?.evaluation_sequence ?? 0) > (status.evaluation_count ?? 0);
+
+        return {
+          resourcesStatus: wsIsNewer && prev.resourcesStatus ? prev.resourcesStatus : status,
+          resourcesBudget: wsIsNewer && prev.resourcesBudget ? prev.resourcesBudget : budget,
+          resourcesProfiles: profiles,
+          resourcesDecisions: decisions,
+          resourcesWorkloads: workloads,
+          resourcesPolicies: policies,
+          resourcesLoading: false,
+        };
       });
     } catch (err) {
+      if (capturedGen !== hardwareSessionGen) return;
       set({
         resourcesLoading: false,
         resourcesError:

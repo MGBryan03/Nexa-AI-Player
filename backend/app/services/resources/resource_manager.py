@@ -11,13 +11,11 @@ from app.core.logger import log_event
 from app.schemas.hardware import HardwareInfoResponse, HardwareMetricsResponse
 from app.schemas.resources import (
     DecisionOutcomeStatus,
-    OperationalProfileId,
     ProfileSelectionMode,
     ProfileSelectRequest,
     ResourceBudgetResponse,
     ResourceDecisionsResponse,
     ResourceDiagnosticsResponse,
-    ResourceOperationalState,
     ResourcePolicyConfig,
     ResourcePolicyUpdateRequest,
     ResourceProfilesResponse,

@@ -23,7 +23,7 @@ function formatGibFromMb(mb: number | null | undefined): string {
   return `${(mb / 1024).toFixed(1)} GB (${Math.round(mb)} MB)`;
 }
 export function HardwareTelemetryPanel({ backendConnected }: { backendConnected: boolean }) {
-  const { info, metrics, capabilities, loading, refreshing, error, reloadAll } = useHardwareTelemetry(backendConnected, 2000);
+  const { info, metrics, capabilities, loading, refreshing, error, reloadAll } = useHardwareTelemetry(backendConnected);
 
   if (!backendConnected) {
     return (
@@ -212,7 +212,7 @@ export function HardwareTelemetryPanel({ backendConnected }: { backendConnected:
                       <div key={label + "-" + idx} className="flex items-center justify-between gap-2 text-muted-foreground">
                         <span className="truncate">{label + (vol.media_type ? " (" + vol.media_type + ")" : "")}</span>
                         <span className="text-foreground shrink-0">
-                          {(vol.used_gb !== undefined ? vol.used_gb.toFixed(1) + " / " : "") + vol.total_gb.toFixed(1) + " GB" + (vol.free_gb !== undefined ? " (" + vol.free_gb.toFixed(1) + " GB livres)" : "")}
+                          {(vol.used_gb !== undefined ? vol.used_gb.toFixed(1) + " / " : "") + (vol.total_gb !== undefined ? vol.total_gb.toFixed(1) + " GB" : "—") + (vol.free_gb !== undefined ? " (" + vol.free_gb.toFixed(1) + " GB livres)" : "")}
                         </span>
                       </div>
                     );

@@ -8,7 +8,6 @@ try:
 except ImportError:
     winreg = None
 from dataclasses import dataclass
-from pathlib import Path
 import psutil
 from app.schemas.hardware import (
     CapabilityState,
@@ -16,7 +15,6 @@ from app.schemas.hardware import (
     GPUAdapterType,
     NexaProcessMemoryBreakdown,
     PowerBatteryMetrics,
-    StorageVolumeInfo,
 )
 
 

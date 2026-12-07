@@ -7,16 +7,16 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.core.security import get_session_token
-from app.main import create_app
-from app.schemas.hardware import (
-    CapabilityState,
-    GPUAdapterInfo,
-    GPUAdapterType,
-    HardwareProfileTier,
-)
-from app.services.hardware.discovery_engine import classify_hardware_profile
-from app.services.hardware.provider_nvidia import NvidiaNVMLProvider
+from app.core.security import get_session_token  # noqa: E402
+from app.main import create_app  # noqa: E402
+from app.schemas.hardware import (  # noqa: E402
+    CapabilityState,  # noqa: E402
+    GPUAdapterInfo,  # noqa: E402
+    GPUAdapterType,  # noqa: E402
+    HardwareProfileTier,  # noqa: E402
+)  # noqa: E402
+from app.services.hardware.discovery_engine import classify_hardware_profile  # noqa: E402
+from app.services.hardware.provider_nvidia import NvidiaNVMLProvider  # noqa: E402
 
 def test_hardware_endpoints_require_auth() -> None:
     app = create_app()
@@ -52,7 +52,8 @@ def test_hardware_info_capabilities_metrics_gpus_diagnostics() -> None:
         assert r_caps.status_code == 200
         caps = r_caps.json()
         assert len(caps["capabilities"]) >= 8
-        caps_by_id = {item["capability_id"]: item for item in caps["capabilities"]}; assert "gpu.nvidia.nvml" in caps_by_id
+        caps_by_id = {item["capability_id"]: item for item in caps["capabilities"]}
+        assert "gpu.nvidia.nvml" in caps_by_id
         assert "runtime.adaptive_governor" in caps_by_id
         assert caps_by_id["runtime.adaptive_governor"]["state"] == CapabilityState.NOT_IMPLEMENTED.value
 
