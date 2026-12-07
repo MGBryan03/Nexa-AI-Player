@@ -1,6 +1,6 @@
 [package]
 name = "nexa-ai-player"
-version = "0.6.2"
+version = "0.7.0"
 description = "Nexa AI Player native desktop"
 edition = "2021"
 
@@ -22,3 +22,15 @@ rand = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
+# Fase 07 — bindings Win32 para o Window Manager (EnumWindows, DWM, DPI,
+# monitores e SetWinEventHook). Somente Windows; fora dele o manager
+# responde com erro controlado de plataforma sem suporte.
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_System_Threading",
+  "Win32_UI_Accessibility",
+  "Win32_UI_HiDpi",
+  "Win32_UI_WindowsAndMessaging",
+] }

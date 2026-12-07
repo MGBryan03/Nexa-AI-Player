@@ -6,6 +6,7 @@ import {
   FlaskConical,
   Boxes,
   Activity,
+  AppWindow,
   Cpu,
   Settings2,
 } from "lucide-react";
@@ -51,7 +52,14 @@ export const navigation = [
     label: "Recursos",
     icon: Cpu,
     description: "Orçamentos de CPU/RAM/VRAM, perfis operacionais e controle adaptativo.",
-  },  {
+  },
+  {
+    to: "/windows",
+    label: "Janelas",
+    icon: AppWindow,
+    description: "Inventário, seleção e acompanhamento de janelas externas no Windows.",
+  },
+  {
     to: "/monitoring",
     label: "Monitoramento",
     icon: Activity,

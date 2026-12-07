@@ -45,7 +45,7 @@ class MetricsSourceProvider(Protocol):
 
 
 class ResourceManagementEngine:
-    """Orquestrador central de recursos locais (Fase 06 - v0.6.2)."""
+    """Orquestrador central de recursos locais (Fase 06 - v0.6.2; contrato v0.7.0 na Fase 07)."""
 
     def __init__(
         self,

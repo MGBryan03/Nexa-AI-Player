@@ -1,0 +1,316 @@
+//! Contratos do Window Manager — Fase 07.
+//!
+//! Todos os contratos usam `snake_case` (mesmo padrão dos contratos de
+//! recursos da Fase 06.2) e são validados no frontend com Zod. Nenhum campo
+//! transporta identificadores opacos sem tipagem: o HWND nativo é exposto
+//! como `u64` (valor bruto) e a identidade da janela é o conjunto
+//! (HWND, PID, início do processo, geração interna) — nunca o título.
+
+use serde::{Deserialize, Serialize};
+
+/// Versão do contrato de janelas (padronizada com a versão do app, 0.7.0).
+pub const WINDOW_CONTRACT_VERSION: &str = "0.7.0";
+
+/// Unidade das coordenadas em cada contrato de geometria.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinateUnit {
+    /// Pixels físicos (escala 100% = 96 DPI).
+    PhysicalPx,
+    /// Pixels lógicos (já divididos pelo fator de escala do monitor).
+    LogicalPx,
+}
+
+/// Sistema de coordenadas das medidas de geometria.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinateSystem {
+    /// Coordenadas globais da área de trabalho virtual (origem no monitor principal).
+    Screen,
+    /// Coordenadas relativas à área cliente da janela.
+    Client,
+}
+
+/// Retângulo com unidade e sistema de coordenadas explícitos (itens 14–15).
+///
+/// `x`/`y` podem ser negativos: monitores à esquerda ou acima do principal
+/// têm origem negativa na área de trabalho virtual (item 16).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub unit: CoordinateUnit,
+    pub coordinate_system: CoordinateSystem,
+}
+
+impl Bounds {
+    pub fn physical_screen(x: i32, y: i32, width: u32, height: u32) -> Self {
+        Self { x, y, width, height, unit: CoordinateUnit::PhysicalPx, coordinate_system: CoordinateSystem::Screen }
+    }
+
+    pub fn physical_client(x: i32, y: i32, width: u32, height: u32) -> Self {
+        Self { x, y, width, height, unit: CoordinateUnit::PhysicalPx, coordinate_system: CoordinateSystem::Client }
+    }
+
+    pub fn right(&self) -> i64 {
+        self.x as i64 + self.width as i64
+    }
+
+    pub fn bottom(&self) -> i64 {
+        self.y as i64 + self.height as i64
+    }
+}
+
+/// Disponibilidade visual da janela (item 11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WindowAvailability {
+    Available,
+    Minimized,
+    Hidden,
+    Cloaked,
+    Unavailable,
+    Lost,
+}
+
+/// Estado da máquina de estados da janela selecionada (item 18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WindowTrackingState {
+    Unselected,
+    Validating,
+    Tracking,
+    Minimized,
+    Hidden,
+    Unavailable,
+    Lost,
+    Error,
+}
+
+/// Identidade de uma janela (item 12).
+///
+/// O Windows reutiliza HWNDs depois que uma janela é destruída, por isso a
+/// identidade inclui PID, instante de criação do processo (FILETIME, em
+/// intervalos de 100 ns desde 1601-01-01; `0` = desconhecido) e uma geração
+/// interna do registro. Título nunca é identidade.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowIdentity {
+    pub hwnd: u64,
+    pub pid: u32,
+    pub process_start_time: u64,
+    pub generation: u32,
+}
+
+impl WindowIdentity {
+    pub fn window_id(&self) -> String {
+        format!("w-{}-{}-{}", self.hwnd, self.pid, self.generation)
+    }
+}
+
+/// Contrato completo de uma janela (item 11).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub window_id: String,
+    pub hwnd: u64,
+    pub pid: u32,
+    pub title: String,
+    pub class_name: String,
+    pub process_name: Option<String>,
+    pub visible: bool,
+    pub minimized: bool,
+    pub maximized: bool,
+    pub focused: bool,
+    pub cloaked: bool,
+    pub window_bounds: Bounds,
+    pub client_bounds: Bounds,
+    pub monitor_id: Option<String>,
+    pub dpi: u32,
+    pub scale_factor: f64,
+    pub last_updated: String,
+    pub availability: WindowAvailability,
+    pub identity: WindowIdentity,
+}
+
+/// Informações de um monitor (item 16).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub monitor_id: String,
+    pub is_primary: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub work_x: i32,
+    pub work_y: i32,
+    pub work_width: u32,
+    pub work_height: u32,
+    pub dpi: u32,
+    pub scale_factor: f64,
+    pub orientation: Option<String>,
+    pub refresh_rate_hz: Option<u32>,
+}
+
+/// Filtro de descoberta (item 13).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WindowFilter {
+    /// Substring (título ou processo), sem diferenciar maiúsculas/minúsculas.
+    pub query: Option<String>,
+    pub monitor_id: Option<String>,
+    /// "all" | "visible" | "minimized" (ausente = "all").
+    pub visibility: Option<String>,
+    /// Incluir janelas ocultas pelo compositor (padrão: excluir).
+    #[serde(default)]
+    pub include_cloaked: bool,
+    /// Incluir janelas sem título (padrão: excluir).
+    #[serde(default)]
+    pub include_untitled: bool,
+}
+
+/// Resposta do inventário de janelas (item 20: `window_list` / `window_refresh`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowListResponse {
+    pub contract_version: String,
+    pub revision: u64,
+    pub timestamp: String,
+    pub windows: Vec<WindowInfo>,
+    pub total: u32,
+    pub truncated: bool,
+}
+
+/// Seleção validada (item 20: `window_select` / `window_get_selected`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowSelection {
+    pub window_id: String,
+    pub state: WindowTrackingState,
+    pub validated_at: String,
+    pub revision: u64,
+}
+
+/// Seleção + dados atuais da janela (item 20: `window_get_selected`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SelectedWindowInfo {
+    pub selection: WindowSelection,
+    pub window: WindowInfo,
+    pub state: WindowTrackingState,
+}
+
+/// Geometria atual de uma janela (item 20: `window_get_geometry`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowGeometryResponse {
+    pub window_id: String,
+    pub window_bounds: Bounds,
+    pub client_bounds: Bounds,
+    pub monitor_id: Option<String>,
+    pub dpi: u32,
+    pub scale_factor: f64,
+}
+
+/// Estado do gerenciador (item 20: `window_get_status`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowManagerStatus {
+    pub contract_version: String,
+    pub state: String,
+    pub revision: u64,
+    pub tracked_window_id: Option<String>,
+    pub inventory_count: u32,
+    pub monitors_count: u32,
+    pub reconciliation_interval_ms: u64,
+    pub optional_discovery_suspended: bool,
+    pub hook_active: bool,
+    pub provider: String,
+    pub last_error: Option<String>,
+}
+
+/// Uma transição da máquina de estados (item 18).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StateTransition {
+    pub from: Option<WindowTrackingState>,
+    pub to: WindowTrackingState,
+    pub reason: String,
+    pub at: String,
+    pub window_id: Option<String>,
+    pub revision: u64,
+}
+
+/// Diagnóstico do gerenciador (item 20: `window_get_diagnostics`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowDiagnostics {
+    pub contract_version: String,
+    pub status: WindowManagerStatus,
+    pub event_history: Vec<StateTransition>,
+    pub recent_errors: Vec<String>,
+    pub resource_profile: String,
+}
+
+/// Nome de evento Tauri emitido pelo Window Manager (item 21).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WindowEventKind {
+    InventoryChanged,
+    SelectionChanged,
+    GeometryChanged,
+    StateChanged,
+    MonitorChanged,
+    TargetLost,
+}
+
+/// Payload de um evento `windows://*` (item 21).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowEventPayload {
+    pub event: WindowEventKind,
+    pub revision: u64,
+    pub window_id: Option<String>,
+    pub state: Option<WindowTrackingState>,
+    pub window: Option<WindowInfo>,
+    pub windows: Option<Vec<WindowInfo>>,
+    pub monitors: Option<Vec<MonitorInfo>>,
+    pub at: String,
+}
+
+/// Formata um `SystemTime` como RFC 3339 (UTC).
+///
+/// Implementação própria (sem dependência de `chrono`): converte dias desde
+/// a época civil com o algoritmo de Howard Hinnant.
+pub fn format_rfc3339(time: std::time::SystemTime) -> String {
+    let secs = time.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let (hh, mm, ss) = (
+        secs_of_day / 3_600,
+        (secs_of_day % 3_600) / 60,
+        secs_of_day % 60,
+    );
+    format!("{year:04}-{month:02}-{day:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_epoch_is_known() {
+        assert_eq!(format_rfc3339(std::time::UNIX_EPOCH), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn window_id_is_not_the_title() {
+        let id = WindowIdentity { hwnd: 1234, pid: 5678, process_start_time: 99, generation: 2 };
+        assert_eq!(id.window_id(), "w-1234-5678-2");
+    }
+}

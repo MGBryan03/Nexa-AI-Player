@@ -1,4 +1,4 @@
-# Nexa AI Player — Backend Local (v0.6.2)
+# Nexa AI Player — Backend Local (v0.7.0)
 
 Núcleo de processamento local em **Python 3.11 + FastAPI + Uvicorn**, projetado para operar exclusivamente na interface local IPv4 (`127.0.0.1:8765`) sob supervisão do runtime desktop Tauri/Rust.
 
@@ -26,9 +26,9 @@ Núcleo de processamento local em **Python 3.11 + FastAPI + Uvicorn**, projetado
    bun run backend:test
    ```
 
-## Contrato de Endpoints (`/api/v1` · Versão `0.6.2`)
+## Contrato de Endpoints (`/api/v1` · Versão `0.7.0`)
 
-- `GET /` *(público local)* — Identidade (`Nexa AI Player Local Backend`), versão (`0.6.2`), `protocol_version` (`0.6.2`) e `instance_id`.
+- `GET /` *(público local)* — Identidade (`Nexa AI Player Local Backend`), versão (`0.7.0`), `protocol_version` (`0.7.0`) e `instance_id`.
 - `GET /api/v1/health` *(requer `X-Nexa-Token`)* — Saúde operacional, PID do processo Python, `instance_id`, `protocol_version`, uptime e estado de telemetria.
 - `GET /api/v1/system/info` *(requer `X-Nexa-Token`)* — Informações reais de SO, CPU, RAM, runtime Python, `instance_id` e status explícito de GPU.
 - `GET /api/v1/system/metrics` *(requer `X-Nexa-Token`)* — Métricas reais de CPU, RAM e disco via cache periódico (`sample_age_seconds`, `stale`).

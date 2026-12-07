@@ -3,9 +3,10 @@ mod backend_bridge;
 use crate::storage::ErrorCode;
 use backend_bridge::{BackendBridge, BackendBridgeSnapshot, BackendLogEntry, ConnectionState};
 mod storage;
+mod windows;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{sync::Mutex, time::Instant};
+use std::{sync::{Arc, Mutex}, time::Instant};
 use tauri::{Manager, State};
 use storage::{DiskStorage, NativeError, NativeResult, WindowPreferences};
 
@@ -179,6 +180,141 @@ fn backend_logs(limit: Option<usize>, bridge: tauri::State<'_, BackendBridge>) -
     bridge.recent_logs(limit.unwrap_or(150))
 }
 
+// ---------------------------------------------------------------------------
+// Fase 07 — Gerenciamento de janelas externas (Windows).
+//
+// Nove comandos tipados, restritos à janela principal (`check_main`) e com
+// validação de parâmetros e respostas. Não existe comando genérico que
+// execute funções arbitrárias da API do Windows.
+// ---------------------------------------------------------------------------
+
+/// Converte um erro controlado do Window Manager em `NativeError`.
+fn window_error(err: crate::windows::window_errors::WindowError) -> NativeError {
+    use crate::windows::window_errors::WindowErrorKind;
+    match err.kind {
+        WindowErrorKind::InvalidArgument
+        | WindowErrorKind::InvalidHwnd
+        | WindowErrorKind::IdentityMismatch
+        | WindowErrorKind::NotFound
+        | WindowErrorKind::NotTracking
+        | WindowErrorKind::AlreadySelected => NativeError::invalid(&err.message),
+        _ => NativeError::io(&err.message),
+    }
+}
+
+#[tauri::command]
+fn window_list(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::windows::WindowManager>>,
+    filter: Option<crate::windows::WindowFilter>,
+) -> NativeResult<crate::windows::WindowListResponse> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.list_windows(filter.unwrap_or_default()).map_err(window_error)
+}
+
+#[tauri::command]
+fn window_select(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::windows::WindowManager>>,
+    window_id: String,
+) -> NativeResult<crate::windows::SelectedWindowInfo> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    if window_id.trim().is_empty() {
+        return Err(NativeError::invalid("Identificador da janela não pode estar vazio."));
+    }
+    manager.select(&window_id).map_err(window_error)
+}
+
+#[tauri::command]
+fn window_deselect(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::windows::WindowManager>>,
+) -> NativeResult<Ack> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.deselect().map_err(window_error)?;
+    Ok(Ack { ok: true })
+}
+
+#[tauri::command]
+fn window_get_selected(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::windows::WindowManager>>,
+) -> NativeResult<Option<crate::windows::SelectedWindowInfo>> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.get_selected().map_err(window_error)
+}
+
+#[tauri::command]
+fn window_refresh(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::windows::WindowManager>>,
+    profile: Option<String>,
+    suspend_optional_discovery: Option<bool>,
+) -> NativeResult<crate::windows::WindowListResponse> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager
+        .refresh(profile.as_deref(), suspend_optional_discovery)
+        .map_err(window_error)
+}
+
+#[tauri::command]
+fn window_get_geometry(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::windows::WindowManager>>,
+    window_id: String,
+) -> NativeResult<crate::windows::WindowGeometryResponse> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    if window_id.trim().is_empty() {
+        return Err(NativeError::invalid("Identificador da janela não pode estar vazio."));
+    }
+    manager.get_geometry(&window_id).map_err(window_error)
+}
+
+#[tauri::command]
+fn window_get_monitors(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::windows::WindowManager>>,
+) -> NativeResult<Vec<crate::windows::MonitorInfo>> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.get_monitors().map_err(window_error)
+}
+
+#[tauri::command]
+fn window_get_status(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::windows::WindowManager>>,
+) -> NativeResult<crate::windows::WindowManagerStatus> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    Ok(manager.status())
+}
+
+#[tauri::command]
+fn window_get_diagnostics(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::windows::WindowManager>>,
+) -> NativeResult<crate::windows::WindowDiagnostics> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    Ok(manager.diagnostics())
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .setup(|app| {
@@ -188,6 +324,13 @@ fn main() {
             disk.read_all().map_err(|e| std::io::Error::other(e.message))?;
             if let Some(window) = app.get_webview_window("main") { restore_geometry(&window,&preferences)?; }
             app.manage(Runtime { disk:Mutex::new(disk),started:Instant::now(),stopping:Mutex::new(false) });
+            // Fase 07 — Window Manager: proprietário das operações nativas
+            // de janelas externas (Windows). Fora do Windows responde com
+            // erro controlado de plataforma sem suporte.
+            let window_manager = Arc::new(crate::windows::WindowManager::new());
+            window_manager.set_app_handle(app.handle().clone());
+            window_manager.start_background_tasks();
+            app.manage(window_manager);
             let bridge = BackendBridge::new();
             let bridge_boot = bridge.clone();
             let app_boot = app.handle().clone();
@@ -197,7 +340,7 @@ fn main() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_post, backend_refresh_hardware, backend_logs])
+        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_post, backend_refresh_hardware, backend_logs, window_list, window_select, window_deselect, window_get_selected, window_refresh, window_get_geometry, window_get_monitors, window_get_status, window_get_diagnostics])
         .on_window_event(|window,event| {
             if window.label() != "main" { return; }
             if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
@@ -214,6 +357,11 @@ fn main() {
                     if let Ok(mut stopping) = runtime.stopping.lock() {
                         if !*stopping {
                             *stopping = true;
+                            // Fase 07 — libera hooks nativos e tarefas do
+                            // Window Manager antes de encerrar o backend.
+                            if let Some(manager) = app.try_state::<Arc<crate::windows::WindowManager>>() {
+                                manager.shutdown();
+                            }
                             if let Some(bridge) = app.try_state::<BackendBridge>() {
                                 tauri::async_runtime::block_on(bridge.stop_managed(None));
                             }

@@ -62,7 +62,7 @@ export function MonitoringPage() {
       : "warning";
 
   const httpLabel = isConnected
-    ? `Conectado · v${backend.snapshot.backendVersion ?? "0.6.2"}${
+    ? `Conectado · v${backend.snapshot.backendVersion ?? "0.7.0"}${
         backend.snapshot.httpLatencyMs !== null ? ` (${backend.snapshot.httpLatencyMs}ms)` : ""
       }`
     : backend.snapshot.state;
