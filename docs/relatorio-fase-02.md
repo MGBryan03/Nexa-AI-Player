@@ -6,7 +6,7 @@
 
 ## Preservação da base
 
-Interface escura/ciano e as oito páginas mantidas. TanStack Start SSR da Lovable preservado. Nenhum componente operacional foi substituído por placeholder. Perfis, agentes em IDLE, emergência, metadados de modelos, cenários, vídeo local, logs e importação/exportação existentes continuam presentes. Os registros agora aguardam confirmação de gravação; no navegador continuam em localStorage, no Tauri usam arquivos próprios do aplicativo.
+Interface escura/ciano e as oito páginas mantidas. TanStack Start SSR preservado. Nenhum componente operacional foi substituído por placeholder. Perfis, agentes em IDLE, emergência, metadados de modelos, cenários, vídeo local, logs e importação/exportação existentes continuam presentes. Os registros agora aguardam confirmação de gravação; no navegador continuam em localStorage, no Tauri usam arquivos próprios do aplicativo.
 
 ## Implementação desktop
 
@@ -46,7 +46,7 @@ Captura, overlay, hardware, Python, visão, simulação, treino e agentes contin
 
 ### Frontend / TypeScript
 
-Compilação e verificação TypeScript pelo mecanismo automático da plataforma, com resultado “build OK” após alterações. Não foi executado manualmente o build do projeto web Lovable.
+Compilação e verificação TypeScript pelo mecanismo automático da plataforma, com resultado “build OK” após alterações. Não foi executado manualmente o build do projeto web.
 
 ### Testes TypeScript
 

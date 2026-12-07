@@ -14,7 +14,7 @@ Consulte https://v2.tauri.app/start/prerequisites/ e https://www.rust-lang.org/t
 ## Clonagem e instalação (PowerShell)
 
 ```powershell
-# Substitua pelo endereço do seu repositório conectado ao Lovable.
+# Substitua pelo endereço do seu repositório.
 git clone <URL_DO_SEU_REPOSITORIO> nexa-ai-player
 Set-Location nexa-ai-player
 bun install
@@ -29,7 +29,7 @@ Antes de compilar, aplique `docs/gitignore-local.txt` ao .gitignore do checkout 
 bun run dev
 ```
 
-Abra o endereço exibido. O ambiente Lovable usa a porta 8080. Nenhuma chamada Tauri ocorre no navegador. Os dados web ficam na origem do navegador.
+Abra o endereço exibido. O servidor de desenvolvimento usa a porta 8080. Nenhuma chamada Tauri ocorre no navegador. Os dados web ficam na origem do navegador.
 
 ## Execução desktop
 
@@ -85,7 +85,7 @@ Verificações manuais no Windows (além do checklist geral):
 - Instalador NSIS: `src-tauri\target\release\bundle\nsis\*.exe`.
 - Interface embutida: `dist-desktop\index.html` e assets locais.
 
-Não há executável ou instalador entregue nesta fase do ambiente Lovable. A assinatura de código não está configurada; Windows pode apresentar aviso de editor desconhecido. Não desative SmartScreen nem outras proteções para testar. Distribuição assinada exige certificado do proprietário.
+Não há executável ou instalador entregue nesta fase. A assinatura de código não está configurada; Windows pode apresentar aviso de editor desconhecido. Não desative SmartScreen nem outras proteções para testar. Distribuição assinada exige certificado do proprietário.
 
 ## Diretórios e dados
 

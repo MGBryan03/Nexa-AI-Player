@@ -6,7 +6,7 @@ Fundação web operacional entregue. A Fase 01.1 prevalece: Tauri 2 substitui El
 
 ## Arquitetura implementada
 
-React 19, TypeScript strict, TanStack Start/Vite (preservados para compatibilidade Lovable), Tailwind v4 com tokens OKLCH, shadcn/ui, Lucide, Zustand e Zod. Regras puras, contratos, armazenamento e UI separados por domínios. Não há Cloud obrigatório, chaves privadas, bibliotecas pesadas de IA ou dependência Electron.
+React 19, TypeScript strict, TanStack Start/Vite (preservados), Tailwind v4 com tokens OKLCH, shadcn/ui, Lucide, Zustand e Zod. Regras puras, contratos, armazenamento e UI separados por domínios. Não há Cloud obrigatório, chaves privadas, bibliotecas pesadas de IA ou dependência Electron.
 
 Domínios em `src`: core, desktop, capture, vision, agents, training, simulation, models, telemetry, settings, shared, services, types, stores; hooks e components existentes preservados. Rotas distintas para os oito módulos. Esqueleto Rust/Tauri em src-tauri. Contratos Python 3.11 e schema SQLite proposto em backend. Diretórios models, datasets, simulation, training, tests, scripts e docs preparados sem artefatos pesados.
 

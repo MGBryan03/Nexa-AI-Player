@@ -2,7 +2,7 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "node:path";
-// Separate browser-only target: never changes the Lovable TanStack Start SSR build.
+// Separate browser-only target: never changes the TanStack Start SSR build.
 export default defineConfig({
   root: path.resolve(import.meta.dirname, "desktop"),
   plugins: [react(), tailwindcss()],
