@@ -122,7 +122,11 @@ def _build_storage_volumes(project_root: Path, media_by_drive: dict[str, str]) -
     volumes: list[StorageVolumeInfo] = []
     project_drive = os.path.splitdrive(str(project_root.resolve()))[0].lower()
     seen_mounts: set[str] = set()
-    for part in psutil.disk_partitions(all=False):
+    try:
+        partitions = psutil.disk_partitions(all=False)
+    except Exception:
+        return []
+    for part in partitions:
         if not part.mountpoint or part.mountpoint in seen_mounts:
             continue
         if "cdrom" in part.opts.lower():

@@ -131,7 +131,7 @@ def test_heartbeat_endpoint_and_ws_json_ping_pong(auth_headers):
         assert hb.status_code == 200
         hb_data = hb.json()
         assert hb_data["status"] == "alive"
-        assert hb_data["protocol_version"] == "0.5.2"
+        assert hb_data["protocol_version"] == "0.5.3"
         assert hb_data["instance_id"] == hardware_monitor.instance_id
 
         with client.websocket_connect("/api/v1/ws/telemetry", headers=auth_headers) as ws:

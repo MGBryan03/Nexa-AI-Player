@@ -46,7 +46,7 @@ def test_hardware_info_capabilities_metrics_gpus_diagnostics() -> None:
         assert info["ram_total_bytes"] > 0
         assert info["profile"]["advisory_only"] is True
         assert info["profile"]["tier"] in {t.value for t in HardwareProfileTier}
-        assert len(info["storage_volumes"]) >= 1
+        assert isinstance(info["storage_volumes"], list)
 
         r_caps = client.get("/api/v1/hardware/capabilities", headers=auth_headers)
         assert r_caps.status_code == 200
@@ -225,3 +225,54 @@ def test_hardware_profile_tier_classification() -> None:
     minimal_prof = classify_hardware_profile(4 * 1024**3, [])
     assert minimal_prof.tier == HardwareProfileTier.MINIMAL
 
+
+
+def test_storage_volumes_enumeration_scenarios(monkeypatch) -> None:
+    import app.services.hardware.discovery_engine as de
+    from app.services.hardware.discovery_engine import HardwareDiscoveryEngine
+    from app.services.hardware.registry import HardwareCapabilityRegistry
+
+    # Cenario 1: Armazenamento disponivel -> inventario preenchido corretamente
+    monkeypatch.setattr(
+        de.psutil,
+        "disk_partitions",
+        lambda all=False: [
+            SimpleNamespace(device="C:\\", mountpoint="C:\\", fstype="NTFS", opts="rw,fixed"),
+        ],
+    )
+    monkeypatch.setattr(
+        de.psutil,
+        "disk_usage",
+        lambda mount: SimpleNamespace(total=512 * 1024**3, used=200 * 1024**3, free=312 * 1024**3, percent=39.1),
+    )
+    reg_ok = HardwareCapabilityRegistry()
+    eng_ok = HardwareDiscoveryEngine(reg_ok, NvidiaNVMLProvider())
+    info_ok = eng_ok.discover()
+    assert len(info_ok.storage_volumes) == 1
+    assert info_ok.storage_volumes[0].mountpoint == "C:\\"
+    assert info_ok.storage_volumes[0].total_bytes == 512 * 1024**3
+    caps_ok = {c.capability_id: c for c in reg_ok.snapshot().capabilities}
+    assert caps_ok["storage.volumes"].state == CapabilityState.AVAILABLE
+
+    # Cenario 2: Nenhum volume enumerado -> lista vazia aceita
+    monkeypatch.setattr(de.psutil, "disk_partitions", lambda all=False: [])
+    reg_empty = HardwareCapabilityRegistry()
+    eng_empty = HardwareDiscoveryEngine(reg_empty, NvidiaNVMLProvider())
+    info_empty = eng_empty.discover()
+    assert info_empty.storage_volumes == []
+    caps_empty = {c.capability_id: c for c in reg_empty.snapshot().capabilities}
+    assert caps_empty["storage.volumes"].state == CapabilityState.UNAVAILABLE
+    assert "0 volume" in (caps_empty["storage.volumes"].reason or "")
+
+    # Cenario 3: Falha do provedor -> diagnostico de indisponibilidade sem crash
+    def _broken_partitions(all=False):
+        raise OSError("Falha simulada no provedor de volumes")
+
+    monkeypatch.setattr(de.psutil, "disk_partitions", _broken_partitions)
+    reg_err = HardwareCapabilityRegistry()
+    eng_err = HardwareDiscoveryEngine(reg_err, NvidiaNVMLProvider())
+    info_err = eng_err.discover()
+    assert info_err.storage_volumes == []
+    caps_err = {c.capability_id: c for c in reg_err.snapshot().capabilities}
+    assert caps_err["storage.volumes"].state == CapabilityState.UNAVAILABLE
+    assert caps_err["storage.volumes"].reason is not None

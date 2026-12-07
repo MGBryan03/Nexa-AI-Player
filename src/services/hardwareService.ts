@@ -1,4 +1,4 @@
-﻿import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { isTauriRuntime } from "@/shared/backendBridge";
 import {
   HardwareCapabilitiesResponse,
@@ -22,5 +22,11 @@ export const hardwareService = {
   },
   getCapabilities(): Promise<HardwareCapabilitiesResponse> {
     return fetchHardwareEndpoint<HardwareCapabilitiesResponse>("/api/v1/hardware/capabilities");
+  },
+  async refreshInventory(): Promise<HardwareInfoResponse> {
+    if (!isTauriRuntime()) {
+      throw new Error("Telemetria nativa de hardware disponivel apenas no runtime desktop Tauri.");
+    }
+    return await invoke<HardwareInfoResponse>("backend_refresh_hardware");
   },
 };

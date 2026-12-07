@@ -1,4 +1,4 @@
-﻿import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { hardwareService } from "@/services/hardwareService";
 import {
   HardwareCapabilitiesResponse,
@@ -31,15 +31,22 @@ export function useHardwareTelemetry(enabled = true, pollIntervalMs = 2000) {
   const reloadAll = useCallback(async () => {
     try {
       setRefreshing(true);
-      await Promise.all([loadStatic(), loadDynamic()]);
+      const refreshedInfo = await hardwareService.refreshInventory();
+      setInfo(refreshedInfo);
+      const [capsData, metricsData] = await Promise.all([
+        hardwareService.getCapabilities(),
+        hardwareService.getMetrics(),
+      ]);
+      setCapabilities(capsData);
+      setMetrics(metricsData);
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Falha ao consultar hardware local.");
+      setError(err instanceof Error ? err.message : "Falha ao atualizar inventario de hardware local.");
     } finally {
       setRefreshing(false);
       setLoading(false);
     }
-  }, [loadDynamic, loadStatic]);
+  }, []);
 
   useEffect(() => {
     if (!enabled) return;

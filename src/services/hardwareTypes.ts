@@ -87,6 +87,25 @@ export interface CUDACapabilitiesInfo {
   validation_note: string;
 }
 
+export interface StorageVolumeInfo {
+  volume_id?: string;
+  mount_point?: string;
+  device?: string;
+  filesystem?: string;
+  media_type?: string;
+  total_gb: number;
+  used_gb?: number;
+  free_gb?: number;
+  usage_percent?: number;
+  state?: CapabilityState;
+}
+
+export interface StorageMetricsSummary {
+  state?: CapabilityState;
+  volumes?: StorageVolumeInfo[];
+  read_bytes_per_sec?: number | null;
+  write_bytes_per_sec?: number | null;
+}
 export interface HardwareInfoResponse {
   contract_version: string;
   revision: number;
@@ -104,6 +123,7 @@ export interface HardwareInfoResponse {
   gpus: GPUAdapterInfo[];
   primary_gpu_id: string | null;
   ram_total_mb: number;
+  storage_volumes?: StorageVolumeInfo[];
   cuda: CUDACapabilitiesInfo;
   profile: HardwareProfileAssessment;
 }
@@ -134,6 +154,7 @@ export interface HardwareMetricsResponse {
       nexa_aggregate_rss_mb: number;
     };
   };
+  storage?: StorageMetricsSummary;
   thermal: {
     is_stale: boolean;
     throttling_detected: boolean | null;

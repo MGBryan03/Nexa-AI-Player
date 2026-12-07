@@ -69,6 +69,7 @@ export const TelemetryPacketSchema = z.object({
     stale: z.boolean(),
   }).passthrough(),
   metrics: HardwareMetricsSnapshotSchema.nullable(),
+  hardware: z.record(z.string(), z.unknown()).nullable().optional(),
 });
 
 export type TelemetryPacket = z.infer<typeof TelemetryPacketSchema>;

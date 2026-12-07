@@ -29,8 +29,8 @@ use tokio_tungstenite::{
 
 pub const BACKEND_HOST: &str = "127.0.0.1";
 pub const BACKEND_PORT: u16 = 8765;
-pub const EXPECTED_BACKEND_VERSION: &str = "0.5.2";
-pub const EXPECTED_PROTOCOL_VERSION: &str = "0.5.2";
+pub const EXPECTED_BACKEND_VERSION: &str = "0.5.3";
+pub const EXPECTED_PROTOCOL_VERSION: &str = "0.5.3";
 pub const MAX_LOG_ENTRIES: usize = 500;
 pub const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 
@@ -289,6 +289,8 @@ pub struct TelemetryPacket {
     pub protocol_version: String,
     pub metrics: HardwareMetrics,
     pub services: Value,
+    #[serde(default)]
+    pub hardware: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -347,6 +349,29 @@ pub fn parse_and_validate_telemetry_packet(
                 "PID divergente no stream: esperado {}, recebido {}",
                 pid, packet.pid
             ));
+        }
+    }
+    if let Some(ref hw) = packet.hardware {
+        let obj = hw.as_object().ok_or_else(|| {
+            "Contrato TelemetryPacket invalido: campo 'hardware' deve ser um objeto JSON.".to_string()
+        })?;
+        for required_key in [
+            "contract_version",
+            "sample_sequence",
+            "cpu",
+            "gpus",
+            "ram",
+            "storage",
+            "thermal",
+            "power",
+            "profile",
+        ] {
+            if !obj.contains_key(required_key) {
+                return Err(format!(
+                    "Contrato TelemetryPacket invalido: campo obrigatorio 'hardware.{}' ausente.",
+                    required_key
+                ));
+            }
         }
     }
     Ok(packet)
@@ -1726,6 +1751,65 @@ impl BackendBridge {
             action_hint: "Reporte esta falha interna.".into(),
         })
     }
+
+    pub async fn refresh_hardware_inventory(&self) -> Result<HardwareInfoResponse, BackendDiagnosticIssue> {
+        let token = {
+            let guard = self.inner.lock().unwrap();
+            guard
+                .active_session
+                .as_ref()
+                .map(|s| s.token.clone())
+                .ok_or_else(|| BackendDiagnosticIssue {
+                    code: "NOT_CONNECTED".into(),
+                    severity: "warning".into(),
+                    title: "Backend nao esta conectado".into(),
+                    detail: "Inicie o backend local antes de atualizar o inventario de hardware.".into(),
+                    action_hint: "Clique em Iniciar Backend na barra superior.".into(),
+                })?
+        };
+
+        let url = format!("http://{}:{}/api/v1/hardware/refresh", BACKEND_HOST, self.port);
+        let resp = timeout(
+            Duration::from_secs(10),
+            self.http
+                .post(&url)
+                .header("X-Nexa-Token", &token)
+                .send(),
+        )
+        .await
+        .map_err(|_| BackendDiagnosticIssue {
+            code: "HTTP_TIMEOUT".into(),
+            severity: "error".into(),
+            title: "Tempo esgotado na atualizacao de hardware".into(),
+            detail: "POST /api/v1/hardware/refresh excedeu o limite de 10 segundos.".into(),
+            action_hint: "Verifique a responsividade do backend Python na Central de Diagnostico.".into(),
+        })?
+        .map_err(|e| BackendDiagnosticIssue {
+            code: "HTTP_UNREACHABLE".into(),
+            severity: "error".into(),
+            title: "Falha de comunicacao HTTP local".into(),
+            detail: format!("Erro ao acionar /api/v1/hardware/refresh: {}", e),
+            action_hint: "Verifique o status do backend Python na Central de Diagnostico.".into(),
+        })?;
+
+        if !resp.status().is_success() {
+            return Err(BackendDiagnosticIssue {
+                code: format!("HTTP_{}", resp.status().as_u16()),
+                severity: "error".into(),
+                title: "Atualizacao de hardware rejeitada".into(),
+                detail: format!("POST /api/v1/hardware/refresh respondeu HTTP {}.", resp.status()),
+                action_hint: "Inspecione os logs do backend para mais detalhes.".into(),
+            });
+        }
+
+        resp.json::<HardwareInfoResponse>().await.map_err(|e| BackendDiagnosticIssue {
+            code: "INVALID_CONTRACT".into(),
+            severity: "error".into(),
+            title: "Contrato HardwareInfoResponse invalido".into(),
+            detail: format!("Payload incompativel em /api/v1/hardware/refresh: {}", e),
+            action_hint: "Verifique a compatibilidade de versao do backend.".into(),
+        })
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -1747,7 +1831,7 @@ mod tests {
 
     #[test]
     fn test_backend_version_validation() {
-        assert!(validate_backend_version("0.5.2").is_ok());
+        assert!(validate_backend_version("0.5.3").is_ok());
         let err = validate_backend_version("0.1.0").unwrap_err();
         assert_eq!(err.code, "VERSION_MISMATCH");
         assert!(err.is_permanent());
@@ -1761,7 +1845,7 @@ mod tests {
             "sequence": 7,
             "instance_id": "inst-abc",
             "pid": 1234,
-            "protocol_version": "0.5.2",
+            "protocol_version": "0.5.3",
             "metrics": {
                 "timestamp": "2026-01-01T00:00:00Z",
                 "cache": {},
@@ -1784,7 +1868,7 @@ mod tests {
             "status": "ok",
             "id": "hb-1-1",
             "instance_id": "inst-abc",
-            "protocol_version": "0.5.2",
+            "protocol_version": "0.5.3",
             "pid": 1234,
             "timestamp": "2026-01-01T00:00:00Z"
         })
@@ -1803,7 +1887,7 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = [0u8; 512];
                 let _ = stream.read(&mut buf).await;
-                let body = r#"{"name":"nexa-backend","version":"0.5.2","environment":"dev"}"#;
+                let body = r#"{"name":"nexa-backend","version":"0.5.3","environment":"dev"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -1875,5 +1959,162 @@ mod tests {
 
         let _ = server_task.await;
     }
-}
 
+    #[test]
+    fn test_ws_telemetry_packet_with_hardware_payload_and_invalid_rejection() {
+        let valid_with_hw = serde_json::json!({
+            "type": "telemetry",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "sequence": 12,
+            "instance_id": "inst-hw-1",
+            "pid": 4321,
+            "protocol_version": "0.5.3",
+            "metrics": {
+                "timestamp": "2026-01-01T00:00:00Z",
+                "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {}
+            },
+            "services": {},
+            "hardware": {
+                "contract_version": "hardware.v1",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "sample_sequence": 12,
+                "sample_age_seconds": 0.05,
+                "is_stale": false,
+                "cpu": { "utilization_percent": 22.5 },
+                "gpus": [{ "gpu_id": "gpu-0", "name": "NVIDIA RTX 4070" }],
+                "primary_gpu_id": "gpu-0",
+                "ram": { "used_percent": 41.2 },
+                "storage": { "volumes": [] },
+                "thermal": { "zones": [] },
+                "power": { "adapters": [] },
+                "profile": {
+                    "tier": "high_gpu",
+                    "ram_total_gb": 32.0,
+                    "dedicated_vram_gb": 12.0,
+                    "primary_gpu_name": "NVIDIA RTX 4070",
+                    "bottlenecks": [],
+                    "guidance": "Configuracao adequada.",
+                    "advisory_only": true
+                }
+            }
+        })
+        .to_string();
+
+        let parsed = parse_and_validate_telemetry_packet(&valid_with_hw, "inst-hw-1", Some(4321))
+            .expect("Pacote com hardware valido deve ser aceito");
+        let hw_val = parsed.hardware.expect("Campo hardware deve ser preservado");
+        assert_eq!(hw_val["primary_gpu_id"], "gpu-0");
+        assert_eq!(hw_val["profile"]["tier"], "high_gpu");
+
+        let ipc_val: Value = serde_json::from_str(&valid_with_hw).unwrap();
+        assert_eq!(ipc_val["hardware"]["sample_sequence"], 12);
+
+        let invalid_hw_type = serde_json::json!({
+            "type": "telemetry",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "sequence": 13,
+            "instance_id": "inst-hw-1",
+            "pid": 4321,
+            "protocol_version": "0.5.3",
+            "metrics": {
+                "timestamp": "2026-01-01T00:00:00Z",
+                "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {}
+            },
+            "services": {},
+            "hardware": "invalid-string"
+        })
+        .to_string();
+        assert!(parse_and_validate_telemetry_packet(&invalid_hw_type, "inst-hw-1", Some(4321)).is_err());
+
+        let incomplete_hw = serde_json::json!({
+            "type": "telemetry",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "sequence": 14,
+            "instance_id": "inst-hw-1",
+            "pid": 4321,
+            "protocol_version": "0.5.3",
+            "metrics": {
+                "timestamp": "2026-01-01T00:00:00Z",
+                "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {}
+            },
+            "services": {},
+            "hardware": { "contract_version": "hardware.v1" }
+        })
+        .to_string();
+        assert!(parse_and_validate_telemetry_packet(&incomplete_hw, "inst-hw-1", Some(4321)).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_authenticated_hardware_refresh_ipc_operation() {
+        let listener = TokioTcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let bridge_disconnected = BackendBridge::with_port_and_timing(port, BridgeTimingConfig::default());
+        let err_unauth = bridge_disconnected.refresh_hardware_inventory().await.unwrap_err();
+        assert_eq!(err_unauth.code, "NOT_CONNECTED");
+
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                let is_post_refresh = req_str.starts_with("POST /api/v1/hardware/refresh ");
+                let has_token = req_str.to_ascii_lowercase().contains("x-nexa-token: tok-refresh-123");
+
+                let (status_line, body) = if is_post_refresh && has_token {
+                    (
+                        "HTTP/1.1 200 OK",
+                        serde_json::json!({
+                            "contract_version": "hardware.v1",
+                            "discovered_at": "2026-01-01T00:00:00Z",
+                            "discovery_duration_ms": 14.2,
+                            "cpu": { "physical_cores": 8, "logical_threads": 16 },
+                            "gpus": [],
+                            "primary_gpu_id": null,
+                            "ram_total_bytes": 17179869184_u64,
+                            "ram_total_mb": 16384.0,
+                            "storage_volumes": [],
+                            "cuda": { "available": false },
+                            "profile": {
+                                "tier": "cpu_only",
+                                "ram_total_gb": 16.0,
+                                "dedicated_vram_gb": null,
+                                "primary_gpu_name": null,
+                                "bottlenecks": [],
+                                "guidance": "Execucao local em CPU.",
+                                "advisory_only": true
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("HTTP/1.1 401 Unauthorized", r#"{"detail":"Unauthorized"}"#.to_string())
+                };
+
+                let resp = format!(
+                    "{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status_line,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let bridge = BackendBridge::with_port_and_timing(port, BridgeTimingConfig::default());
+        {
+            let mut guard = bridge.inner.lock().unwrap();
+            guard.active_session = Some(SessionContext::new(1, "tok-refresh-123".into()));
+        }
+
+        let refreshed = bridge
+            .refresh_hardware_inventory()
+            .await
+            .expect("Refresh autenticado deve retornar HardwareInfoResponse valido");
+        assert_eq!(refreshed.contract_version, "hardware.v1");
+        assert_eq!(refreshed.profile.tier, "cpu_only");
+        assert_eq!(refreshed.ram_total_mb, 16384.0);
+
+        let _ = server_task.await;
+    }
+}

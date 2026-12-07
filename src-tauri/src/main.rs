@@ -159,6 +159,15 @@ async fn backend_fetch(endpoint: String, bridge: tauri::State<'_, BackendBridge>
 }
 
 #[tauri::command]
+async fn backend_refresh_hardware(bridge: tauri::State<'_, BackendBridge>) -> Result<serde_json::Value, NativeError> {
+    let info = bridge.refresh_hardware_inventory().await.map_err(|issue| NativeError {
+        code: ErrorCode::Io,
+        message: format!("[{}] {}: {}", issue.code, issue.title, issue.detail),
+    })?;
+    serde_json::to_value(info).map_err(|e| NativeError::io(&format!("Falha ao serializar inventario de hardware: {e}")))
+}
+
+#[tauri::command]
 fn backend_logs(limit: Option<usize>, bridge: tauri::State<'_, BackendBridge>) -> Vec<BackendLogEntry> {
     bridge.recent_logs(limit.unwrap_or(150))
 }
@@ -181,7 +190,7 @@ fn main() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_logs])
+        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_refresh_hardware, backend_logs])
         .on_window_event(|window,event| {
             if window.label() != "main" { return; }
             if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
