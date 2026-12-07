@@ -32,7 +32,11 @@ from app.schemas.resources import (
     TaskPriority,
 )
 from app.services.resources.resource_manager import ResourceManagementEngine
-from app.services.resources.workload_scheduler import BackpressureRejectedError, WorkloadScheduler
+from app.services.resources.workload_scheduler import (
+    BackpressureRejectedError,
+    InvalidTaskEstimateError,
+    WorkloadScheduler,
+)
 
 
 @pytest.fixture
@@ -311,7 +315,7 @@ async def test_resources_api_endpoints_contract() -> None:
             r_status = await client.get("/api/v1/resources/status")
             assert r_status.status_code == 200
             body = r_status.json()
-            assert body["contract_version"] == "0.6.1"
+            assert body["contract_version"] == "0.6.2"
             assert "effective_profile" in body
 
             r_budget = await client.get("/api/v1/resources/budget")
@@ -353,3 +357,316 @@ async def test_resources_api_endpoints_contract() -> None:
     finally:
         await resource_manager.stop()
         resource_manager._metrics_provider = orig_provider
+
+
+# ---------------------------------------------------------------------------
+# Fase 06.2 — garantias operacionais do Workload Scheduler (item 9/10)
+# ---------------------------------------------------------------------------
+
+async def _never() -> str:
+    await asyncio.sleep(3600)
+    return "never"
+
+
+@pytest.mark.anyio
+async def test_scheduler_p0_saturation_limit_respected() -> None:
+    sched = WorkloadScheduler(max_queue_size=16, max_concurrency=1, max_p0_concurrency=1)
+    gate = asyncio.Event()
+
+    async def blocking_p0() -> str:
+        await gate.wait()
+        return "p0-block"
+
+    _, f0 = sched.submit("p0-block", blocking_p0, priority=TaskPriority.P0)
+    sched.submit("p0-1", lambda: _never(), priority=TaskPriority.P0)
+    sched.submit("p0-2", lambda: _never(), priority=TaskPriority.P0)
+    assert sched.snapshot().queue_by_priority["P0"] == 2
+    with pytest.raises(BackpressureRejectedError):
+        sched.submit("p0-3", lambda: _never(), priority=TaskPriority.P0)
+    gate.set()
+    await f0
+    await sched.shutdown()
+
+
+@pytest.mark.anyio
+async def test_scheduler_insufficient_ram_rejects_task() -> None:
+    sched = WorkloadScheduler(max_queue_size=16, max_concurrency=1)
+    sched.update_budget_limits(available_ram_budget_mb=100.0, available_vram_budget_mb=None)
+    with pytest.raises(BackpressureRejectedError):
+        sched.submit("heavy", lambda: _never(), priority=TaskPriority.P2, estimated_ram_mb=500.0)
+    assert sched.snapshot().admission_denied_tasks == 1
+    assert sched.snapshot().reserved_ram_mb == 0.0
+    await sched.shutdown()
+
+
+@pytest.mark.anyio
+async def test_scheduler_unknown_ram_conservative_policy() -> None:
+    sched = WorkloadScheduler(max_queue_size=16, max_concurrency=1)
+    # Sem orçamento conhecido: carga pesada rejeitada, carga leve admitida.
+    with pytest.raises(BackpressureRejectedError):
+        sched.submit("heavy", lambda: _never(), priority=TaskPriority.P2, estimated_ram_mb=512.0)
+    _, fut = sched.submit("light", lambda: _never(), priority=TaskPriority.P2, estimated_ram_mb=100.0)
+    assert sched.snapshot().reserved_ram_mb == 100.0
+    await sched.shutdown()
+    assert fut.cancelled()
+
+
+@pytest.mark.anyio
+async def test_scheduler_unknown_vram_rejects_gpu_load() -> None:
+    sched = WorkloadScheduler(max_queue_size=16, max_concurrency=1)
+    sched.update_budget_limits(available_ram_budget_mb=4096.0, available_vram_budget_mb=None)
+    with pytest.raises(BackpressureRejectedError):
+        sched.submit("gpu", lambda: _never(), priority=TaskPriority.P2, estimated_vram_mb=512.0)
+    assert sched.snapshot().admission_denied_tasks == 1
+    await sched.shutdown()
+
+
+@pytest.mark.anyio
+async def test_scheduler_simultaneous_reservations_no_overcommit() -> None:
+    sched = WorkloadScheduler(max_queue_size=16, max_concurrency=1)
+    sched.update_budget_limits(available_ram_budget_mb=300.0, available_vram_budget_mb=None)
+    gate = asyncio.Event()
+
+    async def blocker() -> str:
+        await gate.wait()
+        return "block"
+
+    _, f_block = sched.submit("block", blocker, priority=TaskPriority.P2, estimated_ram_mb=200.0)
+    # Segunda reserva de 200 MB não cabe nos 100 MB livres restantes.
+    with pytest.raises(BackpressureRejectedError):
+        sched.submit("second", lambda: _never(), priority=TaskPriority.P2, estimated_ram_mb=200.0)
+    assert sched.snapshot().reserved_ram_mb == 200.0
+    gate.set()
+    await f_block
+    assert sched.snapshot().reserved_ram_mb == 0.0
+    await sched.shutdown()
+
+
+@pytest.mark.anyio
+async def test_scheduler_cancel_releases_reservation() -> None:
+    sched = WorkloadScheduler(max_queue_size=16, max_concurrency=1)
+    gate = asyncio.Event()
+
+    async def blocker() -> str:
+        await gate.wait()
+        return "block"
+
+    _, f_block = sched.submit("block", blocker, priority=TaskPriority.P2, estimated_ram_mb=100.0)
+    id_q, f_q = sched.submit("queued", lambda: _never(), priority=TaskPriority.P2, estimated_ram_mb=150.0)
+    assert sched.snapshot().reserved_ram_mb == 250.0
+    assert sched.cancel(id_q) is True
+    assert sched.snapshot().reserved_ram_mb == 100.0
+    assert f_q.cancelled()
+    gate.set()
+    await f_block
+    await sched.shutdown()
+
+
+@pytest.mark.anyio
+async def test_scheduler_timeout_releases_reservation() -> None:
+    sched = WorkloadScheduler(max_queue_size=16, max_concurrency=1)
+    sched.update_budget_limits(available_ram_budget_mb=4096.0, available_vram_budget_mb=None)
+
+    async def slow() -> str:
+        await asyncio.sleep(5)
+        return "slow"
+
+    _, fut = sched.submit("slow", slow, priority=TaskPriority.P2, timeout_seconds=0.05, estimated_ram_mb=120.0)
+    assert sched.snapshot().reserved_ram_mb == 120.0
+    with pytest.raises(TimeoutError):
+        await fut
+    assert sched.snapshot().reserved_ram_mb == 0.0
+    assert sched.snapshot().timed_out_tasks == 1
+    await sched.shutdown()
+
+
+@pytest.mark.anyio
+async def test_scheduler_failure_releases_reservation() -> None:
+    sched = WorkloadScheduler(max_queue_size=16, max_concurrency=1)
+
+    async def boom() -> str:
+        raise RuntimeError("falha sintética")
+
+    _, fut = sched.submit("boom", boom, priority=TaskPriority.P2, estimated_ram_mb=80.0)
+    with pytest.raises(RuntimeError, match="falha sintética"):
+        await fut
+    assert sched.snapshot().reserved_ram_mb == 0.0
+    await sched.shutdown()
+
+
+@pytest.mark.anyio
+async def test_scheduler_pause_cancels_optional_once() -> None:
+    sched = WorkloadScheduler(max_queue_size=16, max_concurrency=1)
+    gate = asyncio.Event()
+
+    async def optional_job() -> str:
+        await gate.wait()
+        return "opt"
+
+    id_opt, f_opt = sched.submit("opt", optional_job, priority=TaskPriority.P3)
+    await asyncio.sleep(0)
+    assert sched.cancel(id_opt) is True
+    assert sched.snapshot().cancelled_tasks == 1
+    # Segunda tentativa de cancelamento (via pausa) não conta de novo.
+    sched.set_accepting_optional(False)
+    assert sched.snapshot().cancelled_tasks == 1
+    gate.set()
+    await sched.shutdown()
+
+
+@pytest.mark.anyio
+async def test_scheduler_init_during_execution_rejected_and_restart_works() -> None:
+    sched = WorkloadScheduler(max_queue_size=16, max_concurrency=1)
+    gate = asyncio.Event()
+
+    async def blocker() -> str:
+        await gate.wait()
+        return "block"
+
+    _, f_block = sched.submit("block", blocker, priority=TaskPriority.P2)
+    await asyncio.sleep(0)
+    with pytest.raises(RuntimeError):
+        sched.initialize()
+    gate.set()
+    await f_block
+    await sched.shutdown()
+    assert sched.snapshot().lifecycle_state.value == "STOPPED"
+    # Novo ciclo funcional após encerramento efetivo.
+    sched.initialize()
+    _, fut = sched.submit("after", lambda: _never(), priority=TaskPriority.P2)
+    assert sched.snapshot().lifecycle_state.value == "RUNNING"
+    await sched.shutdown()
+    assert fut.cancelled()
+
+
+@pytest.mark.anyio
+async def test_scheduler_shutdown_idempotent() -> None:
+    sched = WorkloadScheduler(max_queue_size=16, max_concurrency=1)
+    await sched.shutdown()
+    await sched.shutdown()
+    assert sched.snapshot().lifecycle_state.value == "STOPPED"
+    with pytest.raises(BackpressureRejectedError):
+        sched.submit("x", lambda: _never(), priority=TaskPriority.P2)
+
+
+@pytest.mark.anyio
+async def test_scheduler_p4_starvation_progress_under_admissible_load() -> None:
+    clock = FakeClock(100.0)
+    sched = WorkloadScheduler(max_queue_size=16, max_concurrency=1, aging_threshold_seconds=0.25, clock=clock)
+    gate = asyncio.Event()
+    order: list[str] = []
+
+    async def blocker() -> str:
+        await gate.wait()
+        order.append("blocker")
+        return "block"
+
+    async def named(label: str) -> str:
+        order.append(label)
+        return label
+
+    _, f_block = sched.submit("block", blocker, priority=TaskPriority.P2)
+    _, f_p3a = sched.submit("p3a", lambda: named("P3a"), priority=TaskPriority.P3)
+    _, f_p3b = sched.submit("p3b", lambda: named("P3b"), priority=TaskPriority.P3)
+    _, f_p4 = sched.submit("p4", lambda: named("P4"), priority=TaskPriority.P4)
+    clock.advance(1.0)
+    gate.set()
+    await asyncio.gather(f_block, f_p3a, f_p3b, f_p4)
+    assert order == ["blocker", "P4", "P3a", "P3b"]
+    await sched.shutdown()
+
+
+@pytest.mark.anyio
+async def test_scheduler_invalid_estimates_structured_rejection() -> None:
+    sched = WorkloadScheduler(max_queue_size=16, max_concurrency=1)
+    for bad in (-10.0, float("nan"), float("inf")):
+        with pytest.raises(InvalidTaskEstimateError):
+            sched.submit("bad", lambda: _never(), priority=TaskPriority.P2, estimated_ram_mb=bad)
+        with pytest.raises(InvalidTaskEstimateError):
+            sched.submit("bad", lambda: _never(), priority=TaskPriority.P2, estimated_vram_mb=bad)
+    assert sched.snapshot().queued_tasks == 0
+    assert sched.snapshot().reserved_ram_mb == 0.0
+    with pytest.raises(ValueError):
+        sched.update_budget_limits(available_ram_budget_mb=-5.0, available_vram_budget_mb=None)
+    await sched.shutdown()
+
+
+@pytest.mark.anyio
+async def test_scheduler_budget_reduction_reevaluates_queue() -> None:
+    sched = WorkloadScheduler(max_queue_size=16, max_concurrency=1)
+    sched.update_budget_limits(available_ram_budget_mb=4096.0, available_vram_budget_mb=None)
+    gate = asyncio.Event()
+
+    async def blocker() -> str:
+        await gate.wait()
+        return "block"
+
+    _, f_block = sched.submit("block", blocker, priority=TaskPriority.P2, estimated_ram_mb=100.0)
+    _, f_q = sched.submit("queued", lambda: _never(), priority=TaskPriority.P2, estimated_ram_mb=300.0)
+    assert sched.snapshot().queued_tasks == 1
+    # Orçamento cai para 150 MB: a tarefa enfileirada de 300 MB não cabe mais.
+    sched.update_budget_limits(available_ram_budget_mb=150.0, available_vram_budget_mb=None)
+    assert sched.snapshot().queued_tasks == 0
+    assert f_q.cancelled()
+    assert sched.snapshot().reserved_ram_mb == 100.0
+    gate.set()
+    await f_block
+    await sched.shutdown()
+
+
+@pytest.mark.anyio
+async def test_manual_profile_under_emergency_is_restricted() -> None:
+    clock = FakeClock(100.0)
+    provider = StubMetricsProvider(
+        info=make_hw_info(tier=HardwareProfileTier.HIGH, cores=8, nvml=True),
+        metrics=make_metrics(cpu_pct=40.0, ram_avail_mb=700.0),
+    )
+    engine = ResourceManagementEngine(clock=clock, metrics_provider=provider)
+    await engine.start()
+    try:
+        st_crit = await engine.get_status()
+        assert st_crit.operational_state == ResourceOperationalState.CRITICAL
+        st_manual = await engine.select_profile(
+            ProfileSelectRequest(mode=ProfileSelectionMode.MANUAL, profile=OperationalProfileId.HIGH)
+        )
+        assert st_manual.effective_profile == OperationalProfileId.MINIMAL
+        decisions = await engine.get_decisions(limit=10)
+        assert any(d.outcome.value == "rejected" for d in decisions.decisions)
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.anyio
+async def test_resource_stream_summary_contract_rejects_invalid_payload() -> None:
+    from pydantic import ValidationError
+    from app.schemas.resources import ResourceStreamSummary
+
+    with pytest.raises(ValidationError):
+        ResourceStreamSummary.model_validate({"contract_version": "0.6.2"})
+    with pytest.raises(ValidationError):
+        ResourceStreamSummary.model_validate(
+            {
+                "contract_version": "0.6.2",
+                "operational_state": "ESTADO_INEXISTENTE",
+                "selection_mode": "Automatic",
+                "hardware_tier": "Balanced",
+                "requested_profile": "Balanced",
+                "effective_profile": "Balanced",
+                "target_fps": 30,
+                "processing_resolution": "720p",
+                "allowed_workers": 2,
+                "optional_workloads_paused": False,
+                "cpu_moving_average_percent": 10.0,
+                "cpu_pressure": "Normal",
+                "ram_available_mb": 8000.0,
+                "nexa_ram_budget_mb": 4000.0,
+                "ram_pressure": "low",
+                "vram_available": True,
+                "nexa_vram_budget_mb": 4000.0,
+                "vram_pressure": "Normal",
+                "thermal_state": "Normal",
+                "power_mode": "ac_full",
+                "restriction_reasons": [],
+                "recent_decisions": [],
+            }
+        )

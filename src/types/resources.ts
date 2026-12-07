@@ -1,22 +1,16 @@
 export type ResourceOperationalState =
-  | 'INITIALIZING'
-  | 'NORMAL'
-  | 'CONSTRAINED'
-  | 'DEGRADED'
-  | 'CRITICAL'
-  | 'RECOVERING'
-  | 'PAUSED'
-  | 'ERROR';
+  | "INITIALIZING"
+  | "NORMAL"
+  | "CONSTRAINED"
+  | "DEGRADED"
+  | "CRITICAL"
+  | "RECOVERING"
+  | "PAUSED"
+  | "ERROR";
 
-export type OperationalProfileId =
-  | 'Minimal'
-  | 'Low'
-  | 'Balanced'
-  | 'High'
-  | 'Extreme'
-  | 'Custom';
+export type OperationalProfileId = "Minimal" | "Low" | "Balanced" | "High" | "Extreme" | "Custom";
 
-export type ProfileSelectionMode = 'Automatic' | 'Manual';
+export type ProfileSelectionMode = "Automatic" | "Manual";
 
 export interface ProfileTargetsConfig {
   profile: OperationalProfileId;
@@ -49,7 +43,7 @@ export interface RAMBudgetSnapshot {
   allocated_internal_mb: number;
   remaining_internal_budget_mb: number;
   usage_percent: number;
-  pressure: 'low' | 'moderate' | 'high' | 'critical';
+  pressure: "low" | "moderate" | "high" | "critical";
   can_allocate_heavy: boolean;
   reason: string;
 }
@@ -127,7 +121,7 @@ export interface ResourceDecisionRecord {
   previous_profile: OperationalProfileId;
   recommended_profile: OperationalProfileId;
   applied_profile: OperationalProfileId;
-  outcome: 'recommended' | 'applied' | 'rejected' | 'unsupported';
+  outcome: "recommended" | "applied" | "rejected" | "unsupported";
   evidence: string[];
   result_summary: string;
   recovery_condition: string;
@@ -145,16 +139,29 @@ export interface ConsumerModuleEntry {
   granted_ram_mb: number;
   requested_vram_mb: number;
   granted_vram_mb: number;
+  supports_load_reduction: boolean;
+  supports_cancellation: boolean;
 }
 
+export type SchedulerLifecycleState =
+  "INITIALIZING" | "RUNNING" | "PAUSED" | "STOPPING" | "STOPPED";
+
 export interface SchedulerStatsSnapshot {
+  lifecycle_state: SchedulerLifecycleState;
   max_queue_size: number;
+  max_concurrency: number;
+  max_p0_concurrency: number;
   queued_tasks: number;
   running_tasks: number;
+  active_p0_tasks: number;
   completed_tasks: number;
   cancelled_tasks: number;
   rejected_backpressure_tasks: number;
+  admission_denied_tasks: number;
   timed_out_tasks: number;
+  reserved_ram_mb: number;
+  reserved_vram_mb: number;
+  last_admission_reason: string | null;
   queue_by_priority: Record<string, number>;
   accepting_optional_workloads: boolean;
 }
@@ -174,7 +181,7 @@ export interface ResourceStatusResponse {
   optional_workloads_paused: boolean;
   restriction_reasons: string[];
   cpu_pressure: string;
-  ram_pressure: 'low' | 'moderate' | 'high' | 'critical';
+  ram_pressure: "low" | "moderate" | "high" | "critical";
   vram_pressure: string;
   thermal: ThermalAssessmentSnapshot;
   power: PowerAssessmentSnapshot;
@@ -205,6 +212,34 @@ export interface ResourceWorkloadsResponse {
   scheduler: SchedulerStatsSnapshot;
 }
 
+export interface HysteresisPolicyConfig {
+  evaluation_interval_seconds: number;
+  persistent_pressure_seconds: number;
+  recovery_window_seconds: number;
+  min_change_interval_seconds: number;
+  immediate_emergency_bypass: boolean;
+  cpu_reduce_threshold_percent: number;
+  cpu_recover_threshold_percent: number;
+  ram_reduce_threshold_percent: number;
+  ram_recover_threshold_percent: number;
+}
+
+export interface PowerPoliciesConfig {
+  on_ac_profile_cap: OperationalProfileId;
+  battery_above_50_profile_cap: OperationalProfileId;
+  battery_20_to_50_profile_cap: OperationalProfileId;
+  battery_below_20_profile_cap: OperationalProfileId;
+  battery_below_10_suspend_optional: boolean;
+  unknown_power_conservative: boolean;
+}
+
+export interface ThermalPoliciesConfig {
+  gpu_elevated_celsius: number;
+  gpu_critical_celsius: number;
+  cpu_elevated_celsius: number;
+  cpu_critical_celsius: number;
+}
+
 export interface ResourcePolicyConfig {
   contract_version: string;
   selection_mode: ProfileSelectionMode;
@@ -213,5 +248,59 @@ export interface ResourcePolicyConfig {
   vram_reserve_mb: number;
   max_scheduler_queue_size: number;
   max_decision_history: number;
+  hysteresis: HysteresisPolicyConfig;
+  power: PowerPoliciesConfig;
+  thermal: ThermalPoliciesConfig;
   custom_profile: CustomProfileOverrides;
+}
+
+export interface ResourceDiagnosticsResponse {
+  contract_version: string;
+  timestamp: string;
+  operational_state: ResourceOperationalState;
+  engine_running: boolean;
+  evaluation_interval_seconds: number;
+  last_evaluation_duration_ms: number;
+  avg_evaluation_duration_ms: number;
+  evaluation_count: number;
+  nvml_available: boolean;
+  reliable_thermal_sensors: number;
+  telemetry_stale: boolean;
+  hysteresis_active_hold: boolean;
+  seconds_since_last_profile_change: number;
+  persistent_pressure_duration_seconds: number;
+  recovery_stable_duration_seconds: number;
+  safety_guarantees: string[];
+}
+
+export interface ResourceStreamSummary {
+  contract_version: string;
+  operational_state: ResourceOperationalState;
+  selection_mode: ProfileSelectionMode;
+  hardware_tier: string;
+  requested_profile: OperationalProfileId;
+  effective_profile: OperationalProfileId;
+  target_fps: number;
+  processing_resolution: string;
+  allowed_workers: number;
+  optional_workloads_paused: boolean;
+  cpu_moving_average_percent: number;
+  cpu_pressure: string;
+  ram_available_mb: number;
+  nexa_ram_budget_mb: number;
+  ram_pressure: "low" | "moderate" | "high" | "critical";
+  vram_available: boolean;
+  vram_free_mb: number | null;
+  nexa_vram_budget_mb: number;
+  vram_pressure: string;
+  thermal_state: string;
+  highest_temp_celsius: number | null;
+  power_mode: string;
+  session_id: string;
+  evaluation_sequence: number;
+  is_stale: boolean;
+  restriction_reasons: string[];
+  recent_decisions: ResourceDecisionRecord[];
+  budget: ResourceBudgetResponse | null;
+  scheduler: SchedulerStatsSnapshot | null;
 }

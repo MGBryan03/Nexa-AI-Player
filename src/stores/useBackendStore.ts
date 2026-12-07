@@ -3,6 +3,7 @@ import {
   type BackendBridgeSnapshot,
   type BackendLogEntry,
   type HardwareMetricsSnapshot,
+  type ResourceStreamSummary,
   type ServiceDescriptor,
   type SystemInfoPayload,
   type TelemetryPacket,
@@ -20,11 +21,20 @@ import {
   subscribeBackendEvents,
 } from "@/shared/backendBridge";
 import { hardwareService } from "@/services/hardwareService";
+import { resourcesApi } from "@/services/resourcesApi";
 import type {
   HardwareCapabilitiesResponse,
   HardwareInfoResponse,
   HardwareMetricsResponse,
 } from "@/services/hardwareTypes";
+import type {
+  ResourceBudgetResponse,
+  ResourceDecisionsResponse,
+  ResourcePolicyConfig,
+  ResourceProfilesResponse,
+  ResourceStatusResponse,
+  ResourceWorkloadsResponse,
+} from "@/types/resources";
 
 export interface TelemetrySamplePoint {
   ts: number;
@@ -52,8 +62,23 @@ interface BackendTelemetryStoreState {
   hardwareLoading: boolean;
   hardwareRefreshing: boolean;
   hardwareError: string | null;
-  resourceTelemetry: Record<string, unknown> | null;
+  // Fase 06.2 — estado de recursos na store (fonte única de verdade).
+  // A ResourcesPage consome estes campos; nenhum polling paralelo existe.
+  resourceTelemetry: ResourceStreamSummary | null;
+  resourceSessionId: string | null;
+  lastResourceTelemetryAt: number | null;
+  resourcesStatus: ResourceStatusResponse | null;
+  resourcesBudget: ResourceBudgetResponse | null;
+  resourcesProfiles: ResourceProfilesResponse | null;
+  resourcesDecisions: ResourceDecisionsResponse | null;
+  resourcesWorkloads: ResourceWorkloadsResponse | null;
+  resourcesPolicies: ResourcePolicyConfig | null;
+  resourcesLoading: boolean;
+  resourcesError: string | null;
   appendTelemetryPacket: (packet: TelemetryPacket) => void;
+  applyResourceTelemetry: (summary: ResourceStreamSummary) => void;
+  refreshResources: () => Promise<void>;
+  isResourcesStale: () => boolean;
   refreshMetadata: () => Promise<void>;
   refreshHardwareStatic: () => Promise<void>;
   refreshHardwareTelemetry: (includeStatic?: boolean) => Promise<void>;
@@ -67,7 +92,7 @@ interface BackendTelemetryStoreState {
   computeMetrics: () => HardwareMetricsSnapshot | null;
 }
 
-let subscriberCount = 0;
+let subscriberCount: number = 0;
 let activeUnsub: (() => void) | null = null;
 let activeTimer: number | null = null;
 let initGeneration = 0;
@@ -82,10 +107,15 @@ export function bumpHardwareSessionGeneration(clearStatic = false): number {
   useBackendStore.setState((state) => ({
     hardwareMetrics: null,
     hardwareError: null,
-  resourceTelemetry: null,
+    // Nova sessão de backend: a telemetria de recursos anterior pertence à
+    // sessão antiga e deve ser descartada (respostas de sessão anterior são
+    // ignoradas). Os objetos carregados via HTTP permanecem até o próximo
+    // refreshResources, que recarrega tudo da nova sessão.
+    resourceTelemetry: null,
+    resourceSessionId: null,
+    lastResourceTelemetryAt: null,
     hardwareLoading: false,
     hardwareRefreshing: false,
-    resourceTelemetry: null,
     hardwareInfo: clearStatic ? null : state.hardwareInfo,
     hardwareCapabilities: clearStatic ? null : state.hardwareCapabilities,
   }));
@@ -110,12 +140,29 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
   hardwareRefreshing: false,
   hardwareError: null,
   resourceTelemetry: null,
+  resourceSessionId: null,
+  lastResourceTelemetryAt: null,
+  resourcesStatus: null,
+  resourcesBudget: null,
+  resourcesProfiles: null,
+  resourcesDecisions: null,
+  resourcesWorkloads: null,
+  resourcesPolicies: null,
+  resourcesLoading: false,
+  resourcesError: null,
 
   appendTelemetryPacket: (packet) => {
     const now = Date.now();
     set((state) => {
       const nextHistory = packet.metrics
-        ? [...state.history.slice(-(MAX_HISTORY_POINTS - 1)), { ts: now, cpuPercent: packet.metrics.cpu_percent, ramPercent: packet.metrics.ram_percent }]
+        ? [
+            ...state.history.slice(-(MAX_HISTORY_POINTS - 1)),
+            {
+              ts: now,
+              cpuPercent: packet.metrics.cpu_percent,
+              ramPercent: packet.metrics.ram_percent,
+            },
+          ]
         : state.history;
       return {
         telemetry: packet,
@@ -124,12 +171,116 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
         hardwareMetrics: packet.hardware ?? state.hardwareMetrics,
         hardwareError: packet.hardware ? null : state.hardwareError,
         hardwareLoading: packet.hardware ? false : state.hardwareLoading,
-        resourceTelemetry: packet.resources ?? state.resourceTelemetry,
       };
     });
-    if (get().snapshot.state === "CONNECTED" && isTauriRuntime() && !get().hardwareInfo && !staticSyncInFlight) {
+    if (packet.resources) {
+      get().applyResourceTelemetry(packet.resources);
+    }
+    if (
+      get().snapshot.state === "CONNECTED" &&
+      isTauriRuntime() &&
+      !get().hardwareInfo &&
+      !staticSyncInFlight
+    ) {
       void get().refreshHardwareStatic();
     }
+  },
+
+  applyResourceTelemetry: (summary) => {
+    const now = Date.now();
+    const state = get();
+    // Resposta de sessão anterior: descartada. A primeira amostra válida
+    // fixa a sessão; amostras de outra sessão são ignoradas.
+    if (summary.session_id) {
+      if (state.resourceSessionId && state.resourceSessionId !== summary.session_id) {
+        return;
+      }
+    }
+    set((prev) => {
+      const nextStatus = prev.resourcesStatus
+        ? {
+            ...prev.resourcesStatus,
+            operational_state: summary.operational_state,
+            selection_mode: summary.selection_mode,
+            hardware_tier: summary.hardware_tier,
+            requested_profile: summary.requested_profile,
+            effective_profile: summary.effective_profile,
+            target_fps: summary.target_fps,
+            processing_resolution: summary.processing_resolution,
+            allowed_workers: summary.allowed_workers,
+            optional_workloads_paused: summary.optional_workloads_paused,
+            restriction_reasons: summary.restriction_reasons,
+            cpu_pressure: summary.cpu_pressure,
+            ram_pressure: summary.ram_pressure,
+            vram_pressure: summary.vram_pressure,
+            thermal: {
+              ...prev.resourcesStatus.thermal,
+              state: summary.thermal_state,
+              highest_celsius: summary.highest_temp_celsius,
+              is_stale: summary.is_stale,
+            },
+            power: { ...prev.resourcesStatus.power, mode: summary.power_mode },
+            scheduler: summary.scheduler ?? prev.resourcesStatus.scheduler,
+            evaluation_count: summary.evaluation_sequence || prev.resourcesStatus.evaluation_count,
+          }
+        : prev.resourcesStatus;
+      return {
+        resourceTelemetry: summary,
+        resourceSessionId: summary.session_id || prev.resourceSessionId,
+        lastResourceTelemetryAt: now,
+        resourcesStatus: nextStatus,
+        // O orçamento só é substituído quando o resumo traz o objeto
+        // completo — nunca mesclado parcialmente (evita exibir valores
+        // antigos com a conexão ativa). Sem budget no resumo, mantém o
+        // último carregado via HTTP.
+        resourcesBudget: summary.budget ?? prev.resourcesBudget,
+        resourcesWorkloads:
+          prev.resourcesWorkloads && summary.scheduler
+            ? { ...prev.resourcesWorkloads, scheduler: summary.scheduler }
+            : prev.resourcesWorkloads,
+      };
+    });
+  },
+
+  refreshResources: async () => {
+    if (get().resourcesLoading) return;
+    set({ resourcesLoading: true, resourcesError: null });
+    try {
+      const [status, budget, profiles, decisions, workloads, policies] = await Promise.all([
+        resourcesApi.getStatus(),
+        resourcesApi.getBudget(),
+        resourcesApi.getProfiles(),
+        resourcesApi.getDecisions(100),
+        resourcesApi.getWorkloads(),
+        resourcesApi.getPolicies(),
+      ]);
+      set({
+        resourcesStatus: status,
+        resourcesBudget: budget,
+        resourcesProfiles: profiles,
+        resourcesDecisions: decisions,
+        resourcesWorkloads: workloads,
+        resourcesPolicies: policies,
+        resourcesLoading: false,
+      });
+    } catch (err) {
+      set({
+        resourcesLoading: false,
+        resourcesError:
+          err instanceof Error && err.message
+            ? err.message
+            : "Falha ao consultar gerenciamento de recursos.",
+      });
+    }
+  },
+
+  isResourcesStale: () => {
+    const { snapshot, resourceTelemetry, lastResourceTelemetryAt, nowTick } = get();
+    if (snapshot.state !== "CONNECTED") return true;
+    if (!resourceTelemetry) return true;
+    if (resourceTelemetry.is_stale) return true;
+    if (!lastResourceTelemetryAt) return true;
+    return nowTick - lastResourceTelemetryAt > STALE_AFTER_MS;
   },
 
   refreshHardwareStatic: async () => {
@@ -154,7 +305,6 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
           hardwareCapabilities: capsData,
           hardwareMetrics: state.hardwareMetrics ?? metricsData,
           hardwareError: null,
-  resourceTelemetry: null,
         }));
       } else {
         const [infoData, capsData] = await Promise.all([
@@ -166,13 +316,13 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
           hardwareInfo: infoData,
           hardwareCapabilities: capsData,
           hardwareError: null,
-  resourceTelemetry: null,
         });
       }
     } catch (err) {
       if (capturedGen !== hardwareSessionGen || get().snapshot.state !== "CONNECTED") return;
       set({
-        hardwareError: err instanceof Error ? err.message : "Falha ao carregar inventario estatico de hardware.",
+        hardwareError:
+          err instanceof Error ? err.message : "Falha ao carregar inventario estatico de hardware.",
       });
     } finally {
       if (capturedGen === hardwareSessionGen) {
@@ -194,7 +344,10 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
       set({ hardwareMetrics: metricsData, hardwareError: null });
     } catch (err) {
       if (capturedGen !== hardwareSessionGen || get().snapshot.state !== "CONNECTED") return;
-      set({ hardwareError: err instanceof Error ? err.message : "Falha ao sincronizar metricas de hardware." });
+      set({
+        hardwareError:
+          err instanceof Error ? err.message : "Falha ao sincronizar metricas de hardware.",
+      });
     }
   },
 
@@ -216,12 +369,12 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
         hardwareCapabilities: capsData,
         hardwareMetrics: metricsData,
         hardwareError: null,
-  resourceTelemetry: null,
       });
     } catch (err) {
       if (capturedGen !== hardwareSessionGen || get().snapshot.state !== "CONNECTED") return;
       set({
-        hardwareError: err instanceof Error ? err.message : "Falha ao atualizar inventario de hardware local.",
+        hardwareError:
+          err instanceof Error ? err.message : "Falha ao atualizar inventario de hardware local.",
       });
     } finally {
       if (capturedGen === hardwareSessionGen) {
@@ -335,8 +488,10 @@ export function acquireBackendTelemetrySubscription(): () => void {
       (async () => {
         try {
           const current = await invokeBackendStatus();
-          if (currentGen !== initGeneration || subscriberCount === 0) return;
-          const parsedLast = current.lastTelemetry ? parseTelemetryPacket(current.lastTelemetry) : null;
+          if (currentGen !== initGeneration || subscriberCount <= 0) return;
+          const parsedLast = current.lastTelemetry
+            ? parseTelemetryPacket(current.lastTelemetry)
+            : null;
           useBackendStore.setState((state) => ({
             snapshot: current,
             telemetry: parsedLast ?? state.telemetry,
@@ -351,7 +506,10 @@ export function acquireBackendTelemetrySubscription(): () => void {
               useBackendStore.setState({ logs: initialLogs });
             }
           }
-        } catch {}
+        } catch {
+          // Falha best-effort ao buscar o status inicial: a assinatura
+          // de eventos continua e o próximo snapshot corrige o estado.
+        }
         const unsub = await subscribeBackendEvents({
           onState: (nextSnap) => {
             if (currentGen !== initGeneration || subscriberCount === 0) return;
@@ -380,7 +538,10 @@ export function acquireBackendTelemetrySubscription(): () => void {
             useBackendStore.setState((state) => ({ logs: [...state.logs.slice(-249), entry] }));
           },
         });
-        if (currentGen !== initGeneration || subscriberCount === 0) { unsub(); return; }
+        if (currentGen !== initGeneration || subscriberCount <= 0) {
+          unsub();
+          return;
+        }
         activeUnsub = unsub;
       })();
     }
@@ -389,8 +550,14 @@ export function acquireBackendTelemetrySubscription(): () => void {
     subscriberCount = Math.max(0, subscriberCount - 1);
     if (subscriberCount === 0) {
       initGeneration += 1;
-      if (activeTimer !== null) { window.clearInterval(activeTimer); activeTimer = null; }
-      if (activeUnsub !== null) { activeUnsub(); activeUnsub = null; }
+      if (activeTimer !== null) {
+        window.clearInterval(activeTimer);
+        activeTimer = null;
+      }
+      if (activeUnsub !== null) {
+        activeUnsub();
+        activeUnsub = null;
+      }
     }
   };
 }

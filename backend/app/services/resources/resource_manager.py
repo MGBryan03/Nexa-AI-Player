@@ -47,7 +47,7 @@ class MetricsSourceProvider(Protocol):
 
 
 class ResourceManagementEngine:
-    """Orquestrador central de recursos locais (Fase 06 - v0.6.1)."""
+    """Orquestrador central de recursos locais (Fase 06 - v0.6.2)."""
 
     def __init__(
         self,
@@ -450,6 +450,11 @@ class ResourceManagementEngine:
                 power_mode=a.power.mode,
                 restriction_reasons=list(a.restriction_reasons),
                 recent_decisions=self._decisions.list_decisions(limit=8),
+                # Fase 06.2: o resumo do stream carrega o orçamento completo e o
+                # snapshot do agendador, para que o frontend não precise mesclar
+                # parcialmente nem recorrer a polling HTTP paralelo.
+                budget=b.model_copy(deep=True),
+                scheduler=self._scheduler.snapshot(),
             )
 
 resource_manager = ResourceManagementEngine()

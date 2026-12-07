@@ -1,5 +1,15 @@
 import { useMemo, useState } from "react";
-import { Activity, Cpu, Download, Filter, HardDrive, Play, RefreshCw, Server, Square } from "lucide-react";
+import {
+  Activity,
+  Cpu,
+  Download,
+  Filter,
+  HardDrive,
+  Play,
+  RefreshCw,
+  Server,
+  Square,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useAppStore } from "@/stores/app-store";
@@ -52,7 +62,7 @@ export function MonitoringPage() {
       : "warning";
 
   const httpLabel = isConnected
-    ? `Conectado · v${backend.snapshot.backendVersion ?? "0.6.0"}${
+    ? `Conectado · v${backend.snapshot.backendVersion ?? "0.6.2"}${
         backend.snapshot.httpLatencyMs !== null ? ` (${backend.snapshot.httpLatencyMs}ms)` : ""
       }`
     : backend.snapshot.state;
@@ -84,7 +94,8 @@ export function MonitoringPage() {
                 disabled={backend.actionBusy}
                 onClick={() => void backend.restartBackend()}
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${backend.actionBusy ? "animate-spin" : ""}`} /> Reiniciar
+                <RefreshCw className={`h-3.5 w-3.5 ${backend.actionBusy ? "animate-spin" : ""}`} />{" "}
+                Reiniciar
               </Button>
               <Button
                 variant="outline"
@@ -124,7 +135,9 @@ export function MonitoringPage() {
                     {backend.metrics.cpu_percent.toFixed(1)}%
                   </div>
                   <div className="text-[11px] text-muted-foreground">
-                    {backend.systemInfo ? `${backend.systemInfo.cpu_logical_cores} threads` : "Amostra real"}
+                    {backend.systemInfo
+                      ? `${backend.systemInfo.cpu_logical_cores} threads`
+                      : "Amostra real"}
                   </div>
                 </div>
 
@@ -137,7 +150,8 @@ export function MonitoringPage() {
                     {backend.metrics.ram_percent.toFixed(1)}%
                   </div>
                   <div className="text-[11px] text-muted-foreground">
-                    {Math.round(backend.metrics.ram_used_mb)} / {Math.round(backend.metrics.ram_total_mb)} MB
+                    {Math.round(backend.metrics.ram_used_mb)} /{" "}
+                    {Math.round(backend.metrics.ram_total_mb)} MB
                   </div>
                 </div>
 
@@ -150,13 +164,15 @@ export function MonitoringPage() {
                     {backend.metrics.disk_percent.toFixed(1)}%
                   </div>
                   <div className="text-[11px] text-muted-foreground">
-                    {backend.metrics.disk_used_gb.toFixed(1)} / {backend.metrics.disk_total_gb.toFixed(1)} GB
+                    {backend.metrics.disk_used_gb.toFixed(1)} /{" "}
+                    {backend.metrics.disk_total_gb.toFixed(1)} GB
                   </div>
                 </div>
               </div>
             ) : (
               <p className="text-xs text-muted-foreground">
-                Aguardando conexão com o backend Python para exibir amostras reais de CPU, RAM e Disco.
+                Aguardando conexão com o backend Python para exibir amostras reais de CPU, RAM e
+                Disco.
               </p>
             )}
             <PerformanceChart />
@@ -196,8 +212,8 @@ export function MonitoringPage() {
             </div>
             {backend.snapshot.lastError && (
               <div className="mt-3 rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive-foreground">
-                <strong>[{backend.snapshot.lastError.code}]</strong> {backend.snapshot.lastError.title} —{" "}
-                {backend.snapshot.lastError.actionHint}
+                <strong>[{backend.snapshot.lastError.code}]</strong>{" "}
+                {backend.snapshot.lastError.title} — {backend.snapshot.lastError.actionHint}
               </div>
             )}
           </div>

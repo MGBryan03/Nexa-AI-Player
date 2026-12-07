@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
+import math
 import time
 from typing import Any, Awaitable, Callable, Protocol
 from app.schemas.resources import (
@@ -10,6 +11,11 @@ from app.schemas.resources import (
     SchedulerStatsSnapshot,
     TaskPriority,
 )
+
+# Limite conservador quando o orçamento de RAM é desconhecido: sem um
+# orçamento confiável, só cargas leves são admitidas. Cargas acima deste
+# valor são rejeitadas até que a telemetria informe um orçamento válido.
+UNKNOWN_RAM_HEAVY_THRESHOLD_MB = 256.0
 
 PRIORITY_RANK: dict[TaskPriority, int] = {
     TaskPriority.P0: 0,
@@ -26,6 +32,23 @@ class ClockFn(Protocol):
 
 class BackpressureRejectedError(RuntimeError):
     """Fila saturada, orçamento insuficiente ou cargas opcionais suspensas."""
+
+
+class InvalidTaskEstimateError(BackpressureRejectedError, ValueError):
+    """Estimativa de recurso inválida (negativa, infinita ou NaN). Rejeição estruturada."""
+
+
+def _validate_estimate(value: float, label: str) -> float:
+    """Valida uma estimativa de recurso: número real, finito e não negativo."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise InvalidTaskEstimateError(f"Estimativa de {label} inválida: valor não numérico ({value!r}).") from exc
+    if not math.isfinite(number) or number < 0.0:
+        raise InvalidTaskEstimateError(
+            f"Estimativa de {label} inválida: {value!r} (esperado número finito >= 0)."
+        )
+    return number
 
 
 @dataclass
@@ -98,6 +121,24 @@ class WorkloadScheduler:
         return round(max(0.0, self._reserved_vram_mb), 2)
 
     def initialize(self) -> None:
+        """Reinicializa o scheduler para um novo ciclo.
+
+        Só é permitida após o encerramento efetivo (STOPPED) ou sobre uma
+        instância sem tarefas ativas. Rejeita a operação se houver tarefas
+        em execução/enfileiradas ou se o ciclo anterior ainda estiver em
+        transição (INITIALIZING/STOPPING), para não perder o acompanhamento
+        de tarefas ativas.
+        """
+        if self._lifecycle_state in (SchedulerLifecycleState.INITIALIZING, SchedulerLifecycleState.STOPPING):
+            raise RuntimeError(
+                f"initialize() rejeitado: scheduler em transição ({self._lifecycle_state.value}); "
+                "aguarde a conclusão do ciclo anterior."
+            )
+        if self._running_tasks or self.total_queued() > 0:
+            raise RuntimeError(
+                "initialize() rejeitado: existem tarefas em execução ou enfileiradas; "
+                "encerre o scheduler antes de reinicializar."
+            )
         self._lifecycle_state = SchedulerLifecycleState.INITIALIZING
         for prio in TaskPriority:
             self._queues[prio].clear()
@@ -118,9 +159,77 @@ class WorkloadScheduler:
         available_vram_budget_mb: float | None,
         vram_available: bool = True,
     ) -> None:
+        if available_ram_budget_mb is not None:
+            available_ram_budget_mb = _validate_estimate(available_ram_budget_mb, "orçamento RAM")
+        if available_vram_budget_mb is not None:
+            available_vram_budget_mb = _validate_estimate(available_vram_budget_mb, "orçamento VRAM")
         self._available_ram_budget_mb = available_ram_budget_mb
         self._available_vram_budget_mb = available_vram_budget_mb
         self._vram_available = vram_available
+        self._reevaluate_queued_after_budget_change()
+
+    def _reevaluate_queued_after_budget_change(self) -> None:
+        """Reavalia tarefas enfileiradas após mudança de orçamento.
+
+        Uma redução de orçamento pode tornar inviáveis reservas já feitas.
+        Tarefas que não cabem mais no orçamento são rejeitadas (reserva
+        liberada, futuro cancelado) em ordem de prioridade, preservando as
+        tarefas críticas P0 sem estimativa. Tarefas em execução não são
+        tocadas aqui — o encerramento/cancelamento trata delas.
+        """
+        for prio in TaskPriority:
+            queue = self._queues[prio]
+            kept: deque[ScheduledTaskItem] = deque()
+            while queue:
+                item = queue.popleft()
+                if item.cancelled or item.future.done():
+                    self._release_reservation(item)
+                    self._items_by_id.pop(item.task_id, None)
+                    continue
+                if item.priority == TaskPriority.P0 and item.estimated_ram_mb == 0.0 and item.estimated_vram_mb == 0.0:
+                    kept.append(item)
+                    continue
+                fits, reason = self._fits_current_budget(item)
+                if fits:
+                    kept.append(item)
+                    continue
+                self._release_reservation(item)
+                self._items_by_id.pop(item.task_id, None)
+                self._rejected += 1
+                self._admission_denied += 1
+                self._last_admission_reason = reason
+                if not item.future.done():
+                    item.future.cancel()
+            self._queues[prio] = kept
+
+    def _fits_current_budget(self, item: ScheduledTaskItem) -> tuple[bool, str]:
+        """Verifica se a reserva de um item ainda cabe no orçamento atual."""
+        req_ram = item.estimated_ram_mb
+        req_vram = item.estimated_vram_mb
+        if req_ram > 0.0:
+            if self._available_ram_budget_mb is None:
+                if req_ram > UNKNOWN_RAM_HEAVY_THRESHOLD_MB:
+                    return False, (
+                        "Política conservadora de RAM: orçamento RAM desconhecido após "
+                        f"redução; carga de {req_ram:.1f} MB rejeitada."
+                    )
+            else:
+                free_ram = self._available_ram_budget_mb - (self._reserved_ram_mb - req_ram)
+                if req_ram > free_ram:
+                    return False, (
+                        "Orçamento RAM insuficiente após redução: solicitado "
+                        f"{req_ram:.1f} MB, disponível lógico {max(0.0, free_ram):.1f} MB."
+                    )
+        if req_vram > 0.0:
+            if not self._vram_available or self._available_vram_budget_mb is None:
+                return False, "Política conservadora de VRAM: telemetria VRAM indisponível/desconhecida para carga GPU."
+            free_vram = self._available_vram_budget_mb - (self._reserved_vram_mb - req_vram)
+            if req_vram > free_vram:
+                return False, (
+                    "Orçamento VRAM insuficiente após redução: solicitado "
+                    f"{req_vram:.1f} MB, disponível lógico {max(0.0, free_vram):.1f} MB."
+                )
+        return True, "Reserva mantida após reavaliação de orçamento"
 
     def set_max_queue_size(self, size: int) -> None:
         self._max_queue_size = max(4, min(512, size))
@@ -135,7 +244,11 @@ class WorkloadScheduler:
 
     def set_accepting_optional(self, accepting: bool) -> None:
         self._accepting_optional = accepting
-        if self._lifecycle_state not in (SchedulerLifecycleState.STOPPING, SchedulerLifecycleState.STOPPED):
+        if self._lifecycle_state not in (
+            SchedulerLifecycleState.INITIALIZING,
+            SchedulerLifecycleState.STOPPING,
+            SchedulerLifecycleState.STOPPED,
+        ):
             self._lifecycle_state = (
                 SchedulerLifecycleState.RUNNING if accepting else SchedulerLifecycleState.PAUSED
             )
@@ -143,6 +256,9 @@ class WorkloadScheduler:
             for prio in (TaskPriority.P3, TaskPriority.P4):
                 while self._queues[prio]:
                     item = self._queues[prio].popleft()
+                    if item.cancelled:
+                        self._items_by_id.pop(item.task_id, None)
+                        continue
                     item.cancelled = True
                     item.cancel_event.set()
                     self._items_by_id.pop(item.task_id, None)
@@ -152,7 +268,7 @@ class WorkloadScheduler:
                         item.future.cancel()
 
             for task_id, item in list(self._running_items.items()):
-                if item.priority in (TaskPriority.P3, TaskPriority.P4):
+                if item.priority in (TaskPriority.P3, TaskPriority.P4) and not item.cancelled:
                     item.cancelled = True
                     item.cancel_event.set()
                     running = self._running_tasks.get(task_id)
@@ -174,15 +290,25 @@ class WorkloadScheduler:
         estimated_ram_mb: float,
         estimated_vram_mb: float,
     ) -> tuple[bool, str]:
-        req_ram = max(0.0, float(estimated_ram_mb))
-        req_vram = max(0.0, float(estimated_vram_mb))
+        req_ram = float(estimated_ram_mb)
+        req_vram = float(estimated_vram_mb)
+        if not (math.isfinite(req_ram) and req_ram >= 0.0 and math.isfinite(req_vram) and req_vram >= 0.0):
+            return False, "Estimativa de recurso inválida: valores devem ser finitos e não negativos."
 
         if priority == TaskPriority.P0 and req_ram == 0.0 and req_vram == 0.0:
             return True, "Admissão P0 crítica autorizada"
 
-        if self._available_ram_budget_mb is not None and req_ram > 0.0:
-            free_logical_ram = self._available_ram_budget_mb - self._reserved_ram_mb
-            if req_ram > free_logical_ram:
+        if req_ram > 0.0:
+            if self._available_ram_budget_mb is None:
+                if req_ram > UNKNOWN_RAM_HEAVY_THRESHOLD_MB:
+                    return (
+                        False,
+                        "Política conservadora de RAM: orçamento RAM desconhecido; "
+                        f"carga pesada de {req_ram:.1f} MB rejeitada (limite sem orçamento confiável: "
+                        f"{UNKNOWN_RAM_HEAVY_THRESHOLD_MB:.0f} MB).",
+                    )
+            elif req_ram > self._available_ram_budget_mb - self._reserved_ram_mb:
+                free_logical_ram = self._available_ram_budget_mb - self._reserved_ram_mb
                 return (
                     False,
                     f"Orçamento RAM insuficiente: solicitado {req_ram:.1f} MB, disponível lógico {max(0.0, free_logical_ram):.1f} MB.",
@@ -224,9 +350,20 @@ class WorkloadScheduler:
             self._rejected += 1
             raise BackpressureRejectedError("Agendador encerrado (STOPPED); reinicialize antes de submeter tarefas.")
 
+        if self._lifecycle_state == SchedulerLifecycleState.INITIALIZING:
+            self._rejected += 1
+            raise BackpressureRejectedError("Agendador em inicialização (INITIALIZING); aguarde a conclusão do ciclo.")
+
         if self._lifecycle_state == SchedulerLifecycleState.STOPPING and priority != TaskPriority.P0:
             self._rejected += 1
             raise BackpressureRejectedError("Agendador em encerramento (STOPPING); apenas tarefas P0 são aceitas.")
+
+        try:
+            estimated_ram_mb = _validate_estimate(estimated_ram_mb, "RAM")
+            estimated_vram_mb = _validate_estimate(estimated_vram_mb, "VRAM")
+        except InvalidTaskEstimateError:
+            self._rejected += 1
+            raise
 
         if not self._accepting_optional and priority in (TaskPriority.P3, TaskPriority.P4):
             self._rejected += 1
@@ -266,8 +403,8 @@ class WorkloadScheduler:
             timeout_seconds=max(0.05, timeout_seconds),
             enqueued_at=self._clock(),
             future=fut,
-            estimated_ram_mb=max(0.0, float(estimated_ram_mb)),
-            estimated_vram_mb=max(0.0, float(estimated_vram_mb)),
+            estimated_ram_mb=estimated_ram_mb,
+            estimated_vram_mb=estimated_vram_mb,
         )
         self._queues[priority].append(item)
         self._items_by_id[task_id] = item
@@ -276,6 +413,8 @@ class WorkloadScheduler:
     def cancel(self, task_id: str) -> bool:
         item = self._items_by_id.pop(task_id, None)
         if item is not None:
+            if item.cancelled:
+                return False
             item.cancelled = True
             item.cancel_event.set()
             with_q = self._queues[item.priority]
@@ -291,6 +430,8 @@ class WorkloadScheduler:
         if running is not None and not running.done():
             running_item = self._running_items.get(task_id)
             if running_item is not None:
+                if running_item.cancelled:
+                    return False
                 running_item.cancelled = True
                 running_item.cancel_event.set()
             running.cancel()
@@ -348,6 +489,9 @@ class WorkloadScheduler:
             self._running_items[item.task_id] = item
             runner = asyncio.create_task(self._execute_item(item))
             self._running_tasks[item.task_id] = runner
+            runner.add_done_callback(
+                lambda _t, task_id=item.task_id, it=item: self._on_runner_done(task_id, it)
+            )
 
         normal_queued = sum(
             len(self._queues[p]) for p in (TaskPriority.P1, TaskPriority.P2, TaskPriority.P3, TaskPriority.P4)
@@ -364,6 +508,27 @@ class WorkloadScheduler:
             self._running_items[item.task_id] = item
             runner = asyncio.create_task(self._execute_item(item))
             self._running_tasks[item.task_id] = runner
+            runner.add_done_callback(
+                lambda _t, task_id=item.task_id, it=item: self._on_runner_done(task_id, it)
+            )
+
+    def _on_runner_done(self, task_id: str, item: ScheduledTaskItem) -> None:
+        """Limpeza de segurança quando o runner asyncio termina.
+
+        Normalmente o `finally` de `_execute_item` já removeu o item e
+        liberou a reserva. Este callback cobre o caso em que a tarefa foi
+        cancelada antes do primeiro passo (o corpo da corrotina nunca
+        executa e o `finally` não roda): sem ele, a reserva vazaria, o
+        futuro ficaria pendente para sempre e a contagem de tarefas em
+        execução ficaria incorreta, travando o `_pump`.
+        """
+        was_running = self._running_items.pop(task_id, None) is not None
+        self._running_tasks.pop(task_id, None)
+        if was_running:
+            self._release_reservation(item)
+            if not item.future.done():
+                item.future.cancel()
+        self._pump()
 
     async def _execute_item(self, item: ScheduledTaskItem) -> None:
         try:
@@ -390,6 +555,8 @@ class WorkloadScheduler:
             self._pump()
 
     async def shutdown(self) -> None:
+        if self._lifecycle_state == SchedulerLifecycleState.STOPPED:
+            return
         self._lifecycle_state = SchedulerLifecycleState.STOPPING
         for prio in TaskPriority:
             while self._queues[prio]:
@@ -408,6 +575,12 @@ class WorkloadScheduler:
                 task.cancel()
         if running:
             await asyncio.gather(*running, return_exceptions=True)
+        # Garante liquidação determinística: futuros de itens que estavam em
+        # execução não podem ficar pendentes se o runner foi cancelado antes
+        # do primeiro passo (callback de conclusão pode ainda não ter rodado).
+        for item in list(self._running_items.values()):
+            if not item.future.done():
+                item.future.cancel()
         self._running_tasks.clear()
         self._running_items.clear()
         self._reserved_ram_mb = 0.0

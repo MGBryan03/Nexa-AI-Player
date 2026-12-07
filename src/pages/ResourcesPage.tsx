@@ -1,48 +1,51 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { resourcesApi } from '../services/resourcesApi';
-import { useBackendStore } from '../stores/useBackendStore';
+import React, { useEffect, useState } from "react";
+import { resourcesApi } from "../services/resourcesApi";
+import { useBackendStore } from "../stores/useBackendStore";
 import type {
   CustomProfileOverrides,
   OperationalProfileId,
   ProfileSelectionMode,
-  ResourceBudgetResponse,
-  ResourceDecisionsResponse,
-  ResourceProfilesResponse,
-  ResourceStatusResponse,
-  ResourceWorkloadsResponse,
-} from '../types/resources';
+} from "../types/resources";
 
-type ResourceTab = 'overview' | 'profiles' | 'budgets' | 'decisions' | 'workloads';
+type ResourceTab = "overview" | "profiles" | "budgets" | "decisions" | "workloads";
 
 const STATE_BADGE: Record<string, string> = {
-  NORMAL: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
-  CONSTRAINED: 'bg-sky-500/20 text-sky-300 border-sky-500/40',
-  DEGRADED: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
-  CRITICAL: 'bg-rose-500/20 text-rose-300 border-rose-500/40',
-  RECOVERING: 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40',
-  PAUSED: 'bg-slate-500/20 text-slate-300 border-slate-500/40',
-  INITIALIZING: 'bg-zinc-500/20 text-zinc-300 border-zinc-500/40',
-  ERROR: 'bg-red-600/20 text-red-300 border-red-600/40',
+  NORMAL: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
+  CONSTRAINED: "bg-sky-500/20 text-sky-300 border-sky-500/40",
+  DEGRADED: "bg-amber-500/20 text-amber-300 border-amber-500/40",
+  CRITICAL: "bg-rose-500/20 text-rose-300 border-rose-500/40",
+  RECOVERING: "bg-indigo-500/20 text-indigo-300 border-indigo-500/40",
+  PAUSED: "bg-slate-500/20 text-slate-300 border-slate-500/40",
+  INITIALIZING: "bg-zinc-500/20 text-zinc-300 border-zinc-500/40",
+  ERROR: "bg-red-600/20 text-red-300 border-red-600/40",
 };
 
 function extractErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof Error && err.message) return err.message;
-  if (typeof err === 'string' && err.trim()) return err;
-  if (err && typeof err === 'object' && 'message' in err && typeof (err as { message?: unknown }).message === 'string') {
+  if (typeof err === "string" && err.trim()) return err;
+  if (
+    err &&
+    typeof err === "object" &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string"
+  ) {
     return (err as { message: string }).message;
   }
   return fallback;
 }
+
+/**
+ * Fase 06.2 — a página não mantém mais estado operacional próprio nem polling.
+ * Status, orçamento, perfis, decisões e consumidores vivem na store Zustand
+ * (`useBackendStore`) e chegam pelo WebSocket; o carregamento inicial é uma
+ * única carga HTTP via `refreshResources`. Com o WebSocket desconectado, a
+ * última amostra válida é exibida como desatualizada e a reconexão central
+ * assume — nenhum mecanismo de coleta paralelo é criado.
+ */
 export const ResourcesPage: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<ResourceTab>('overview');
-  const [status, setStatus] = useState<ResourceStatusResponse | null>(null);
-  const [budget, setBudget] = useState<ResourceBudgetResponse | null>(null);
-  const [profiles, setProfiles] = useState<ResourceProfilesResponse | null>(null);
-  const [decisions, setDecisions] = useState<ResourceDecisionsResponse | null>(null);
-  const [workloads, setWorkloads] = useState<ResourceWorkloadsResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [activeTab, setActiveTab] = useState<ResourceTab>("overview");
   const [busyAction, setBusyAction] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const [customDraft, setCustomDraft] = useState<CustomProfileOverrides>({
     target_fps: 24,
@@ -51,83 +54,44 @@ export const ResourcesPage: React.FC = () => {
     max_workers: 2,
   });
 
-  const refreshAll = useCallback(async () => {
-    try {
-      const [st, bg, pr, dc, wl] = await Promise.all([
-        resourcesApi.getStatus(),
-        resourcesApi.getBudget(),
-        resourcesApi.getProfiles(),
-        resourcesApi.getDecisions(100),
-        resourcesApi.getWorkloads(),
-      ]);
-      setStatus(st);
-      setBudget(bg);
-      setProfiles(pr);
-      setDecisions(dc);
-      setWorkloads(wl);
-      setError(null);
-    } catch (err) {
-      setError(extractErrorMessage(err, 'Falha ao consultar gerenciamento de recursos.'));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const status = useBackendStore((state) => state.resourcesStatus);
+  const budget = useBackendStore((state) => state.resourcesBudget);
+  const profiles = useBackendStore((state) => state.resourcesProfiles);
+  const decisions = useBackendStore((state) => state.resourcesDecisions);
+  const workloads = useBackendStore((state) => state.resourcesWorkloads);
+  const loading = useBackendStore((state) => state.resourcesLoading);
+  const loadError = useBackendStore((state) => state.resourcesError);
+  const refreshResources = useBackendStore((state) => state.refreshResources);
+  const isStale = useBackendStore((state) => state.isResourcesStale());
 
-  const wsConnected = useBackendStore((state) => state.snapshot.wsConnected);
-  const resourceTelemetry = useBackendStore((state) => state.resourceTelemetry);
-
+  // Carga inicial única. Sem intervalo de polling: as atualizações chegam
+  // pelo stream WebSocket na store.
   useEffect(() => {
-    void refreshAll();
-  }, [refreshAll]);
+    void refreshResources();
+  }, [refreshResources]);
 
-  useEffect(() => {
-    if (!resourceTelemetry) return;
-    setStatus((prev) => (prev ? { ...prev, ...(resourceTelemetry as Partial<ResourceStatusResponse>) } : prev));
-    setBudget((prev) =>
-      prev
-        ? {
-            ...prev,
-            operational_state: (resourceTelemetry.operational_state as ResourceBudgetResponse['operational_state']) ?? prev.operational_state,
-            effective_profile: (resourceTelemetry.effective_profile as ResourceBudgetResponse['effective_profile']) ?? prev.effective_profile,
-            target_fps: typeof resourceTelemetry.target_fps === 'number' ? resourceTelemetry.target_fps : prev.target_fps,
-            processing_resolution:
-              typeof resourceTelemetry.processing_resolution === 'string'
-                ? resourceTelemetry.processing_resolution
-                : prev.processing_resolution,
-            allowed_workers:
-              typeof resourceTelemetry.allowed_workers === 'number' ? resourceTelemetry.allowed_workers : prev.allowed_workers,
-            optional_workloads_paused:
-              typeof resourceTelemetry.optional_workloads_paused === 'boolean'
-                ? resourceTelemetry.optional_workloads_paused
-                : prev.optional_workloads_paused,
-          }
-        : prev,
-    );
-  }, [resourceTelemetry]);
-
-  useEffect(() => {
-    if (wsConnected) return;
-    const fallbackTimer = window.setInterval(() => {
-      void refreshAll();
-    }, 8000);
-    return () => window.clearInterval(fallbackTimer);
-  }, [wsConnected, refreshAll]);
-
-  const handleSelectProfile = async (mode: ProfileSelectionMode, profile?: OperationalProfileId) => {
+  const handleSelectProfile = async (
+    mode: ProfileSelectionMode,
+    profile?: OperationalProfileId,
+  ) => {
     setBusyAction(true);
     try {
       const resolvedProfile =
-        mode === 'Manual'
-          ? (profile ?? status?.effective_profile ?? status?.requested_profile ?? 'Balanced')
+        mode === "Manual"
+          ? (profile ?? status?.effective_profile ?? status?.requested_profile ?? "Balanced")
           : profile;
-      await resourcesApi.selectProfile({
-        mode,
-        profile: resolvedProfile,
-        custom_profile: resolvedProfile === 'Custom' ? customDraft : undefined,
-      });
-      await refreshAll();
+      const payload: {
+        mode: ProfileSelectionMode;
+        profile?: OperationalProfileId;
+        custom_profile?: CustomProfileOverrides;
+      } = { mode };
+      if (resolvedProfile !== undefined) payload.profile = resolvedProfile;
+      if (resolvedProfile === "Custom") payload.custom_profile = customDraft;
+      await resourcesApi.selectProfile(payload);
+      setActionError(null);
+      await refreshResources();
     } catch (err) {
-      setError(extractErrorMessage(err, 'Erro ao alterar perfil.'));
+      setActionError(extractErrorMessage(err, "Erro ao alterar perfil."));
     } finally {
       setBusyAction(false);
     }
@@ -142,13 +106,17 @@ export const ResourcesPage: React.FC = () => {
       } else {
         await resourcesApi.pauseOptional();
       }
-      await refreshAll();
+      setActionError(null);
+      await refreshResources();
     } catch (err) {
-      setError(extractErrorMessage(err, 'Erro ao alternar pausa operacional.'));
+      setActionError(extractErrorMessage(err, "Erro ao alternar pausa operacional."));
     } finally {
       setBusyAction(false);
     }
   };
+
+  const error = actionError ?? loadError;
+
   if (loading && !status) {
     return (
       <div className="p-6 text-slate-300">
@@ -163,7 +131,8 @@ export const ResourcesPage: React.FC = () => {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Gerenciamento de Recursos</h1>
           <p className="text-sm text-slate-400">
-            Controle adaptativo local, orçamentos de CPU/RAM/VRAM, políticas térmicas e histórico de decisões.
+            Controle adaptativo local, orçamentos de CPU/RAM/VRAM, políticas térmicas e histórico de
+            decisões.
           </p>
         </div>
 
@@ -171,7 +140,7 @@ export const ResourcesPage: React.FC = () => {
           {status && (
             <span
               className={`px-3 py-1 rounded-full text-xs font-medium border ${
-                STATE_BADGE[status.operational_state] ?? STATE_BADGE.NORMAL
+                STATE_BADGE[status.operational_state] ?? STATE_BADGE["NORMAL"]
               }`}
             >
               Estado: {status.operational_state}
@@ -180,7 +149,7 @@ export const ResourcesPage: React.FC = () => {
           <button
             type="button"
             disabled={busyAction}
-            onClick={() => void handleSelectProfile('Automatic')}
+            onClick={() => void handleSelectProfile("Automatic")}
             className="px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50"
           >
             Modo Automático
@@ -191,7 +160,9 @@ export const ResourcesPage: React.FC = () => {
             onClick={() => void handleTogglePause()}
             className="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-50"
           >
-            {status?.optional_workloads_paused ? 'Retomar Cargas Opcionais' : 'Pausar Cargas Opcionais'}
+            {status?.optional_workloads_paused
+              ? "Retomar Cargas Opcionais"
+              : "Pausar Cargas Opcionais"}
           </button>
         </div>
       </div>
@@ -202,14 +173,22 @@ export const ResourcesPage: React.FC = () => {
         </div>
       )}
 
+      {status && isStale && (
+        <div className="p-3 rounded-lg bg-amber-950/60 border border-amber-700 text-amber-200 text-sm">
+          Dados desatualizados — exibindo a última amostra válida. O WebSocket está desconectado e a
+          reconexão automática está ativa; nenhum polling paralelo é usado para compensar a
+          desconexão.
+        </div>
+      )}
+
       <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-2">
         {(
           [
-            ['overview', 'Visão Geral'],
-            ['profiles', 'Perfis Operacionais'],
-            ['budgets', 'Orçamentos e Limites'],
-            ['decisions', 'Histórico de Decisões'],
-            ['workloads', 'Cargas e Agendador'],
+            ["overview", "Visão Geral"],
+            ["profiles", "Perfis Operacionais"],
+            ["budgets", "Orçamentos e Limites"],
+            ["decisions", "Histórico de Decisões"],
+            ["workloads", "Cargas e Agendador"],
           ] as [ResourceTab, string][]
         ).map(([tabKey, label]) => (
           <button
@@ -218,8 +197,8 @@ export const ResourcesPage: React.FC = () => {
             onClick={() => setActiveTab(tabKey)}
             className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
               activeTab === tabKey
-                ? 'bg-slate-800 text-white border border-slate-600'
-                : 'text-slate-400 hover:text-slate-200'
+                ? "bg-slate-800 text-white border border-slate-600"
+                : "text-slate-400 hover:text-slate-200"
             }`}
           >
             {label}
@@ -227,7 +206,7 @@ export const ResourcesPage: React.FC = () => {
         ))}
       </div>
 
-      {activeTab === 'overview' && status && budget && (
+      {activeTab === "overview" && status && budget && (
         <div className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800">
@@ -249,8 +228,8 @@ export const ResourcesPage: React.FC = () => {
                 {status.target_fps} FPS • {status.processing_resolution}
               </div>
               <div className="mt-2 text-xs text-slate-400">
-                Workers Permitidos: {status.allowed_workers} • Opcionais:{' '}
-                {status.optional_workloads_paused ? 'Pausadas' : 'Ativas'}
+                Workers Permitidos: {status.allowed_workers} • Opcionais:{" "}
+                {status.optional_workloads_paused ? "Pausadas" : "Ativas"}
               </div>
             </div>
 
@@ -260,7 +239,7 @@ export const ResourcesPage: React.FC = () => {
                 {budget.ram.nexa_additional_budget_mb.toFixed(0)} MB
               </div>
               <div className="mt-2 text-xs text-slate-400">
-                Disponível SO: {budget.ram.os_available_mb.toFixed(0)} MB • Reserva Windows:{' '}
+                Disponível SO: {budget.ram.os_available_mb.toFixed(0)} MB • Reserva Windows:{" "}
                 {budget.ram.windows_reserve_mb.toFixed(0)} MB
               </div>
             </div>
@@ -270,7 +249,7 @@ export const ResourcesPage: React.FC = () => {
               <div className="mt-1 text-xl font-semibold text-white">
                 {status.thermal.highest_celsius !== null
                   ? `${status.thermal.highest_celsius.toFixed(1)} °C`
-                  : 'Sensor Indisponível'}
+                  : "Sensor Indisponível"}
               </div>
               <div className="mt-2 text-xs text-slate-400">
                 Térmica: {status.thermal.state} • Energia: {status.power.mode}
@@ -294,7 +273,7 @@ export const ResourcesPage: React.FC = () => {
           </div>
         </div>
       )}
-      {activeTab === 'profiles' && profiles && (
+      {activeTab === "profiles" && profiles && (
         <div className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {profiles.profiles.map((prof) => {
@@ -305,8 +284,8 @@ export const ResourcesPage: React.FC = () => {
                   key={prof.profile}
                   className={`p-4 rounded-xl border ${
                     isEffective
-                      ? 'bg-indigo-950/30 border-indigo-500'
-                      : 'bg-slate-900/80 border-slate-800'
+                      ? "bg-indigo-950/30 border-indigo-500"
+                      : "bg-slate-900/80 border-slate-800"
                   }`}
                 >
                   <div className="flex items-center justify-between">
@@ -336,7 +315,7 @@ export const ResourcesPage: React.FC = () => {
                   <button
                     type="button"
                     disabled={busyAction}
-                    onClick={() => void handleSelectProfile('Manual', prof.profile)}
+                    onClick={() => void handleSelectProfile("Manual", prof.profile)}
                     className="mt-4 w-full py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-50"
                   >
                     Aplicar Perfil Manualmente
@@ -414,7 +393,7 @@ export const ResourcesPage: React.FC = () => {
         </div>
       )}
 
-      {activeTab === 'budgets' && budget && (
+      {activeTab === "budgets" && budget && (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2 text-xs">
             <h3 className="text-sm font-medium text-white">Orçamento de CPU</h3>
@@ -430,7 +409,9 @@ export const ResourcesPage: React.FC = () => {
             <div>Total: {budget.ram.total_mb.toFixed(0)} MB</div>
             <div>Disponível SO: {budget.ram.os_available_mb.toFixed(0)} MB</div>
             <div>Reserva Windows: {budget.ram.windows_reserve_mb.toFixed(0)} MB</div>
-            <div>Orçamento Adicional Nexa: {budget.ram.nexa_additional_budget_mb.toFixed(0)} MB</div>
+            <div>
+              Orçamento Adicional Nexa: {budget.ram.nexa_additional_budget_mb.toFixed(0)} MB
+            </div>
             <div className="text-slate-400">{budget.ram.reason}</div>
           </div>
 
@@ -440,19 +421,23 @@ export const ResourcesPage: React.FC = () => {
               <>
                 <div>GPU: {budget.vram.adapter_name}</div>
                 <div>
-                  Livre / Total: {budget.vram.free_mb?.toFixed(0)} /{' '}
+                  Livre / Total: {budget.vram.free_mb?.toFixed(0)} /{" "}
                   {budget.vram.total_dedicated_mb?.toFixed(0)} MB
                 </div>
-                <div>Orçamento Adicional Nexa: {budget.vram.nexa_additional_budget_mb.toFixed(0)} MB</div>
+                <div>
+                  Orçamento Adicional Nexa: {budget.vram.nexa_additional_budget_mb.toFixed(0)} MB
+                </div>
               </>
             ) : (
-              <div className="text-amber-300">VRAM dedicada indisponível ({budget.vram.provider})</div>
+              <div className="text-amber-300">
+                VRAM dedicada indisponível ({budget.vram.provider})
+              </div>
             )}
             <div className="text-slate-400">{budget.vram.reason}</div>
           </div>
         </div>
       )}
-      {activeTab === 'decisions' && decisions && (
+      {activeTab === "decisions" && decisions && (
         <div className="space-y-3">
           <div className="text-xs text-slate-400">
             Total registrado: {decisions.total_recorded} (retenção máxima: {decisions.max_history})
@@ -476,7 +461,7 @@ export const ResourcesPage: React.FC = () => {
                   </div>
                   <div className="text-slate-200">Motivo: {dec.reason}</div>
                   <div className="text-indigo-300">
-                    Transição: {dec.previous_profile} → {dec.applied_profile} (Recomendado:{' '}
+                    Transição: {dec.previous_profile} → {dec.applied_profile} (Recomendado:{" "}
                     {dec.recommended_profile} • Status: {dec.outcome})
                   </div>
                   <div className="text-slate-400">
@@ -489,10 +474,12 @@ export const ResourcesPage: React.FC = () => {
         </div>
       )}
 
-      {activeTab === 'workloads' && workloads && (
+      {activeTab === "workloads" && workloads && (
         <div className="space-y-4">
           <div className="p-4 rounded-xl bg-slate-900/80 border border-slate-800 text-xs grid grid-cols-2 md:grid-cols-4 gap-3">
-            <div>Fila Atual: {workloads.scheduler.queued_tasks} / {workloads.scheduler.max_queue_size}</div>
+            <div>
+              Fila Atual: {workloads.scheduler.queued_tasks} / {workloads.scheduler.max_queue_size}
+            </div>
             <div>Em Execução: {workloads.scheduler.running_tasks}</div>
             <div>Concluídas: {workloads.scheduler.completed_tasks}</div>
             <div>Rejeitadas (Contrapressão): {workloads.scheduler.rejected_backpressure_tasks}</div>

@@ -29,8 +29,8 @@ use tokio_tungstenite::{
 
 pub const BACKEND_HOST: &str = "127.0.0.1";
 pub const BACKEND_PORT: u16 = 8765;
-pub const EXPECTED_BACKEND_VERSION: &str = "0.6.1";
-pub const EXPECTED_PROTOCOL_VERSION: &str = "0.6.1";
+pub const EXPECTED_BACKEND_VERSION: &str = "0.6.2";
+pub const EXPECTED_PROTOCOL_VERSION: &str = "0.6.2";
 pub const MAX_LOG_ENTRIES: usize = 500;
 pub const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 
@@ -468,6 +468,368 @@ pub struct ServiceDescriptor {
 pub struct ServicesListResponse {
     pub services: Vec<ServiceDescriptor>,
 }
+// ---------------------------------------------------------------------------
+// Contratos de recursos — Fase 06.2
+// Espelham os schemas Pydantic de backend/app/schemas/resources.py (fonte de
+// verdade). Sem `Value` genérico, sem `#[serde(flatten)] extra`: payloads com
+// tipos errados, campos ausentes ou versão divergente são rejeitados na
+// desserialização. Campos enumerados chegam como String (toleram novos
+// valores do backend); a validação de valores permitidos acontece nas
+// funções de validação de corpo/contrato abaixo e nos schemas Zod.
+// ---------------------------------------------------------------------------
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HysteresisPolicyConfig {
+    pub evaluation_interval_seconds: f64,
+    pub persistent_pressure_seconds: f64,
+    pub recovery_window_seconds: f64,
+    pub min_change_interval_seconds: f64,
+    pub immediate_emergency_bypass: bool,
+    pub cpu_reduce_threshold_percent: f64,
+    pub cpu_recover_threshold_percent: f64,
+    pub ram_reduce_threshold_percent: f64,
+    pub ram_recover_threshold_percent: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PowerPoliciesConfig {
+    pub on_ac_profile_cap: String,
+    pub battery_above_50_profile_cap: String,
+    pub battery_20_to_50_profile_cap: String,
+    pub battery_below_20_profile_cap: String,
+    pub battery_below_10_suspend_optional: bool,
+    pub unknown_power_conservative: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ThermalPoliciesConfig {
+    pub gpu_elevated_celsius: f64,
+    pub gpu_critical_celsius: f64,
+    pub cpu_elevated_celsius: f64,
+    pub cpu_critical_celsius: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CustomProfileOverrides {
+    pub target_fps: u32,
+    pub resolution_width: u32,
+    pub resolution_height: u32,
+    pub max_workers: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResourcePolicyConfig {
+    pub contract_version: String,
+    pub selection_mode: String,
+    pub requested_profile: String,
+    pub windows_ram_reserve_mb: u32,
+    pub vram_reserve_mb: u32,
+    pub max_scheduler_queue_size: u32,
+    pub max_decision_history: u32,
+    pub hysteresis: HysteresisPolicyConfig,
+    pub power: PowerPoliciesConfig,
+    pub thermal: ThermalPoliciesConfig,
+    pub custom_profile: CustomProfileOverrides,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProfileTargetsConfig {
+    pub profile: String,
+    pub label: String,
+    pub description: String,
+    pub target_fps: u32,
+    pub processing_resolution: String,
+    pub resolution_width: u32,
+    pub resolution_height: u32,
+    pub min_workers: u32,
+    pub max_workers: u32,
+    #[serde(default)]
+    pub experimental: bool,
+    #[serde(default = "default_true")]
+    pub configurable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RAMBudgetSnapshot {
+    pub total_mb: f64,
+    pub os_available_mb: f64,
+    pub used_total_mb: f64,
+    pub nexa_rss_mb: f64,
+    pub windows_reserve_mb: f64,
+    pub nexa_additional_budget_mb: f64,
+    pub allocated_internal_mb: f64,
+    pub remaining_internal_budget_mb: f64,
+    pub usage_percent: f64,
+    pub pressure: String,
+    pub can_allocate_heavy: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VRAMBudgetSnapshot {
+    pub available: bool,
+    pub provider: String,
+    pub adapter_name: Option<String>,
+    pub total_dedicated_mb: Option<f64>,
+    pub used_mb: Option<f64>,
+    pub free_mb: Option<f64>,
+    pub reserve_mb: f64,
+    pub nexa_additional_budget_mb: f64,
+    pub allocated_internal_mb: f64,
+    pub remaining_internal_budget_mb: f64,
+    pub pressure: String,
+    pub recommended_behavior: String,
+    pub conservative_policy_active: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CPUBudgetSnapshot {
+    pub logical_cores: u32,
+    pub physical_cores: Option<u32>,
+    pub instant_usage_percent: f64,
+    pub moving_average_percent: f64,
+    pub process_usage_percent: f64,
+    pub pressure: String,
+    pub recommended_max_workers: u32,
+    pub throttle_non_essential: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResourceBudgetResponse {
+    pub contract_version: String,
+    pub timestamp: String,
+    pub operational_state: String,
+    pub effective_profile: String,
+    pub cpu: CPUBudgetSnapshot,
+    pub ram: RAMBudgetSnapshot,
+    pub vram: VRAMBudgetSnapshot,
+    pub target_fps: u32,
+    pub processing_resolution: String,
+    pub allowed_workers: u32,
+    pub optional_workloads_paused: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ThermalAssessmentSnapshot {
+    pub state: String,
+    pub reliable_sensors_count: u32,
+    pub highest_celsius: Option<f64>,
+    pub highest_component: Option<String>,
+    pub throttling_detected: bool,
+    pub is_stale: bool,
+    pub recommended_action: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PowerAssessmentSnapshot {
+    pub mode: String,
+    pub on_ac_power: Option<bool>,
+    pub battery_present: Option<bool>,
+    pub battery_percent: Option<f64>,
+    pub power_plan: Option<String>,
+    pub profile_cap: String,
+    pub suspend_optional_recommended: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResourceDecisionRecord {
+    pub decision_id: String,
+    pub timestamp: String,
+    pub origin: String,
+    pub reason: String,
+    pub previous_profile: String,
+    pub recommended_profile: String,
+    pub applied_profile: String,
+    pub outcome: String,
+    pub evidence: Vec<String>,
+    pub result_summary: String,
+    pub recovery_condition: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConsumerModuleEntry {
+    pub module_id: String,
+    pub display_name: String,
+    pub planned_phase: String,
+    pub implemented: bool,
+    pub operational: bool,
+    pub priority: String,
+    pub state: String,
+    pub requested_ram_mb: f64,
+    pub granted_ram_mb: f64,
+    pub requested_vram_mb: f64,
+    pub granted_vram_mb: f64,
+    #[serde(default = "default_true")]
+    pub supports_load_reduction: bool,
+    #[serde(default = "default_true")]
+    pub supports_cancellation: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SchedulerStatsSnapshot {
+    pub lifecycle_state: String,
+    pub max_queue_size: u32,
+    pub max_concurrency: u32,
+    pub max_p0_concurrency: u32,
+    pub queued_tasks: u32,
+    pub running_tasks: u32,
+    pub active_p0_tasks: u32,
+    pub completed_tasks: u32,
+    pub cancelled_tasks: u32,
+    pub rejected_backpressure_tasks: u32,
+    pub admission_denied_tasks: u32,
+    pub timed_out_tasks: u32,
+    pub reserved_ram_mb: f64,
+    pub reserved_vram_mb: f64,
+    pub last_admission_reason: Option<String>,
+    pub queue_by_priority: HashMap<String, u32>,
+    pub accepting_optional_workloads: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResourceStatusResponse {
+    pub contract_version: String,
+    pub timestamp: String,
+    pub operational_state: String,
+    pub selection_mode: String,
+    pub hardware_tier: String,
+    pub requested_profile: String,
+    pub recommended_profile: String,
+    pub effective_profile: String,
+    pub target_fps: u32,
+    pub processing_resolution: String,
+    pub allowed_workers: u32,
+    pub optional_workloads_paused: bool,
+    pub restriction_reasons: Vec<String>,
+    pub cpu_pressure: String,
+    pub ram_pressure: String,
+    pub vram_pressure: String,
+    pub thermal: ThermalAssessmentSnapshot,
+    pub power: PowerAssessmentSnapshot,
+    pub scheduler: SchedulerStatsSnapshot,
+    pub last_evaluation_duration_ms: f64,
+    pub evaluation_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResourceProfilesResponse {
+    pub contract_version: String,
+    pub selection_mode: String,
+    pub hardware_tier: String,
+    pub requested_profile: String,
+    pub effective_profile: String,
+    pub profiles: Vec<ProfileTargetsConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResourceDecisionsResponse {
+    pub contract_version: String,
+    pub total_recorded: usize,
+    pub max_history: usize,
+    pub decisions: Vec<ResourceDecisionRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResourceWorkloadsResponse {
+    pub contract_version: String,
+    pub consumers: Vec<ConsumerModuleEntry>,
+    pub scheduler: SchedulerStatsSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResourceDiagnosticsResponse {
+    pub contract_version: String,
+    pub timestamp: String,
+    pub operational_state: String,
+    pub engine_running: bool,
+    pub evaluation_interval_seconds: f64,
+    pub last_evaluation_duration_ms: f64,
+    pub avg_evaluation_duration_ms: f64,
+    pub evaluation_count: u64,
+    pub nvml_available: bool,
+    pub reliable_thermal_sensors: u32,
+    pub telemetry_stale: bool,
+    pub hysteresis_active_hold: bool,
+    pub seconds_since_last_profile_change: f64,
+    pub persistent_pressure_duration_seconds: f64,
+    pub recovery_stable_duration_seconds: f64,
+    pub safety_guarantees: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResourceStreamSummary {
+    pub contract_version: String,
+    pub operational_state: String,
+    pub selection_mode: String,
+    pub hardware_tier: String,
+    pub requested_profile: String,
+    pub effective_profile: String,
+    pub target_fps: u32,
+    pub processing_resolution: String,
+    pub allowed_workers: u32,
+    pub optional_workloads_paused: bool,
+    pub cpu_moving_average_percent: f64,
+    pub cpu_pressure: String,
+    pub ram_available_mb: f64,
+    pub nexa_ram_budget_mb: f64,
+    pub ram_pressure: String,
+    pub vram_available: bool,
+    pub vram_free_mb: Option<f64>,
+    pub nexa_vram_budget_mb: f64,
+    pub vram_pressure: String,
+    pub thermal_state: String,
+    pub highest_temp_celsius: Option<f64>,
+    pub power_mode: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub evaluation_sequence: u64,
+    #[serde(default)]
+    pub is_stale: bool,
+    pub restriction_reasons: Vec<String>,
+    pub recent_decisions: Vec<ResourceDecisionRecord>,
+    #[serde(default)]
+    pub budget: Option<ResourceBudgetResponse>,
+    #[serde(default)]
+    pub scheduler: Option<SchedulerStatsSnapshot>,
+}
+
+/// Corpo de POST /profile/select (e /profile). Validado antes do envio.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProfileSelectRequest {
+    pub mode: String,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub custom_profile: Option<CustomProfileOverrides>,
+}
+
+/// Corpo de POST /policies. Todos os campos são opcionais; intervalos
+/// validados em `validate_post_body`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ResourcePolicyUpdateRequest {
+    #[serde(default)]
+    pub windows_ram_reserve_mb: Option<u32>,
+    #[serde(default)]
+    pub vram_reserve_mb: Option<u32>,
+    #[serde(default)]
+    pub hysteresis: Option<HysteresisPolicyConfig>,
+    #[serde(default)]
+    pub power: Option<PowerPoliciesConfig>,
+    #[serde(default)]
+    pub thermal: Option<ThermalPoliciesConfig>,
+    #[serde(default)]
+    pub custom_profile: Option<CustomProfileOverrides>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TelemetryPacket {
     #[serde(rename = "type")]
@@ -482,52 +844,7 @@ pub struct TelemetryPacket {
     #[serde(default)]
     pub hardware: Option<HardwareMetricsResponse>,
     #[serde(default)]
-    pub resources: Option<Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ResourceStatusResponse {
-    pub protocol_version: String,
-    pub operational_state: String,
-    pub desired_profile: String,
-    pub effective_profile: String,
-    pub selection_mode: String,
-    pub profile_reason: String,
-    pub restriction_reasons: Vec<String>,
-    #[serde(flatten)]
-    pub extra: HashMap<String, Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ResourceBudgetResponse {
-    pub protocol_version: String,
-    pub effective_profile: String,
-    pub allowed_workers: u32,
-    pub max_batch_size: u32,
-    pub cache_limit_mb: f64,
-    #[serde(flatten)]
-    pub extra: HashMap<String, Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ResourceDecisionsResponse {
-    pub protocol_version: String,
-    pub total_recorded: usize,
-    pub decisions: Vec<Value>,
-    #[serde(flatten)]
-    pub extra: HashMap<String, Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[allow(dead_code)]
-pub struct ResourceProfileUpdateResponse {
-    pub accepted: bool,
-    pub desired_profile: String,
-    pub effective_profile: String,
-    pub selection_mode: String,
-    pub reason: String,
-    #[serde(flatten)]
-    pub extra: HashMap<String, Value>,
+    pub resources: Option<ResourceStreamSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -586,6 +903,21 @@ pub fn parse_and_validate_telemetry_packet(
         }
         if hw.sample_sequence == 0 {
             return Err("Contrato hardware invalido: sample_sequence deve ser >= 1.".to_string());
+        }
+    }
+    if let Some(ref res) = packet.resources {
+        if !res.contract_version.trim().is_empty()
+            && res.contract_version.trim() != EXPECTED_PROTOCOL_VERSION
+        {
+            return Err(format!(
+                "Contrato resources incompativel: esperado {}, recebido {}",
+                EXPECTED_PROTOCOL_VERSION, res.contract_version
+            ));
+        }
+        if res.evaluation_sequence == 0 && !res.session_id.is_empty() {
+            return Err(
+                "Contrato resources invalido: evaluation_sequence deve ser >= 1 quando há sessão.".to_string(),
+            );
         }
     }
     if let Some(pid) = expected_pid {
@@ -1988,7 +2320,7 @@ impl BackendBridge {
 
             | "/api/v1/services" | "/api/v1/hardware/info" | "/api/v1/hardware/metrics"
             | "/api/v1/hardware/capabilities" | "/api/v1/hardware/gpus" | "/api/v1/hardware/diagnostics"
-            | "/api/v1/resources/status" | "/api/v1/resources/budget" | "/api/v1/resources/profiles" | "/api/v1/resources/decisions" | "/api/v1/resources/workloads" | "/api/v1/resources/policies" => Ok(base_path.to_string()),
+            | "/api/v1/resources/status" | "/api/v1/resources/budget" | "/api/v1/resources/profiles" | "/api/v1/resources/decisions" | "/api/v1/resources/workloads" | "/api/v1/resources/policies" | "/api/v1/resources/diagnostics" => Ok(base_path.to_string()),
             _ => Err(BackendDiagnosticIssue {
                 code: "ENDPOINT_NOT_ALLOWED".into(),
                 severity: "error".into(),
@@ -1999,8 +2331,81 @@ impl BackendBridge {
         }
     }
 
+    pub fn validate_post_body(path: &str, body: &Option<Value>) -> Result<(), BackendDiagnosticIssue> {
+        let invalid = |detail: String| BackendDiagnosticIssue {
+            code: "INVALID_POST_BODY".into(),
+            severity: "error".into(),
+            title: "Corpo POST invalido".into(),
+            detail,
+            action_hint: "Confira os campos da requisicao antes de enviar.".into(),
+        };
+        match path {
+            "/api/v1/resources/profile/select" | "/api/v1/resources/profile" => {
+                let Some(payload) = body else {
+                    return Err(invalid("POST de perfil exige corpo JSON com 'mode'.".into()));
+                };
+                let req: ProfileSelectRequest = serde_json::from_value(payload.clone())
+                    .map_err(|e| invalid(format!("Corpo de seleção de perfil inválido: {e}")))?;
+                if req.mode != "Automatic" && req.mode != "Manual" {
+                    return Err(invalid(format!("'mode' deve ser 'Automatic' ou 'Manual', recebido '{}'.", req.mode)));
+                }
+                if req.mode == "Manual" {
+                    match req.profile.as_deref() {
+                        None => {
+                            return Err(invalid(
+                                "Quando mode='Manual', o campo 'profile' é obrigatório.".into(),
+                            ))
+                        }
+                        Some(p)
+                            if !["Minimal", "Low", "Balanced", "High", "Extreme", "Custom"]
+                                .contains(&p) =>
+                        {
+                            return Err(invalid(format!("Perfil desconhecido: '{p}'.")));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+            "/api/v1/resources/policies" => {
+                let Some(payload) = body else {
+                    return Err(invalid("POST de políticas exige corpo JSON.".into()));
+                };
+                let req: ResourcePolicyUpdateRequest = serde_json::from_value(payload.clone())
+                    .map_err(|e| invalid(format!("Corpo de atualização de políticas inválido: {e}")))?;
+                if let Some(v) = req.windows_ram_reserve_mb {
+                    if !(512..=32768).contains(&v) {
+                        return Err(invalid(format!(
+                            "windows_ram_reserve_mb={v} fora do intervalo permitido (512..32768)."
+                        )));
+                    }
+                }
+                if let Some(v) = req.vram_reserve_mb {
+                    if !(128..=16384).contains(&v) {
+                        return Err(invalid(format!(
+                            "vram_reserve_mb={v} fora do intervalo permitido (128..16384)."
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            "/api/v1/resources/pause" | "/api/v1/resources/resume" => {
+                if let Some(payload) = body {
+                    if !payload.is_null() {
+                        return Err(invalid(format!(
+                            "{path} não aceita corpo de requisição."
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub async fn fetch_authenticated_post(&self, path: &str, body: Option<Value>) -> Result<Value, BackendDiagnosticIssue> {
         Self::validate_post_endpoint(path)?;
+        Self::validate_post_body(path, &body)?;
 
         let token = {
             let guard = self.inner.lock().unwrap();
@@ -2049,7 +2454,12 @@ impl BackendBridge {
             action_hint: "Verifique a compatibilidade de versao do backend.".into(),
         };
         let validated: Result<Value, serde_json::Error> = match path {
-            "/api/v1/resources/profile" | "/api/v1/resources/profile/select" | "/api/v1/resources/policies" | "/api/v1/resources/pause" | "/api/v1/resources/resume" => Ok(resp.json::<Value>().await.map_err(contract_err)?),
+            "/api/v1/resources/profile" | "/api/v1/resources/profile/select" | "/api/v1/resources/pause" | "/api/v1/resources/resume" => {
+                serde_json::to_value(resp.json::<ResourceStatusResponse>().await.map_err(contract_err)?)
+            }
+            "/api/v1/resources/policies" => {
+                serde_json::to_value(resp.json::<ResourcePolicyConfig>().await.map_err(contract_err)?)
+            }
             _ => unreachable!(),
         };
         validated.map_err(|e| BackendDiagnosticIssue {
@@ -2123,7 +2533,10 @@ impl BackendBridge {
             "/api/v1/resources/status" => serde_json::to_value(resp.json::<ResourceStatusResponse>().await.map_err(contract_err)?),
             "/api/v1/resources/budget" => serde_json::to_value(resp.json::<ResourceBudgetResponse>().await.map_err(contract_err)?),
             "/api/v1/resources/decisions" => serde_json::to_value(resp.json::<ResourceDecisionsResponse>().await.map_err(contract_err)?),
-            "/api/v1/resources/profiles" | "/api/v1/resources/workloads" | "/api/v1/resources/policies" => Ok(resp.json::<Value>().await.map_err(contract_err)?),
+            "/api/v1/resources/profiles" => serde_json::to_value(resp.json::<ResourceProfilesResponse>().await.map_err(contract_err)?),
+            "/api/v1/resources/workloads" => serde_json::to_value(resp.json::<ResourceWorkloadsResponse>().await.map_err(contract_err)?),
+            "/api/v1/resources/policies" => serde_json::to_value(resp.json::<ResourcePolicyConfig>().await.map_err(contract_err)?),
+            "/api/v1/resources/diagnostics" => serde_json::to_value(resp.json::<ResourceDiagnosticsResponse>().await.map_err(contract_err)?),
             _ => {
                 return Err(BackendDiagnosticIssue {
                     code: "ENDPOINT_NOT_ALLOWED".into(),
@@ -2223,7 +2636,7 @@ mod tests {
 
     #[test]
     fn test_backend_version_validation() {
-        assert!(validate_backend_version("0.6.1").is_ok());
+        assert!(validate_backend_version("0.6.2").is_ok());
         let err = validate_backend_version("0.1.0").unwrap_err();
         assert_eq!(err.code, "VERSION_MISMATCH");
         assert!(err.is_permanent());
@@ -2237,7 +2650,7 @@ mod tests {
             "sequence": 7,
             "instance_id": "inst-abc",
             "pid": 1234,
-            "protocol_version": "0.6.1",
+            "protocol_version": "0.6.2",
             "metrics": {
                 "timestamp": "2026-01-01T00:00:00Z",
                 "cache": {},
@@ -2260,7 +2673,7 @@ mod tests {
             "status": "ok",
             "id": "hb-1-1",
             "instance_id": "inst-abc",
-            "protocol_version": "0.6.1",
+            "protocol_version": "0.6.2",
             "pid": 1234,
             "timestamp": "2026-01-01T00:00:00Z"
         })
@@ -2279,7 +2692,7 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = [0u8; 512];
                 let _ = stream.read(&mut buf).await;
-                let body = r#"{"name":"nexa-backend","version":"0.6.1","environment":"dev"}"#;
+                let body = r#"{"name":"nexa-backend","version":"0.6.2","environment":"dev"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -2454,7 +2867,7 @@ mod tests {
             "sequence": 12,
             "instance_id": "inst-hw-1",
             "pid": 4321,
-            "protocol_version": "0.6.1",
+            "protocol_version": "0.6.2",
             "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
             "services": {},
             "hardware": base_hardware
@@ -2496,7 +2909,7 @@ mod tests {
                 "sequence": 13,
                 "instance_id": "inst-hw-1",
                 "pid": 4321,
-                "protocol_version": "0.6.1",
+                "protocol_version": "0.6.2",
                 "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
                 "services": {},
                 "hardware": invalid_hw
@@ -2576,5 +2989,145 @@ mod tests {
         assert_eq!(refreshed.ram_total_mb, 16384.0);
 
         let _ = server_task.await;
+    }
+
+    #[test]
+    fn test_resources_get_allowlist_includes_diagnostics() {
+        assert!(BackendBridge::validate_get_endpoint("/api/v1/resources/diagnostics").is_ok());
+        assert!(BackendBridge::validate_get_endpoint("/api/v1/resources/status").is_ok());
+        assert!(BackendBridge::validate_get_endpoint("/api/v1/resources/decisions?limit=100").is_ok());
+        assert!(BackendBridge::validate_get_endpoint("/api/v1/resources/decisions?limit=501").is_err());
+        assert!(BackendBridge::validate_get_endpoint("/api/v1/resources/unknown").is_err());
+        assert!(BackendBridge::validate_get_endpoint("/api/v1/resources/status?limit=10").is_err());
+    }
+
+    #[test]
+    fn test_resources_post_body_validation() {
+        let valid_select = serde_json::json!({"mode": "Manual", "profile": "Low"});
+        assert!(BackendBridge::validate_post_body(
+            "/api/v1/resources/profile/select",
+            &Some(valid_select)
+        )
+        .is_ok());
+
+        let manual_no_profile = serde_json::json!({"mode": "Manual"});
+        assert!(BackendBridge::validate_post_body(
+            "/api/v1/resources/profile/select",
+            &Some(manual_no_profile)
+        )
+        .is_err());
+
+        let bad_mode = serde_json::json!({"mode": "Forcibly", "profile": "Low"});
+        assert!(BackendBridge::validate_post_body(
+            "/api/v1/resources/profile/select",
+            &Some(bad_mode)
+        )
+        .is_err());
+
+        let bad_profile = serde_json::json!({"mode": "Manual", "profile": "Turbo"});
+        assert!(BackendBridge::validate_post_body(
+            "/api/v1/resources/profile/select",
+            &Some(bad_profile)
+        )
+        .is_err());
+
+        let valid_policies = serde_json::json!({"windows_ram_reserve_mb": 2048});
+        assert!(BackendBridge::validate_post_body("/api/v1/resources/policies", &Some(valid_policies))
+            .is_ok());
+
+        let out_of_range = serde_json::json!({"windows_ram_reserve_mb": 100});
+        assert!(BackendBridge::validate_post_body("/api/v1/resources/policies", &Some(out_of_range))
+            .is_err());
+
+        let with_body = serde_json::json!({"unexpected": true});
+        assert!(BackendBridge::validate_post_body("/api/v1/resources/pause", &Some(with_body)).is_err());
+        assert!(BackendBridge::validate_post_body("/api/v1/resources/resume", &None).is_ok());
+        assert!(BackendBridge::validate_post_body("/api/v1/resources/pause", &Some(serde_json::Value::Null))
+            .is_ok());
+    }
+
+    #[test]
+    fn test_telemetry_resources_contract_validation() {
+        let summary = serde_json::json!({
+            "contract_version": "0.6.2",
+            "operational_state": "NORMAL",
+            "selection_mode": "Automatic",
+            "hardware_tier": "Balanced",
+            "requested_profile": "Balanced",
+            "effective_profile": "Balanced",
+            "target_fps": 30,
+            "processing_resolution": "720p",
+            "allowed_workers": 2,
+            "optional_workloads_paused": false,
+            "cpu_moving_average_percent": 10.0,
+            "cpu_pressure": "Normal",
+            "ram_available_mb": 8000.0,
+            "nexa_ram_budget_mb": 4000.0,
+            "ram_pressure": "low",
+            "vram_available": true,
+            "vram_free_mb": 6000.0,
+            "nexa_vram_budget_mb": 4000.0,
+            "vram_pressure": "Normal",
+            "thermal_state": "Normal",
+            "highest_temp_celsius": 55.0,
+            "power_mode": "ac_full",
+            "session_id": "inst-res-1",
+            "evaluation_sequence": 3,
+            "is_stale": false,
+            "restriction_reasons": [],
+            "recent_decisions": [],
+            "budget": null,
+            "scheduler": null
+        });
+        let valid = serde_json::json!({
+            "type": "telemetry",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "sequence": 9,
+            "instance_id": "inst-res-1",
+            "pid": 777,
+            "protocol_version": "0.6.2",
+            "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
+            "services": {},
+            "resources": summary
+        })
+        .to_string();
+        let parsed = parse_and_validate_telemetry_packet(&valid, "inst-res-1", Some(777))
+            .expect("Resumo de recursos tipado valido deve ser aceito");
+        let res = parsed.resources.expect("Campo resources deve ser preservado");
+        assert_eq!(res.evaluation_sequence, 3);
+        assert_eq!(res.effective_profile, "Balanced");
+
+        let mut bad_type = summary.clone();
+        bad_type["target_fps"] = serde_json::json!("trinta");
+        let pkt_bad_type = serde_json::json!({
+            "type": "telemetry", "timestamp": "2026-01-01T00:00:00Z", "sequence": 10,
+            "instance_id": "inst-res-1", "pid": 777, "protocol_version": "0.6.2",
+            "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
+            "services": {}, "resources": bad_type
+        })
+        .to_string();
+        assert!(parse_and_validate_telemetry_packet(&pkt_bad_type, "inst-res-1", Some(777)).is_err());
+
+        let mut bad_version = summary.clone();
+        bad_version["contract_version"] = serde_json::json!("0.6.1");
+        let pkt_bad_version = serde_json::json!({
+            "type": "telemetry", "timestamp": "2026-01-01T00:00:00Z", "sequence": 11,
+            "instance_id": "inst-res-1", "pid": 777, "protocol_version": "0.6.2",
+            "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
+            "services": {}, "resources": bad_version
+        })
+        .to_string();
+        assert!(parse_and_validate_telemetry_packet(&pkt_bad_version, "inst-res-1", Some(777)).is_err());
+
+        let mut bad_seq = summary.clone();
+        bad_seq["evaluation_sequence"] = serde_json::json!(0);
+        let pkt_bad_seq = serde_json::json!({
+            "type": "telemetry", "timestamp": "2026-01-01T00:00:00Z", "sequence": 12,
+            "instance_id": "inst-res-1", "pid": 777, "protocol_version": "0.6.2",
+            "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
+            "services": {}, "resources": bad_seq
+        })
+        .to_string();
+        assert!(parse_and_validate_telemetry_packet(&pkt_bad_seq, "inst-res-1", Some(777)).is_err());
     }
 }

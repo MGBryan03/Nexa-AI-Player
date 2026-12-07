@@ -1,72 +1,140 @@
 import { invoke } from "@tauri-apps/api/core";
-import { isTauriRuntime } from "@/shared/backendBridge";
+import {
+  ResourceBudgetResponseSchema,
+  ResourceDecisionsResponseSchema,
+  ResourceDiagnosticsResponseSchema,
+  ResourcePolicyConfigSchema,
+  ResourcePolicyUpdateRequestSchema,
+  ResourceProfilesResponseSchema,
+  ResourceStatusResponseSchema,
+  ResourceWorkloadsResponseSchema,
+  ProfileSelectRequestSchema,
+  isTauriRuntime,
+} from "@/shared/backendBridge";
+import type { z } from "zod";
 import type {
   CustomProfileOverrides,
   OperationalProfileId,
   ProfileSelectionMode,
   ResourceBudgetResponse,
   ResourceDecisionsResponse,
+  ResourceDiagnosticsResponse,
   ResourcePolicyConfig,
   ResourceProfilesResponse,
   ResourceStatusResponse,
   ResourceWorkloadsResponse,
 } from "../types/resources";
 
-const FALLBACK_BASE_URL = "http://127.0.0";
-
-async function requestGet<T>(subpath: string): Promise<T> {
-  const endpoint = `/api/v1/resources${subpath}`;
-  if (isTauriRuntime()) {
-    return await invoke<T>("backend_fetch", { endpoint });
+/**
+ * Fase 06.2 — sem fallback HTTP.
+ *
+ * O endereço genérico anterior (FALLBACK_BASE_URL) não corresponde à
+ * comunicação autenticada do projeto e foi removido. No ambiente web o
+ * backend nativo não existe: as chamadas falham explicitamente com
+ * BackendUnavailableError em vez de tentar um HTTP sem autenticação.
+ * O token de sessão nunca sai do Rust — este módulo não o manipula.
+ * Todas as respostas passam por validação Zod; payloads inválidos são
+ * rejeitados em vez de sofrerem cast genérico (`as T`).
+ */
+export class BackendUnavailableError extends Error {
+  constructor() {
+    super(
+      "Backend nativo indisponível neste ambiente (web). " +
+        "O gerenciamento de recursos exige o aplicativo desktop com o backend local em execução.",
+    );
+    this.name = "BackendUnavailableError";
   }
-  const response = await fetch(`${FALLBACK_BASE_URL}${subpath}`, {
-    headers: { "Content-Type": "application/json" },
-  });
-  if (!response.ok) {
-    const detail = await response.text();
-    throw new Error(`Erro HTTP ${response.status}: ${detail}`);
-  }
-  return (await response.json()) as T;
 }
 
-async function requestPost<T>(subpath: string, body?: unknown): Promise<T> {
-  const endpoint = `/api/v1/resources${subpath}`;
-  if (isTauriRuntime()) {
-    return await invoke<T>("backend_post", { endpoint, body: body ?? null });
+export class ResourceContractError extends Error {
+  constructor(
+    public readonly endpoint: string,
+    detail: string,
+  ) {
+    super(`Resposta inválida do backend em ${endpoint}: ${detail}`);
+    this.name = "ResourceContractError";
   }
-  const response = await fetch(`${FALLBACK_BASE_URL}${subpath}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  if (!response.ok) {
-    const detail = await response.text();
-    throw new Error(`Erro HTTP ${response.status}: ${detail}`);
-  }
-  return (await response.json()) as T;
 }
+
+async function requestGet<T>(endpoint: string, schema: z.ZodType<T>): Promise<T> {
+  if (!isTauriRuntime()) throw new BackendUnavailableError();
+  const raw = await invoke<unknown>("backend_fetch", { endpoint });
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    throw new ResourceContractError(endpoint, parsed.error.issues.map((i) => i.message).join("; "));
+  }
+  return parsed.data;
+}
+
+async function requestPost<T>(
+  endpoint: string,
+  body: unknown,
+  bodySchema: z.ZodType<unknown> | null,
+  responseSchema: z.ZodType<T>,
+): Promise<T> {
+  if (!isTauriRuntime()) throw new BackendUnavailableError();
+  if (bodySchema) {
+    const checked = bodySchema.safeParse(body);
+    if (!checked.success) {
+      throw new ResourceContractError(
+        endpoint,
+        `corpo da requisição inválido: ${checked.error.issues.map((i) => i.message).join("; ")}`,
+      );
+    }
+  }
+  const raw = await invoke<unknown>("backend_post", { endpoint, body: body ?? null });
+  const parsed = responseSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new ResourceContractError(endpoint, parsed.error.issues.map((i) => i.message).join("; "));
+  }
+  return parsed.data;
+}
+
+const R = "/api/v1/resources";
 
 export const resourcesApi = {
-  getStatus: () => requestGet<ResourceStatusResponse>("/status"),
-  getBudget: () => requestGet<ResourceBudgetResponse>("/budget"),
-  getProfiles: () => requestGet<ResourceProfilesResponse>("/profiles"),
-  getDecisions: (limit = 100) => requestGet<ResourceDecisionsResponse>(`/decisions?limit=${limit}`),
-  getWorkloads: () => requestGet<ResourceWorkloadsResponse>("/workloads"),
-  getPolicies: () => requestGet<ResourcePolicyConfig>("/policies"),
+  getStatus: (): Promise<ResourceStatusResponse> =>
+    requestGet(`${R}/status`, ResourceStatusResponseSchema),
+  getBudget: (): Promise<ResourceBudgetResponse> =>
+    requestGet(`${R}/budget`, ResourceBudgetResponseSchema),
+  getProfiles: (): Promise<ResourceProfilesResponse> =>
+    requestGet(`${R}/profiles`, ResourceProfilesResponseSchema),
+  getDecisions: (limit = 100): Promise<ResourceDecisionsResponse> =>
+    requestGet(`${R}/decisions?limit=${limit}`, ResourceDecisionsResponseSchema),
+  getWorkloads: (): Promise<ResourceWorkloadsResponse> =>
+    requestGet(`${R}/workloads`, ResourceWorkloadsResponseSchema),
+  getPolicies: (): Promise<ResourcePolicyConfig> =>
+    requestGet(`${R}/policies`, ResourcePolicyConfigSchema),
+  getDiagnostics: (): Promise<ResourceDiagnosticsResponse> =>
+    requestGet(`${R}/diagnostics`, ResourceDiagnosticsResponseSchema),
 
   selectProfile: (payload: {
     mode: ProfileSelectionMode;
     profile?: OperationalProfileId;
     custom_profile?: CustomProfileOverrides;
-  }) => requestPost<ResourceStatusResponse>("/profile/select", payload),
+  }): Promise<ResourceStatusResponse> =>
+    requestPost(
+      `${R}/profile/select`,
+      payload,
+      ProfileSelectRequestSchema,
+      ResourceStatusResponseSchema,
+    ),
 
   updatePolicies: (payload: {
     windows_ram_reserve_mb?: number;
     vram_reserve_mb?: number;
     custom_profile?: CustomProfileOverrides;
-  }) => requestPost<ResourcePolicyConfig>("/policies", payload),
+  }): Promise<ResourcePolicyConfig> =>
+    requestPost(
+      `${R}/policies`,
+      payload,
+      ResourcePolicyUpdateRequestSchema,
+      ResourcePolicyConfigSchema,
+    ),
 
-  pauseOptional: () => requestPost<ResourceStatusResponse>("/pause"),
+  pauseOptional: (): Promise<ResourceStatusResponse> =>
+    requestPost(`${R}/pause`, null, null, ResourceStatusResponseSchema),
 
-  resumeOperation: () => requestPost<ResourceStatusResponse>("/resume"),
+  resumeOperation: (): Promise<ResourceStatusResponse> =>
+    requestPost(`${R}/resume`, null, null, ResourceStatusResponseSchema),
 };
