@@ -1,9 +1,12 @@
-﻿import json
+import json
 import os
 import platform
 import re
 import subprocess
-import winreg
+try:
+    import winreg
+except ImportError:
+    winreg = None
 from dataclasses import dataclass
 from pathlib import Path
 import psutil
@@ -52,7 +55,7 @@ def probe_windows_cpu_static() -> WindowsCPUStaticData:
     model = platform.processor() or "Unknown CPU"
     max_freq_mhz: float | None = None
 
-    if os.name == "nt":
+    if os.name == "nt" and winreg is not None:
         try:
             with winreg.OpenKey(
                 winreg.HKEY_LOCAL_MACHINE,
@@ -188,7 +191,7 @@ def probe_storage_volumes(project_root: Path) -> list[StorageVolumeInfo]:
     project_drive = os.path.splitdrive(str(project_root.resolve()))[0].lower()
 
     media_by_drive: dict[str, str] = {}
-    if os.name == "nt":
+    if os.name == "nt" and winreg is not None:
         ps_cmd = (
             "Get-Partition | Where-Object DriveLetter | ForEach-Object { "
             "$disk = Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object DeviceId -eq $_.DiskNumber; "
@@ -246,7 +249,7 @@ def probe_storage_volumes(project_root: Path) -> list[StorageVolumeInfo]:
 
 def probe_power_and_battery() -> PowerBatteryMetrics:
     power_plan: str | None = None
-    if os.name == "nt":
+    if os.name == "nt" and winreg is not None:
         try:
             completed = subprocess.run(
                 ["powercfg", "/getactivescheme"],

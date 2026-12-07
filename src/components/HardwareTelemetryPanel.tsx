@@ -1,4 +1,4 @@
-﻿import { Cpu, Flame, Gauge, Gpu, Layers, RefreshCw, Zap } from "lucide-react";
+import { Cpu, Flame, Gauge, Gpu, Layers, RefreshCw, Zap } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Panel, Status } from "@/components/nexa/shared";
 import { useHardwareTelemetry } from "@/hooks/useHardwareTelemetry";
@@ -40,7 +40,7 @@ export function HardwareTelemetryPanel({ backendConnected }: { backendConnected:
       <div className="panel-body space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="text-xs text-muted-foreground">
-            Contrato v{info?.contract_version ?? "0.5.0"}
+            Contrato v{info?.contract_version ?? "0.5.1"}
             {metrics ? ` · Amostra #${metrics.sample_sequence}` : ""}
             {metrics?.is_stale ? " · Amostra defasada" : ""}
           </div>

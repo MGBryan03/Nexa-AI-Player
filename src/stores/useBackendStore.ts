@@ -19,6 +19,12 @@ import {
   parseTelemetryPacket,
   subscribeBackendEvents,
 } from "@/shared/backendBridge";
+import { hardwareService } from "@/services/hardwareService";
+import type {
+  HardwareCapabilitiesResponse,
+  HardwareInfoResponse,
+  HardwareMetricsResponse,
+} from "@/services/hardwareTypes";
 
 export interface TelemetrySamplePoint {
   ts: number;
@@ -40,9 +46,15 @@ interface BackendTelemetryStoreState {
   lastPacketReceivedAt: number | null;
   nowTick: number;
   metadataLoaded: boolean;
-
+  hardwareInfo: HardwareInfoResponse | null;
+  hardwareMetrics: HardwareMetricsResponse | null;
+  hardwareCapabilities: HardwareCapabilitiesResponse | null;
+  hardwareLoading: boolean;
+  hardwareRefreshing: boolean;
+  hardwareError: string | null;
   appendTelemetryPacket: (packet: TelemetryPacket) => void;
   refreshMetadata: () => Promise<void>;
+  refreshHardwareTelemetry: (includeStatic?: boolean) => Promise<void>;
   refreshLogs: () => Promise<void>;
   startBackend: () => Promise<void>;
   stopBackend: () => Promise<void>;
@@ -56,6 +68,7 @@ let subscriberCount = 0;
 let activeUnsub: (() => void) | null = null;
 let activeTimer: number | null = null;
 let initGeneration = 0;
+let hardwareSyncInFlight = false;
 
 export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => ({
   snapshot: createDisconnectedSnapshot(),
@@ -68,27 +81,52 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
   lastPacketReceivedAt: null,
   nowTick: Date.now(),
   metadataLoaded: false,
+  hardwareInfo: null,
+  hardwareMetrics: null,
+  hardwareCapabilities: null,
+  hardwareLoading: false,
+  hardwareRefreshing: false,
+  hardwareError: null,
 
   appendTelemetryPacket: (packet) => {
     const now = Date.now();
     set((state) => {
       const nextHistory = packet.metrics
-        ? [
-            ...state.history.slice(-(MAX_HISTORY_POINTS - 1)),
-            {
-              ts: now,
-              cpuPercent: packet.metrics.cpu_percent,
-              ramPercent: packet.metrics.ram_percent,
-            },
-          ]
+        ? [...state.history.slice(-(MAX_HISTORY_POINTS - 1)), { ts: now, cpuPercent: packet.metrics.cpu_percent, ramPercent: packet.metrics.ram_percent }]
         : state.history;
-
-      return {
-        telemetry: packet,
-        lastPacketReceivedAt: now,
-        history: nextHistory,
-      };
+      return { telemetry: packet, lastPacketReceivedAt: now, history: nextHistory };
     });
+    if (get().snapshot.state === "CONNECTED" && isTauriRuntime()) {
+      void get().refreshHardwareTelemetry(!get().hardwareInfo);
+    }
+  },
+
+  refreshHardwareTelemetry: async (includeStatic = true) => {
+    if (!isTauriRuntime() || get().snapshot.state !== "CONNECTED") return;
+    if (hardwareSyncInFlight && !includeStatic) return;
+    hardwareSyncInFlight = true;
+    set((state) => ({
+      hardwareLoading: !state.hardwareInfo && !state.hardwareMetrics,
+      hardwareRefreshing: includeStatic ? true : state.hardwareRefreshing,
+    }));
+    try {
+      if (includeStatic) {
+        const [infoData, capsData, metricsData] = await Promise.all([
+          hardwareService.getInfo(),
+          hardwareService.getCapabilities(),
+          hardwareService.getMetrics(),
+        ]);
+        set({ hardwareInfo: infoData, hardwareCapabilities: capsData, hardwareMetrics: metricsData, hardwareError: null });
+      } else {
+        const metricsData = await hardwareService.getMetrics();
+        set({ hardwareMetrics: metricsData, hardwareError: null });
+      }
+    } catch (err) {
+      set({ hardwareError: err instanceof Error ? err.message : "Falha ao sincronizar telemetria avancada de hardware." });
+    } finally {
+      hardwareSyncInFlight = false;
+      set({ hardwareLoading: false, hardwareRefreshing: false });
+    }
   },
 
   refreshMetadata: async () => {
@@ -104,6 +142,7 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
       logs: recentLogs,
       metadataLoaded: true,
     }));
+    await get().refreshHardwareTelemetry(true);
   },
 
   refreshLogs: async () => {
@@ -133,7 +172,7 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
     set({ actionBusy: true });
     try {
       const next = await invokeBackendStop();
-      set({ snapshot: next, metadataLoaded: false });
+      set({ snapshot: next, metadataLoaded: false, hardwareMetrics: null });
       await get().refreshLogs();
     } finally {
       set({ actionBusy: false });
@@ -158,12 +197,7 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
 
   buildReportJson: () => {
     const { snapshot, systemInfo, services, logs } = get();
-    return buildSanitizedDiagnosticsReport({
-      snapshot,
-      systemInfo,
-      services,
-      logs,
-    });
+    return buildSanitizedDiagnosticsReport({ snapshot, systemInfo, services, logs });
   },
 
   computeIsTelemetryStale: () => {
@@ -184,28 +218,23 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
 
 export function acquireBackendTelemetrySubscription(): () => void {
   subscriberCount += 1;
-
   if (subscriberCount === 1) {
-    const currentGen = ++initGeneration;
-
-    if (activeTimer === null) {
-      activeTimer = window.setInterval(() => {
-        useBackendStore.setState({ nowTick: Date.now() });
-      }, 2000);
-    }
-
+    initGeneration += 1;
+    const currentGen = initGeneration;
+    activeTimer = window.setInterval(() => {
+      useBackendStore.setState({ nowTick: Date.now() });
+    }, 1000);
     if (isTauriRuntime()) {
-      void (async () => {
+      (async () => {
         try {
           const current = await invokeBackendStatus();
           if (currentGen !== initGeneration || subscriberCount === 0) return;
-
-          useBackendStore.setState({ snapshot: current });
-          const initialPacket = parseTelemetryPacket(current.lastTelemetry);
-          if (initialPacket) {
-            useBackendStore.getState().appendTelemetryPacket(initialPacket);
-          }
-
+          const parsedLast = current.lastTelemetry ? parseTelemetryPacket(current.lastTelemetry) : null;
+          useBackendStore.setState((state) => ({
+            snapshot: current,
+            telemetry: parsedLast ?? state.telemetry,
+            lastPacketReceivedAt: parsedLast ? Date.now() : state.lastPacketReceivedAt,
+          }));
           if (current.state === "CONNECTED") {
             await useBackendStore.getState().refreshMetadata();
           } else {
@@ -214,10 +243,7 @@ export function acquireBackendTelemetrySubscription(): () => void {
               useBackendStore.setState({ logs: initialLogs });
             }
           }
-        } catch {
-          // Fallback seguro
-        }
-
+        } catch {}
         const unsub = await subscribeBackendEvents({
           onState: (nextSnap) => {
             if (currentGen !== initGeneration || subscriberCount === 0) return;
@@ -227,7 +253,7 @@ export function acquireBackendTelemetrySubscription(): () => void {
               void useBackendStore.getState().refreshMetadata();
             }
             if (nextSnap.state === "DISCONNECTED") {
-              useBackendStore.setState({ metadataLoaded: false });
+              useBackendStore.setState({ metadataLoaded: false, hardwareMetrics: null });
             }
           },
           onTelemetry: (packet) => {
@@ -236,33 +262,20 @@ export function acquireBackendTelemetrySubscription(): () => void {
           },
           onLog: (entry) => {
             if (currentGen !== initGeneration || subscriberCount === 0) return;
-            useBackendStore.setState((state) => ({
-              logs: [...state.logs.slice(-249), entry],
-            }));
+            useBackendStore.setState((state) => ({ logs: [...state.logs.slice(-249), entry] }));
           },
         });
-
-        if (currentGen !== initGeneration || subscriberCount === 0) {
-          unsub();
-          return;
-        }
+        if (currentGen !== initGeneration || subscriberCount === 0) { unsub(); return; }
         activeUnsub = unsub;
       })();
     }
   }
-
   return () => {
     subscriberCount = Math.max(0, subscriberCount - 1);
     if (subscriberCount === 0) {
       initGeneration += 1;
-      if (activeTimer !== null) {
-        window.clearInterval(activeTimer);
-        activeTimer = null;
-      }
-      if (activeUnsub !== null) {
-        activeUnsub();
-        activeUnsub = null;
-      }
+      if (activeTimer !== null) { window.clearInterval(activeTimer); activeTimer = null; }
+      if (activeUnsub !== null) { activeUnsub(); activeUnsub = null; }
     }
   };
 }

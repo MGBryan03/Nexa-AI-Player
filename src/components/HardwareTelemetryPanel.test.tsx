@@ -1,4 +1,4 @@
-﻿import { render, screen } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { HardwareTelemetryPanel } from "./HardwareTelemetryPanel";
 
@@ -7,7 +7,7 @@ vi.mock("@/hooks/useHardwareTelemetry", () => ({
     enabled
       ? {
           info: {
-            contract_version: "0.5.0",
+            contract_version: "0.5.1",
             discovered_at: "2026-12-06T21:00:00Z",
             cpu: {
               vendor: "GenuineIntel",
@@ -56,7 +56,7 @@ vi.mock("@/hooks/useHardwareTelemetry", () => ({
             },
           },
           metrics: {
-            contract_version: "0.5.0",
+            contract_version: "0.5.1",
             timestamp: "2026-12-06T21:00:02Z",
             sample_sequence: 12,
             sample_age_seconds: 0.2,
@@ -125,7 +125,7 @@ vi.mock("@/hooks/useHardwareTelemetry", () => ({
             },
           },
           capabilities: {
-            contract_version: "0.5.0",
+            contract_version: "0.5.1",
             updated_at: "2026-12-06T21:00:00Z",
             summary_by_state: { AVAILABLE: 1 },
             capabilities: [
@@ -137,7 +137,7 @@ vi.mock("@/hooks/useHardwareTelemetry", () => ({
                 provider: "nvidia_nvml",
                 reason: null,
                 last_checked_at: "2026-12-06T21:00:00Z",
-                contract_version: "0.5.0",
+                contract_version: "0.5.1",
               },
             ],
           },

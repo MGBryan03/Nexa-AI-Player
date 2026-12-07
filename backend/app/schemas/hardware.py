@@ -1,4 +1,4 @@
-﻿from datetime import datetime
+from datetime import datetime
 from enum import Enum
 from typing import Literal
 from pydantic import BaseModel, Field
@@ -31,11 +31,11 @@ class CapabilityEntry(BaseModel):
     provider: str
     reason: str | None = None
     last_checked_at: datetime
-    contract_version: str = "0.5.0"
+    contract_version: str = "0.5.1"
 
 
 class HardwareCapabilitiesResponse(BaseModel):
-    contract_version: str = "0.5.0"
+    contract_version: str = "0.5.1"
     updated_at: datetime
     summary_by_state: dict[str, int]
     capabilities: list[CapabilityEntry]
@@ -221,7 +221,7 @@ class PowerBatteryMetrics(BaseModel):
 
 
 class HardwareInfoResponse(BaseModel):
-    contract_version: str = "0.5.0"
+    contract_version: str = "0.5.1"
     discovered_at: datetime
     discovery_duration_ms: float = Field(ge=0.0)
     cpu: AdvancedCPUInfo
@@ -235,7 +235,7 @@ class HardwareInfoResponse(BaseModel):
 
 
 class HardwareMetricsResponse(BaseModel):
-    contract_version: str = "0.5.0"
+    contract_version: str = "0.5.1"
     timestamp: datetime
     sample_sequence: int = Field(ge=1)
     sample_age_seconds: float = Field(ge=0.0)
@@ -251,7 +251,7 @@ class HardwareMetricsResponse(BaseModel):
 
 
 class HardwareGPUsResponse(BaseModel):
-    contract_version: str = "0.5.0"
+    contract_version: str = "0.5.1"
     updated_at: datetime
     primary_gpu_id: str | None = None
     adapters: list[GPUAdapterInfo]
@@ -259,7 +259,7 @@ class HardwareGPUsResponse(BaseModel):
 
 
 class HardwareDiagnosticsResponse(BaseModel):
-    contract_version: str = "0.5.0"
+    contract_version: str = "0.5.1"
     generated_at: datetime
     overall_state: CapabilityState
     nvml_available: bool

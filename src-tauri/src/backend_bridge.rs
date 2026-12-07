@@ -1,4 +1,4 @@
-﻿use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,8 +29,8 @@ use tokio_tungstenite::{
 
 pub const BACKEND_HOST: &str = "127.0.0.1";
 pub const BACKEND_PORT: u16 = 8765;
-pub const EXPECTED_BACKEND_VERSION: &str = "0.5.0";
-pub const EXPECTED_PROTOCOL_VERSION: &str = "0.5.0";
+pub const EXPECTED_BACKEND_VERSION: &str = "0.5.1";
+pub const EXPECTED_PROTOCOL_VERSION: &str = "0.5.1";
 pub const MAX_LOG_ENTRIES: usize = 500;
 pub const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 
@@ -170,6 +170,95 @@ pub struct HardwareMetrics {
     pub process: Value,
     pub backend: Value,
     pub gpu: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HardwareCapabilityEntry {
+    pub capability_id: String,
+    pub category: String,
+    pub display_name: String,
+    pub state: String,
+    pub provider: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub last_checked_at: String,
+    pub contract_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HardwareCapabilitiesResponse {
+    pub contract_version: String,
+    pub updated_at: String,
+    pub summary_by_state: HashMap<String, u32>,
+    pub capabilities: Vec<HardwareCapabilityEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HardwareProfileAssessment {
+    pub tier: String,
+    pub ram_total_gb: f64,
+    #[serde(default)]
+    pub dedicated_vram_gb: Option<f64>,
+    #[serde(default)]
+    pub primary_gpu_name: Option<String>,
+    pub bottlenecks: Vec<String>,
+    pub guidance: String,
+    pub advisory_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HardwareInfoResponse {
+    pub contract_version: String,
+    pub discovered_at: String,
+    pub discovery_duration_ms: f64,
+    pub cpu: Value,
+    pub gpus: Vec<Value>,
+    #[serde(default)]
+    pub primary_gpu_id: Option<String>,
+    pub ram_total_bytes: u64,
+    pub ram_total_mb: f64,
+    pub storage_volumes: Vec<Value>,
+    pub cuda: Value,
+    pub profile: HardwareProfileAssessment,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HardwareMetricsResponse {
+    pub contract_version: String,
+    pub timestamp: String,
+    pub sample_sequence: u64,
+    pub sample_age_seconds: f64,
+    pub is_stale: bool,
+    pub cpu: Value,
+    pub gpus: Vec<Value>,
+    #[serde(default)]
+    pub primary_gpu_id: Option<String>,
+    pub ram: Value,
+    pub storage: Value,
+    pub thermal: Value,
+    pub power: Value,
+    pub profile: HardwareProfileAssessment,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HardwareGPUsResponse {
+    pub contract_version: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub primary_gpu_id: Option<String>,
+    pub adapters: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HardwareDiagnosticsResponse {
+    pub contract_version: String,
+    pub generated_at: String,
+    pub profile: HardwareProfileAssessment,
+    pub capabilities_summary: HashMap<String, u32>,
+    pub thermal: Value,
+    pub power: Value,
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1588,6 +1677,11 @@ impl BackendBridge {
             "/api/v1/system/info" => serde_json::to_value(resp.json::<SystemInformation>().await.map_err(contract_err)?),
             "/api/v1/system/metrics" => serde_json::to_value(resp.json::<HardwareMetrics>().await.map_err(contract_err)?),
             "/api/v1/services" => serde_json::to_value(resp.json::<ServicesListResponse>().await.map_err(contract_err)?),
+            "/api/v1/hardware/info" => serde_json::to_value(resp.json::<HardwareInfoResponse>().await.map_err(contract_err)?),
+            "/api/v1/hardware/metrics" => serde_json::to_value(resp.json::<HardwareMetricsResponse>().await.map_err(contract_err)?),
+            "/api/v1/hardware/capabilities" => serde_json::to_value(resp.json::<HardwareCapabilitiesResponse>().await.map_err(contract_err)?),
+            "/api/v1/hardware/gpus" => serde_json::to_value(resp.json::<HardwareGPUsResponse>().await.map_err(contract_err)?),
+            "/api/v1/hardware/diagnostics" => serde_json::to_value(resp.json::<HardwareDiagnosticsResponse>().await.map_err(contract_err)?),
             _ => {
                 return Err(BackendDiagnosticIssue {
                     code: "ENDPOINT_NOT_ALLOWED".into(),
@@ -1628,7 +1722,7 @@ mod tests {
 
     #[test]
     fn test_backend_version_validation() {
-        assert!(validate_backend_version("0.5.0").is_ok());
+        assert!(validate_backend_version("0.5.1").is_ok());
         let err = validate_backend_version("0.1.0").unwrap_err();
         assert_eq!(err.code, "VERSION_MISMATCH");
         assert!(err.is_permanent());
@@ -1642,7 +1736,7 @@ mod tests {
             "sequence": 7,
             "instance_id": "inst-abc",
             "pid": 1234,
-            "protocol_version": "0.5.0",
+            "protocol_version": "0.5.1",
             "metrics": {
                 "timestamp": "2026-01-01T00:00:00Z",
                 "cache": {},
@@ -1665,7 +1759,7 @@ mod tests {
             "status": "ok",
             "id": "hb-1-1",
             "instance_id": "inst-abc",
-            "protocol_version": "0.5.0",
+            "protocol_version": "0.5.1",
             "pid": 1234,
             "timestamp": "2026-01-01T00:00:00Z"
         })
@@ -1684,7 +1778,7 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = [0u8; 512];
                 let _ = stream.read(&mut buf).await;
-                let body = r#"{"name":"nexa-backend","version":"0.5.0","environment":"dev"}"#;
+                let body = r#"{"name":"nexa-backend","version":"0.5.1","environment":"dev"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),

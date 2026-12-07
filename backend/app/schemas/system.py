@@ -1,4 +1,4 @@
-﻿from datetime import datetime
+from datetime import datetime
 from enum import Enum
 from typing import Literal
 from pydantic import BaseModel, Field
@@ -40,7 +40,7 @@ class RootIdentityResponse(BaseModel):
 class HealthResponse(BaseModel):
     status: Literal["healthy", "degraded"]
     version: str
-    protocol_version: str = "0.5.0"
+    protocol_version: str = "0.5.1"
     instance_id: str
     pid: int = Field(ge=1)
     environment: str
@@ -126,7 +126,7 @@ class SystemMetricsResponse(BaseModel):
 class HeartbeatResponse(BaseModel):
     status: Literal["alive"] = "alive"
     instance_id: str
-    protocol_version: str = "0.5.0"
+    protocol_version: str = "0.5.1"
     pid: int = Field(ge=1)
     timestamp: datetime
 
