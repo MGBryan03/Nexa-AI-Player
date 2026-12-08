@@ -292,7 +292,7 @@ export const DiagnosticsCenterModal: React.FC<DiagnosticsCenterModalProps> = ({
                     <Cpu className="h-3.5 w-3.5 text-indigo-400" />
                   </div>
                   <div className="mt-1.5 font-mono text-xl font-bold text-white">
-                    {metrics.cpu_percent.toFixed(1)}%
+                    {(metrics.cpu_percent ?? 0).toFixed(1)}%
                   </div>
                   <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
                     <div
@@ -311,7 +311,7 @@ export const DiagnosticsCenterModal: React.FC<DiagnosticsCenterModalProps> = ({
                     <Layers className="h-3.5 w-3.5 text-emerald-400" />
                   </div>
                   <div className="mt-1.5 font-mono text-xl font-bold text-white">
-                    {metrics.ram_percent.toFixed(1)}%
+                    {(metrics.ram_percent ?? 0).toFixed(1)}%
                   </div>
                   <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
                     <div
@@ -320,7 +320,7 @@ export const DiagnosticsCenterModal: React.FC<DiagnosticsCenterModalProps> = ({
                     />
                   </div>
                   <div className="mt-1.5 text-[11px] text-zinc-500">
-                    {(metrics.ram_used_mb / 1024).toFixed(1)} GB / {(metrics.ram_total_mb / 1024).toFixed(1)} GB
+                    {((metrics.ram_used_mb ?? 0) / 1024).toFixed(1)} GB / {((metrics.ram_total_mb ?? 0) / 1024).toFixed(1)} GB
                   </div>
                 </div>
 
@@ -330,7 +330,7 @@ export const DiagnosticsCenterModal: React.FC<DiagnosticsCenterModalProps> = ({
                     <HardDrive className="h-3.5 w-3.5 text-sky-400" />
                   </div>
                   <div className="mt-1.5 font-mono text-xl font-bold text-white">
-                    {metrics.disk_percent.toFixed(1)}%
+                    {(metrics.disk_percent ?? 0).toFixed(1)}%
                   </div>
                   <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
                     <div
@@ -339,7 +339,7 @@ export const DiagnosticsCenterModal: React.FC<DiagnosticsCenterModalProps> = ({
                     />
                   </div>
                   <div className="mt-1.5 text-[11px] text-zinc-500">
-                    {metrics.disk_used_gb.toFixed(1)} GB / {metrics.disk_total_gb.toFixed(1)} GB
+                    {(metrics.disk_used_gb ?? 0).toFixed(1)} GB / {(metrics.disk_total_gb ?? 0).toFixed(1)} GB
                   </div>
                 </div>
 

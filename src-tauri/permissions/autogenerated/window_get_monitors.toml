@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-window-get-monitors"
+description = "Enables the window_get_monitors command without any pre-configured scope."
+commands.allow = ["window_get_monitors"]
+
+[[permission]]
+identifier = "deny-window-get-monitors"
+description = "Denies the window_get_monitors command without any pre-configured scope."
+commands.deny = ["window_get_monitors"]

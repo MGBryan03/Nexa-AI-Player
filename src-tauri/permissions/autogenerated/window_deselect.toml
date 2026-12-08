@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-window-deselect"
+description = "Enables the window_deselect command without any pre-configured scope."
+commands.allow = ["window_deselect"]
+
+[[permission]]
+identifier = "deny-window-deselect"
+description = "Denies the window_deselect command without any pre-configured scope."
+commands.deny = ["window_deselect"]

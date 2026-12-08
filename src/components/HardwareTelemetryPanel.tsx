@@ -216,7 +216,7 @@ export function HardwareTelemetryPanel({ backendConnected }: { backendConnected:
                       <div key={label + "-" + idx} className="flex items-center justify-between gap-2 text-muted-foreground">
                         <span className="truncate">{label + (vol.media_type ? " (" + vol.media_type + ")" : "")}</span>
                         <span className="text-foreground shrink-0">
-                          {(vol.used_gb !== undefined ? vol.used_gb.toFixed(1) + " / " : "") + (vol.total_gb !== undefined ? vol.total_gb.toFixed(1) + " GB" : "—") + (vol.free_gb !== undefined ? " (" + vol.free_gb.toFixed(1) + " GB livres)" : "")}
+                          {(typeof vol.used_gb === "number" ? fmtNum(vol.used_gb, 1) + " / " : "") + (typeof vol.total_gb === "number" ? fmtNum(vol.total_gb, 1) + " GB" : "—") + (typeof vol.free_gb === "number" ? " (" + fmtNum(vol.free_gb, 1) + " GB livres)" : "")}
                         </span>
                       </div>
                     );
