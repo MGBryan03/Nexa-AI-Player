@@ -96,7 +96,8 @@ export const WindowsPage: React.FC = () => {
         </div>
         <div className="p-4 rounded-lg bg-amber-950/60 border border-amber-700 text-amber-200 text-sm">
           Operações nativas indisponíveis neste ambiente (navegador). O gerenciamento de janelas
-          externas exige o aplicativo desktop no Windows. Captura ainda não implementada nesta fase.
+          externas exige o aplicativo desktop no Windows. A captura visual está disponível na página
+          Central de captura, no aplicativo desktop.
         </div>
       </div>
     );
@@ -112,8 +113,8 @@ export const WindowsPage: React.FC = () => {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Gerenciamento de Janelas</h1>
           <p className="text-sm text-slate-400">
-            Inventário de janelas externas, seleção e acompanhamento em tempo real. Captura ainda
-            não implementada nesta fase.
+            Inventário de janelas externas, seleção e acompanhamento em tempo real. A captura visual
+            da janela selecionada está na página Central de captura.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">

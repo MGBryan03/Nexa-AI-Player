@@ -45,7 +45,7 @@ class MetricsSourceProvider(Protocol):
 
 
 class ResourceManagementEngine:
-    """Orquestrador central de recursos locais (Fase 06 - v0.6.2; contrato v0.7.2 na Fase 07.1)."""
+    """Orquestrador central de recursos locais (Fase 06 - v0.6.2; contrato v0.8.0 na Fase 08)."""
 
     def __init__(
         self,
@@ -114,6 +114,21 @@ class ResourceManagementEngine:
             state="ACTIVE",
             requested_ram_mb=10.0,
             granted_ram_mb=10.0,
+        )
+        # Fase 08 (item 16): o Capture Manager (Rust, desktop) é um
+        # consumidor efetivo de recursos durante todo o ciclo de vida do
+        # app, com prioridade P2, estado operacional e orçamento de 50 MB
+        # de RAM (meta do item 24 para o perfil Low). A suspensão em
+        # estado CRÍTICO e a retomada gradual são aplicadas pelo lado
+        # Rust; o registro aqui torna o consumidor visível no diagnóstico
+        # de recursos. O Python nunca faz uma segunda captura independente.
+        self._registry.update_consumer(
+            "visual_capture",
+            implemented=True,
+            operational=True,
+            state="ACTIVE",
+            requested_ram_mb=50.0,
+            granted_ram_mb=50.0,
         )
         self._decisions.reset(max_history=self._policy.max_decision_history)
 

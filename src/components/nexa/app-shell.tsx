@@ -21,6 +21,7 @@ import { BackendStatusBadge } from "@/components/BackendStatusBadge";
 import { DiagnosticsCenterModal } from "@/components/DiagnosticsCenterModal";
 import { useBackendTelemetry } from "@/hooks/useBackendTelemetry";
 import { useWindowResourceSync } from "@/hooks/useWindowResourceSync";
+import { useCaptureResourceSync } from "@/hooks/useCaptureResourceSync";
 import { cn } from "@/lib/utils";
 
 export function AppShell({ children }: { children: ReactNode }) {
@@ -43,6 +44,10 @@ export function AppShell({ children }: { children: ReactNode }) {
   // durante todo o ciclo de vida do app — a sincronização do perfil não
   // depende da página Windows estar aberta.
   useWindowResourceSync();
+  // Fase 08 (item 16): o Capture Manager também é um consumidor de
+  // recursos durante todo o ciclo de vida do app — a sincronização do
+  // perfil não depende da página de captura estar aberta.
+  useCaptureResourceSync();
   useEffect(() => {
     setEnvironment(detectEnvironment().environment === "tauri" ? "Tauri" : "Web");
     void initializeDesktop()

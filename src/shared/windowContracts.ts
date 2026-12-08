@@ -18,7 +18,7 @@ import type {
   WindowManagerStatus,
 } from "@/types/windows";
 
-export const WINDOW_CONTRACT_VERSION = "0.7.2" as const;
+export const WINDOW_CONTRACT_VERSION = "0.8.0" as const;
 
 export const WindowContractVersionSchema = z.literal(WINDOW_CONTRACT_VERSION);
 

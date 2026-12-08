@@ -2,6 +2,7 @@
 mod backend_bridge;
 use crate::storage::ErrorCode;
 use backend_bridge::{BackendBridge, BackendBridgeSnapshot, BackendLogEntry, ConnectionState};
+mod capture;
 mod storage;
 mod windows;
 use serde::Serialize;
@@ -53,7 +54,7 @@ fn desktop_diagnostics(window: tauri::WebviewWindow, app: tauri::AppHandle, runt
         "os":std::env::consts::OS, "osVersion":os_version(), "architecture":std::env::consts::ARCH,
         "dataDirectory":disk.data.to_string_lossy(), "process":{"pid":std::process::id(),"uptimeSeconds":runtime.started.elapsed().as_secs()}, "state":"ready",
         "rememberWindow":p.remember, "directories":directories,
-        "services":{"diagnostics":true,"storage":true,"windowManagement":true,"nativeCapture":false,"hardwareMonitoring":backend_connected,"pythonBackend":backend_connected,"vision":false,"simulation":false,"agents":false},
+        "services":{"diagnostics":true,"storage":true,"windowManagement":true,"nativeCapture":true,"hardwareMonitoring":backend_connected,"pythonBackend":backend_connected,"vision":false,"simulation":false,"agents":false},
         "checks":[{"name":"Diretórios locais","ok":directories_ok,"detail":if directories_ok {"Diretórios acessíveis no perfil do usuário."} else {"Um ou mais diretórios não estão acessíveis."}},
         {"name":"Registros JSON","ok":disk.read_all().is_ok(),"detail":"Leitura e validação dos registros próprios do aplicativo."},
         {"name":"Processo próprio","ok":true,"detail":proc_detail}]
@@ -315,6 +316,176 @@ fn window_get_diagnostics(
     Ok(manager.diagnostics())
 }
 
+// ---------------------------------------------------------------------------
+// Fase 08 — Motor de captura visual em tempo real (Windows Graphics
+// Capture + Direct3D 11).
+//
+// Doze comandos tipados, restritos à janela principal (`check_main`) e com
+// validação de parâmetros e respostas. A seleção de uma janela NUNCA
+// inicia captura automaticamente: `capture_start` exige `authorized:
+// true` (ação explícita do usuário). Nenhum quadro trafega por eventos
+// JSON — a prévia é binária, limitada e sob demanda
+// (`capture_get_preview_frame`).
+// ---------------------------------------------------------------------------
+
+/// Converte um erro controlado do Capture Manager em `NativeError`.
+fn capture_error(err: crate::capture::capture_errors::CaptureError) -> NativeError {
+    use crate::capture::capture_errors::CaptureErrorKind;
+    match err.kind {
+        CaptureErrorKind::InvalidArgument
+        | CaptureErrorKind::Unauthorized
+        | CaptureErrorKind::InvalidSource
+        | CaptureErrorKind::InvalidState
+        | CaptureErrorKind::SessionNotFound
+        | CaptureErrorKind::AlreadyActive => NativeError::invalid(&err.message),
+        _ => NativeError::io(&err.message),
+    }
+}
+
+#[tauri::command]
+fn capture_get_capabilities(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::capture::CaptureManager>>,
+) -> NativeResult<crate::capture::CaptureCapabilities> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    Ok(manager.capabilities())
+}
+
+#[tauri::command]
+fn capture_start(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::capture::CaptureManager>>,
+    window_id: String,
+    config: Option<crate::capture::CaptureConfig>,
+    authorized: bool,
+) -> NativeResult<crate::capture::CaptureSessionInfo> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    if window_id.trim().is_empty() {
+        return Err(NativeError::invalid("Identificador da janela não pode estar vazio."));
+    }
+    manager.start(&window_id, config, authorized).map_err(capture_error)
+}
+
+#[tauri::command]
+fn capture_stop(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::capture::CaptureManager>>,
+) -> NativeResult<Ack> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.stop().map_err(capture_error)?;
+    Ok(Ack { ok: true })
+}
+
+#[tauri::command]
+fn capture_pause(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::capture::CaptureManager>>,
+) -> NativeResult<crate::capture::CaptureSessionInfo> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.pause().map_err(capture_error)
+}
+
+#[tauri::command]
+fn capture_resume(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::capture::CaptureManager>>,
+) -> NativeResult<crate::capture::CaptureSessionInfo> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.resume().map_err(capture_error)
+}
+
+#[tauri::command]
+fn capture_get_status(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::capture::CaptureManager>>,
+) -> NativeResult<crate::capture::CaptureStatus> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    Ok(manager.get_status())
+}
+
+#[tauri::command]
+fn capture_get_statistics(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::capture::CaptureManager>>,
+) -> NativeResult<crate::capture::CaptureStatistics> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    Ok(manager.get_statistics())
+}
+
+#[tauri::command]
+fn capture_get_config(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::capture::CaptureManager>>,
+) -> NativeResult<Value> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    let (requested, effective) = manager.get_config();
+    Ok(json!({ "requested": requested, "effective": effective }))
+}
+
+#[tauri::command]
+fn capture_update_config(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::capture::CaptureManager>>,
+    config: crate::capture::CaptureConfig,
+) -> NativeResult<crate::capture::CaptureConfig> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.update_config(config).map_err(capture_error)
+}
+
+#[tauri::command]
+fn capture_get_diagnostics(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::capture::CaptureManager>>,
+) -> NativeResult<crate::capture::CaptureDiagnostics> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    Ok(manager.get_diagnostics())
+}
+
+#[tauri::command]
+fn capture_get_preview_frame(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::capture::CaptureManager>>,
+) -> NativeResult<Option<crate::capture::PreviewFrame>> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.get_preview_frame().map_err(capture_error)
+}
+
+#[tauri::command]
+fn capture_apply_resource_state(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::capture::CaptureManager>>,
+    state: String,
+) -> NativeResult<crate::capture::CaptureStatus> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    let pressure = crate::capture::ResourcePressure::from_operational_state(state.trim())
+        .ok_or_else(|| NativeError::invalid("Estado operacional inválido (NORMAL, CONSTRAINED, DEGRADED, CRITICAL ou RECOVERING)."))?;
+    manager.apply_resource_state(pressure).map_err(capture_error)
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .setup(|app| {
@@ -330,7 +501,15 @@ fn main() {
             let window_manager = Arc::new(crate::windows::WindowManager::new());
             window_manager.set_app_handle(app.handle().clone());
             window_manager.start_background_tasks();
-            app.manage(window_manager);
+            app.manage(window_manager.clone());
+            // Fase 08 — Capture Manager: depende do Window Manager
+            // (identidade, geometria, disponibilidade) e do provedor WGC.
+            // Fora do Windows responde com erro controlado de plataforma
+            // sem suporte.
+            let capture_manager = Arc::new(crate::capture::CaptureManager::new(window_manager));
+            capture_manager.set_app_handle(app.handle().clone());
+            capture_manager.start_background_tasks();
+            app.manage(capture_manager);
             let bridge = BackendBridge::new();
             let bridge_boot = bridge.clone();
             let app_boot = app.handle().clone();
@@ -340,7 +519,7 @@ fn main() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_post, backend_refresh_hardware, backend_logs, window_list, window_select, window_deselect, window_get_selected, window_refresh, window_get_geometry, window_get_monitors, window_get_status, window_get_diagnostics])
+        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_post, backend_refresh_hardware, backend_logs, window_list, window_select, window_deselect, window_get_selected, window_refresh, window_get_geometry, window_get_monitors, window_get_status, window_get_diagnostics, capture_get_capabilities, capture_start, capture_stop, capture_pause, capture_resume, capture_get_status, capture_get_statistics, capture_get_config, capture_update_config, capture_get_diagnostics, capture_get_preview_frame, capture_apply_resource_state])
         .on_window_event(|window,event| {
             if window.label() != "main" { return; }
             if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
@@ -357,6 +536,12 @@ fn main() {
                     if let Ok(mut stopping) = runtime.stopping.lock() {
                         if !*stopping {
                             *stopping = true;
+                            // Fase 08 — encerra a sessão de captura (sem
+                            // sessão abandonada) antes de liberar os hooks
+                            // do Window Manager e encerrar o backend.
+                            if let Some(capture) = app.try_state::<Arc<crate::capture::CaptureManager>>() {
+                                capture.shutdown();
+                            }
                             // Fase 07 — libera hooks nativos e tarefas do
                             // Window Manager antes de encerrar o backend.
                             if let Some(manager) = app.try_state::<Arc<crate::windows::WindowManager>>() {

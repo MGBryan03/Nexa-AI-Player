@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { CapturePage } from "@/capture/capture-page";
+import { CapturePage } from "@/pages/CapturePage";
 import { pageHead } from "@/shared/navigation";
 export const Route = createFileRoute("/capture")({
   head: () =>

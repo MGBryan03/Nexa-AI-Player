@@ -1,0 +1,156 @@
+// ---------------------------------------------------------------------------
+// Tipos do Capture Manager — Fase 08.
+//
+// Espelham os contratos Rust de src-tauri/src/capture/capture_types.rs (fonte
+// de verdade). Todos os campos usam snake_case, mesmo padrão dos contratos de
+// janelas da Fase 07. Métricas indisponíveis são `number | null` — nunca zero
+// como substituto de uma métrica indisponível (item 18).
+// ---------------------------------------------------------------------------
+
+export type CaptureState =
+  | "IDLE"
+  | "VALIDATING"
+  | "INITIALIZING"
+  | "CAPTURING"
+  | "PAUSED"
+  | "SUSPENDED"
+  | "RECONFIGURING"
+  | "STOPPING"
+  | "STOPPED"
+  | "ERROR";
+
+export type CaptureProfile = "minimal" | "low" | "balanced" | "high" | "extreme" | "custom";
+
+export type PixelFormat = "bgra8" | "rgba8" | "unknown";
+
+export type FrameAvailability = "AVAILABLE" | "UNAVAILABLE";
+
+export type ResourcePressure = "NORMAL" | "CONSTRAINED" | "DEGRADED" | "CRITICAL" | "RECOVERING";
+
+export interface CaptureFrameMetadata {
+  frame_id: number;
+  session_id: string;
+  sequence: number;
+  window_id: string;
+  captured_at: string;
+  received_at: string;
+  processed_at: string | null;
+  presented_at: string | null;
+  width: number;
+  height: number;
+  pixel_format: PixelFormat;
+  /** Espaçamento REAL entre linhas — nunca presumido como largura × 4. */
+  row_pitch: number;
+  buffer_size: number;
+  capture_latency_ms: number | null;
+  geometry_revision: number;
+  availability: FrameAvailability;
+}
+
+export interface CaptureConfig {
+  profile: CaptureProfile;
+  target_fps: number;
+  max_width: number;
+  max_height: number;
+  max_buffers: number;
+  preserve_aspect_ratio: boolean;
+}
+
+export interface CaptureSessionInfo {
+  session_id: string;
+  window_id: string;
+  window_title: string | null;
+  state: CaptureState;
+  generation: number;
+  started_at: string;
+  source_revision: number;
+}
+
+export interface CaptureStatistics {
+  capture_fps: number | null;
+  processing_fps: number | null;
+  preview_fps: number | null;
+  dropped_frames: number;
+  invalid_frames: number;
+  capture_latency_ms: number | null;
+  processing_latency_ms: number | null;
+  frame_age_ms: number | null;
+  buffer_usage: number;
+  buffer_capacity: number;
+  allocated_memory_bytes: number;
+  session_uptime_ms: number;
+  reconfigurations: number;
+  window_ms: number;
+}
+
+export interface CaptureCapabilities {
+  supported: boolean;
+  platform: string;
+  reason: string | null;
+  wgc_available: boolean;
+  d3d11_available: boolean;
+  profiles: CaptureProfile[];
+  max_buffers: number;
+}
+
+export interface CaptureStatus {
+  contract_version: string;
+  state: CaptureState;
+  session: CaptureSessionInfo | null;
+  config_requested: CaptureConfig;
+  config_effective: CaptureConfig;
+  resource_state: ResourcePressure;
+  manual_paused: boolean;
+  revision: number;
+}
+
+export interface CaptureTransition {
+  from: CaptureState | null;
+  to: CaptureState;
+  reason: string;
+  at: string;
+  session_id: string | null;
+  revision: number;
+}
+
+export interface CaptureDiagnostics {
+  contract_version: string;
+  status: CaptureStatus;
+  statistics: CaptureStatistics;
+  event_history: CaptureTransition[];
+  recent_errors: string[];
+  resource_state: ResourcePressure;
+}
+
+export type CaptureEventKind =
+  | "state-changed"
+  | "statistics-updated"
+  | "configuration-changed"
+  | "source-lost"
+  | "error"
+  | "session-ended";
+
+export interface CaptureEventPayload {
+  event: CaptureEventKind;
+  revision: number;
+  session_id: string | null;
+  state: CaptureState | null;
+  statistics: CaptureStatistics | null;
+  config: CaptureConfig | null;
+  reason: string | null;
+  at: string;
+}
+
+export interface PreviewFrame {
+  metadata: CaptureFrameMetadata;
+  width: number;
+  height: number;
+  row_pitch: number;
+  /** Bytes BGRA8 (`row_pitch = width × 4`, sem padding na prévia). */
+  bytes: number[];
+}
+
+export interface CaptureConfigPair {
+  requested: CaptureConfig;
+  effective: CaptureConfig;
+}

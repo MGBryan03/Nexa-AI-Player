@@ -14,8 +14,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Versão do contrato de janelas (padronizada com a versão do app, 0.7.2).
-pub const WINDOW_CONTRACT_VERSION: &str = "0.7.2";
+/// Versão do contrato de janelas (padronizada com a versão do app, 0.8.0).
+pub const WINDOW_CONTRACT_VERSION: &str = "0.8.0";
 
 /// Unidade das coordenadas em cada contrato de geometria.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

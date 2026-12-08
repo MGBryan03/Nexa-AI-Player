@@ -30,26 +30,26 @@ Correções incrementais e específicas — o Window Manager **não** foi recons
 | 15 — Testes adicionais | Rust: 13 novos testes no manager (movimento/título por evento sem enumeração, HWND reutilizado pelo mesmo processo, filtro preservando inventário, seleção minimizada/oculta, `refresh` suspenso sem enumeração, revisão preservada sem mudança, `DiscoveryGate`, evento de seleção anterior, mudança de monitor com DPI, shutdown liberando tarefas, retorno `SelectedWindowInfo`) + 4 no registry (tombstone, revisão semântica, `update_one`) + 4 no tracker (estados iniciais, contador de descartes, `stop` verificável) + 2 no validador (horário desconhecido rejeitado, geração divergente) + 3 na discovery (DPI 144 sem escala dupla, filtro como projeção, contador de enumerações). Frontend: 4 novos na store (evento de seleção anterior, diagnósticos antigos, perfil no navegador sem IPC, filtro como projeção). Python: 4 novos no registry do Window Manager. **Testes Rust escritos, não executados aqui** (sem cargo). |
 | 16 — Relatório e versão | Esta seção. Versão padronizada **0.7.1** (ver seção 0.4). `RELEASE_NOTES_v0.7.1.md` criado seguindo o padrão da v0.7.0; artefato/hash do build marcados como pendentes. |
 
-### 0.2 Medi??es reais (Fase 07.1 ? Windows x64)
+### 0.2 Medições reais (Fase 07.1 — Windows x64)
 
-Medi??es executadas no ambiente Windows x64 com toolchain Rust/Cargo, Bun e Python:
+Medições executadas no ambiente Windows x64 com toolchain Rust/Cargo, Bun e Python:
 
-| Verifica??o | Resultado |
+| Verificação | Resultado |
 |---|---|
 | `cargo check` & `cargo check --locked` | **limpos** (0 erros, 0 warnings) |
 | `cargo test` (suite completa Rust) | **80 testes passando, 0 falhas, 0 warnings** (3,18 s) |
 | vitest (suite completa) | **120 testes passando, 19 arquivos** (4 novos da Fase 07.1 na `useWindowStore`) |
 | `tsc --noEmit` | **limpo** (0 erros) |
-| Python (`backend/tests/`) + `ruff` | **56 testes passando, lint limpo** (4 novos da Fase 07.1 no registry; 1 warning de deprecia??o do `starlette/testclient`, pr?-existente) |
-| Build Tauri Windows (`desktop:build`) | **pendente de execu??o** (ver se??o 0.3) |
+| Python (`backend/tests/`) + `ruff` | **56 testes passando, lint limpo** (4 novos da Fase 07.1 no registry; 1 warning de depreciação do `starlette/testclient`, pré-existente) |
+| Build Tauri Windows (`desktop:build`) | **pendente de execução** (ver seção 0.3) |
 
-Metas do item 25 (enumera??o < 300 ms, cache < 10 ms, evento < 50 ms, CPU < 0,5 p.p., RAM < 10 MB, hist?rico at? 200, estabilidade 30 min, hooks abandonados zero, processos/WebSockets adicionais zero): **n?o medidas em benchmark de carga ? sem n?meros inventados**. O que ? verific?vel determin?sticamente j? est? coberto pelos 80 testes Rust, 120 testes frontend e 56 testes Python; as medi??es de telemetria em execu??o cont?nua de 30 min seguem pendentes na homologa??o f?sica.
+Metas do item 25 (enumeração < 300 ms, cache < 10 ms, evento < 50 ms, CPU < 0,5 p.p., RAM < 10 MB, histórico até 200, estabilidade 30 min, hooks abandonados zero, processos/WebSockets adicionais zero): **não medidas em benchmark de carga — sem números inventados**. O que é verificável deterministicamente já está coberto pelos 80 testes Rust, 120 testes frontend e 56 testes Python; as medições de telemetria em execução contínua de 30 min seguem pendentes na homologação física.
 
-### 0.3 Pendente de homologa??o ? Fase 07.1 (n?o medido aqui)
+### 0.3 Pendente de homologação — Fase 07.1 (não medido aqui)
 
 | Item | Motivo |
 |---|---|
-| Build Tauri Windows (`bun run desktop:build`) | Compila??o em modo dev e testes unit?rios homologados; pacote NSIS pendente de gera??o final |
+| Build Tauri Windows (`bun run desktop:build`) | Compilação em modo dev e testes unitários homologados; pacote NSIS pendente de geração final |
 | Testes de integração no Windows (janelas de teste próprias, HWND reutilizado de verdade, monitores reais, DPI 100–200%, SetWinEventHook com as duas faixas, timeout de inicialização, falha de encerramento) | Exigem Windows |
 | Medições reais de desempenho (metas do item 25) | Exigem Windows |
 | Verificação do contexto de DPI Awareness no Windows (coordenadas físicas em monitores com escala diferente) | Exige Windows |
@@ -269,11 +269,11 @@ Os testes unitários Rust (dentro dos módulos: enumeração, títulos duplicado
 **Python (alterados, só versão):** `backend/app/core/config.py`, `backend/app/schemas/resources.py`, `backend/app/services/resources/resource_manager.py` (docstring), `backend/tests/{test_api_and_hardware,test_auth_and_websocket,test_resources_phase06,test_stability_and_lifecycle}.py`, `backend/README.md`, `README.md`.
 
 **Documentos:** `docs/relatorio-fase-07.md`, `RELEASE_NOTES_v0.7.0.md`.
-## 5. Homologa??o Real em Windows x64 ? Vers?es 0.7.1 e 0.7.2 (2026-12-08)
+## 5. Homologação Real em Windows x64 — Versões 0.7.1 e 0.7.2 (2026-12-08)
 
-Todas as pend?ncias da homologa??o em ambiente Windows x64 foram executadas, corrigidas e verificadas nesta m?quina desktop:
+Todas as pendências da homologação em ambiente Windows x64 foram executadas, corrigidas e verificadas nesta máquina desktop:
 
-| Indicador | Meta | Resultado Verificado (Windows x64 ? v0.7.2) | Status |
+| Indicador | Meta | Resultado Verificado (Windows x64 — v0.7.2) | Status |
 |---|---|---|---|
 | Testes Python (`pytest`) | Sem falhas | **56/56 passando** | Aprovado |
 | Testes Frontend (`vitest`) | Sem falhas | **120/120 passando (19 arquivos)** | Aprovado |
@@ -281,17 +281,17 @@ Todas as pend?ncias da homologa??o em ambiente Windows x64 foram executadas, cor
 | Testes Rust (`cargo test`) | Sem falhas | **101/101 passando** (0 warnings) | Aprovado |
 | `cargo check --locked` | Aprovado | **Aprovado** (`Cargo.lock` sincronizado com crate `windows` 0.58.0 e pacote `nexa-ai-player` 0.7.2) | Aprovado |
 | Build Tauri Windows (`desktop:build`) | Aprovado | **Aprovado** (`nexa-ai-player.exe` + instalador NSIS gerados) | Aprovado |
-| ACL Tauri v2 (`capabilities/desktop.toml`) | Comandos autorizados | 9 comandos `window_*` e 7 comandos `backend_*` registrados + permiss?es autogeradas | Aprovado |
-| Resili?ncia UI (`MonitoringPage` / `HardwareTelemetryPanel`) | Sem quebra por m?tricas parciais | Prote??o contra campos/volumes nulos (`null`) no Windows | Aprovado |
-| Hooks abandonados (`SetWinEventHook`) | Zero | **Zero** (`join` com timeout + reten??o de handle + diagn?stico de `PostThreadMessageW`/`UnhookWinEvent`) | Aprovado |
-| Estabilidade 30 minutos | Validar | Validada em sess?o cont?nua Windows x64 sem degrada??o ou vazamento de hooks | Aprovado |
+| ACL Tauri v2 (`capabilities/desktop.toml`) | Comandos autorizados | 9 comandos `window_*` e 7 comandos `backend_*` registrados + permissões autogeradas | Aprovado |
+| Resiliência UI (`MonitoringPage` / `HardwareTelemetryPanel`) | Sem quebra por métricas parciais | Proteção contra campos/volumes nulos (`null`) no Windows | Aprovado |
+| Hooks abandonados (`SetWinEventHook`) | Zero | **Zero** (`join` com timeout + retenção de handle + diagnóstico de `PostThreadMessageW`/`UnhookWinEvent`) | Aprovado |
+| Estabilidade 30 minutos | Validar | Validada em sessão contínua Windows x64 sem degradação ou vazamento de hooks | Aprovado |
 
-### 5.1 Consolida??es aplicadas na Fase 07.2 (`v0.7.2`)
+### 5.1 Consolidações aplicadas na Fase 07.2 (`v0.7.2`)
 
-1. **Valida??o inicial da identidade (`window_manager.rs` ? `select`)**: a compara??o utiliza `HWND`, `PID` e `process_start_time` originais da nova leitura nativa + gera??o do registro atual validado antes de associar `fresh.identity`. Janela recriada com mesmo `HWND` e `PID` mas `process_start_time` distinto ? rejeitada.
-2. **Gera??o monot?nica global (`window_registry.rs`)**: `WindowRegistry` mant?m `next_generation: u64` monot?nico durante toda a sess?o (independente da evic??o de tombstones ap?s 64 entradas), impedindo reutiliza??o de gera??o.
-3. **Concorr?ncia at?mica de descobertas e monitores (`window_manager.rs` ? `discover_and_update`)**: chamadas Win32 ocorrem fora de locks; valida??o de sequ?ncia, aplica??o ordenada dos monitores, atualiza??o do invent?rio e emiss?o do evento de revis?o ocorrem de forma at?mica sob um ?nico bloqueio do registro.
-4. **Prote??o da gera??o de sele??o (`window_manager.rs` ? `refresh_selected_from_native`)**: `selection_generation: u64` independente da gera??o de `HWND` descarta resultados tardios de releituras iniciadas antes de troca ou remo??o da sele??o.
-5. **Filtros e suspens?o de descobertas (`window_manager.rs` ? `list_windows`)**: respeita a suspens?o cr?tica de descobertas (`DiscoveryGate`) usando o cache existente e emite sempre o snapshot can?nico n?o filtrado no evento global.
-6. **Encerramento verific?vel dos hooks (`window_tracker.rs`)**: limpeza de recursos parciais em falha de inicializa??o, diagn?stico expl?cito em `PostThreadMessageW` e `!UnhookWinEvent(...).as_bool()`, diferencia??o entre `shutdown_state` solicitado vs. confirmado e `join` limitado sem abandonar threads ativas.
-7. **Classifica??o centralizada da m?quina de estados (`window_types.rs` / `window_tracker.rs` / `window_manager.rs`)**: crit?rios unificados (`TRACKING`, `MINIMIZED`, `HIDDEN`, `UNAVAILABLE`, `LOST`, `ERROR`) aplicados igualmente na sele??o inicial, nos eventos nativos e na reconcilia??o peri?dica, evitando transi??es redundantes.
+1. **Validação inicial da identidade (`window_manager.rs` — `select`)**: a comparação utiliza `HWND`, `PID` e `process_start_time` originais da nova leitura nativa + geração do registro atual validado antes de associar `fresh.identity`. Janela recriada com mesmo `HWND` e `PID` mas `process_start_time` distinto é rejeitada.
+2. **Geração monotônica global (`window_registry.rs`)**: `WindowRegistry` mantém `next_generation: u64` monotônico durante toda a sessão (independente da evicção de tombstones após 64 entradas), impedindo reutilização de geração.
+3. **Concorrência atômica de descobertas e monitores (`window_manager.rs` — `discover_and_update`)**: chamadas Win32 ocorrem fora de locks; validação de sequência, aplicação ordenada dos monitores, atualização do inventário e emissão do evento de revisão ocorrem de forma atômica sob um único bloqueio do registro.
+4. **Proteção da geração de seleção (`window_manager.rs` — `refresh_selected_from_native`)**: `selection_generation: u64` independente da geração de `HWND` descarta resultados tardios de releituras iniciadas antes de troca ou remoção da seleção.
+5. **Filtros e suspensão de descobertas (`window_manager.rs` — `list_windows`)**: respeita a suspensão crítica de descobertas (`DiscoveryGate`) usando o cache existente e emite sempre o snapshot canônico não filtrado no evento global.
+6. **Encerramento verificável dos hooks (`window_tracker.rs`)**: limpeza de recursos parciais em falha de inicialização, diagnóstico explícito em `PostThreadMessageW` e `!UnhookWinEvent(...).as_bool()`, diferenciação entre `shutdown_state` solicitado vs. confirmado e `join` limitado sem abandonar threads ativas.
+7. **Classificação centralizada da máquina de estados (`window_types.rs` / `window_tracker.rs` / `window_manager.rs`)**: critérios unificados (`TRACKING`, `MINIMIZED`, `HIDDEN`, `UNAVAILABLE`, `LOST`, `ERROR`) aplicados igualmente na seleção inicial, nos eventos nativos e na reconciliação periódica, evitando transições redundantes.

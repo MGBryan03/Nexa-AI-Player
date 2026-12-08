@@ -79,6 +79,32 @@ Verificações manuais no Windows (além do checklist geral):
 - **DPI:** mover a janela entre monitores com escalas diferentes atualiza monitor, DPI e geometria; `status.dpi_awareness` mostra `per_monitor_v2`.
 - **Limitação conhecida:** não existe garantia absoluta de identidade baseada só em HWND e PID — se uma janela for destruída e recriada pelo mesmo processo com o mesmo HWND, o registro gera uma nova identidade e a seleção anterior é invalidada (ver `docs/relatorio-fase-07.md`, seção 0.1, item 6).
 
+## Homologação da Fase 08 (v0.8.0) — comandos e verificações
+
+A Fase 08 implementa o motor de captura visual em tempo real da janela autorizada (Windows Graphics Capture / Direct3D 11), corrige as ressalvas de concorrência e revisão da Fase 07.2 (itens 4.1–4.3) e padroniza a codificação UTF-8 do relatório da Fase 07 (item 4.4). Rode na ordem:
+
+```powershell
+bun run test -- --maxWorkers=2
+bunx tsc --noEmit
+bun run backend:test
+bun run desktop:check
+cargo check --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path src-tauri/Cargo.toml --jobs 2
+bun run desktop:dev
+bun run desktop:build
+```
+
+Verificações manuais no Windows (além do checklist geral):
+
+- **Autorização explícita:** selecionar uma janela na página Janelas não inicia captura nenhuma; só o checkbox de autorização + "Iniciar captura" na Central de captura cria a sessão.
+- **Sessão única:** iniciar duas vezes seguidas mantém uma única sessão ativa; encerrar e iniciar de novo cria uma sessão independente (novo `session_id`).
+- **Prévia:** com a janela capturada, a prévia mostra o conteúdo real (máx. 320×180, proporção preservada); os bytes nunca passam por eventos JSON.
+- **Pausa manual:** pausar suspende a entrega; com o backend em estado CRÍTICO a captura suspende, e ao voltar para NORMAL ela retoma — mas uma pausa manual nunca é anulada automaticamente.
+- **Origem perdida:** minimizar a janela suspende a captura (indisponibilidade); restaurar revalida e retoma; fechar a janela encerra a sessão; substituir a seleção encerra a sessão anterior sem migrar para a outra janela.
+- **Redimensionamento:** redimensionar a janela reconfigura o frame pool; quadros de sessão anterior são descartados.
+- **Recursos:** o consumidor `visual_capture` aparece como `ACTIVE` (P2, 50 MB) no diagnóstico de recursos, ao lado do `window_manager` (P1, 10 MB).
+- **Medições pendentes (item 4.5):** CPU, RAM, latência de enumeração e de atualização de geometria no Windows, e a estabilidade de 30 min com captura ativa — registrar os valores medidos em `docs/relatorio-fase-08.md`, sem inventar números.
+
 ## Artefatos após compilação bem-sucedida
 
 - Executável: `src-tauri\target\release\nexa-ai-player.exe`.
@@ -123,4 +149,4 @@ Os registros web não são copiados silenciosamente para o desktop. Modelos pode
 
 ## Segurança
 
-Janela main local, sem origens remotas autorizadas. Cinco comandos próprios allowlisted; somente eventos listen/unlisten de core. Sem shell, fs genérico, injeção de DLL, acesso à memória alheia ou execução de processos. Rust rejeita chaves/caminhos arbitrários e links/reparse points nos arquivos próprios. A autorização de captura continua sem serviço nativo; autonomia segue exclusiva ao simulador próprio não implementado.
+Janela main local, sem origens remotas autorizadas. Cinco comandos próprios allowlisted; somente eventos listen/unlisten de core. Sem shell, fs genérico, injeção de DLL, acesso à memória alheia ou execução de processos. Rust rejeita chaves/caminhos arbitrários e links/reparse points nos arquivos próprios. A captura visual (Fase 08) só observa a janela explicitamente autorizada: sem gravação automática em disco, sem envio de imagens para servidores externos e sem contorno de proteções de conteúdo; autonomia segue exclusiva ao simulador próprio não implementado.

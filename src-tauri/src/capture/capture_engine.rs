@@ -1,0 +1,377 @@
+//! Interface dos provedores de captura — Fase 08 (item 9).
+//!
+//! O Capture Manager depende desta trait, nunca de um provedor concreto:
+//! o provedor WGC (`capture_wgc`, Windows) e o provedor simulado (testes
+//! e plataformas sem suporte) são intercambiáveis. O provedor simulado
+//! gera uma janela de teste própria com conteúdo visual conhecido,
+//! dimensões controláveis e animações simples (item 25) — sem depender de
+//! aplicativos de terceiros.
+//!
+//! Nenhum provedor implementa contorno de proteções de conteúdo ou
+//! restrições de captura (item 9).
+
+use super::capture_errors::{CaptureError, CaptureResult};
+use super::capture_types::{CaptureCapabilities, CaptureProfile, PixelFormat};
+use std::time::SystemTime;
+
+/// Pedido de criação de uma sessão de captura.
+#[derive(Debug, Clone)]
+pub struct CaptureSessionRequest {
+    pub window_id: String,
+    pub hwnd: u64,
+    /// Largura inicial da origem (do Window Manager).
+    pub width: u32,
+    /// Altura inicial da origem (do Window Manager).
+    pub height: u32,
+    /// Revisão de geometria da origem no início da sessão.
+    pub geometry_revision: u64,
+}
+
+/// Quadro bruto entregue por um provedor.
+///
+/// Os bytes são BGRA8 com `row_pitch` real por linha — o consumidor NUNCA
+/// presume `row_pitch == width × 4` (item 12). `bytes.len()` é sempre
+/// `row_pitch × height`.
+#[derive(Debug, Clone)]
+pub struct RawCaptureFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: PixelFormat,
+    pub row_pitch: u32,
+    pub bytes: Vec<u8>,
+    pub captured_at: SystemTime,
+    pub geometry_revision: u64,
+}
+
+/// Sessão de captura de um provedor (ciclo de vida).
+pub trait CaptureSessionHandle: Send {
+    fn start(&mut self) -> CaptureResult<()>;
+    fn stop(&mut self) -> CaptureResult<()>;
+    /// Próximo quadro disponível, se houver (não bloqueia).
+    fn try_next_frame(&mut self) -> CaptureResult<Option<RawCaptureFrame>>;
+    /// Reconfigura o frame pool para novas dimensões (item 17).
+    fn reconfigure(&mut self, width: u32, height: u32) -> CaptureResult<()>;
+    fn is_alive(&self) -> bool;
+}
+
+/// Provedor de captura (WGC no Windows, simulado nos testes).
+pub trait CaptureProvider: Send + Sync {
+    fn capabilities(&self) -> CaptureCapabilities;
+    fn provider_name(&self) -> &'static str;
+    fn create_session(&self, request: &CaptureSessionRequest) -> CaptureResult<Box<dyn CaptureSessionHandle>>;
+}
+
+/// Provedor indisponível (fora do Windows).
+///
+/// Responde com erro controlado de plataforma sem suporte — o frontend
+/// mostra "captura nativa indisponível" em vez de falhar silenciosamente.
+pub struct UnsupportedCaptureProvider;
+
+impl CaptureProvider for UnsupportedCaptureProvider {
+    fn capabilities(&self) -> CaptureCapabilities {
+        CaptureCapabilities {
+            supported: false,
+            platform: std::env::consts::OS.to_string(),
+            reason: Some(
+                "Captura visual exige o aplicativo desktop no Windows (Windows Graphics Capture).".to_string(),
+            ),
+            wgc_available: false,
+            d3d11_available: false,
+            profiles: vec![],
+            max_buffers: 0,
+        }
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "unsupported"
+    }
+
+    fn create_session(&self, _request: &CaptureSessionRequest) -> CaptureResult<Box<dyn CaptureSessionHandle>> {
+        Err(CaptureError::unsupported_platform())
+    }
+}
+
+/// Configuração do provedor simulado (testes, item 25).
+///
+/// As dimensões dos quadros vêm do pedido de sessão (a origem autorizada);
+/// a reconfiguração atualiza as dimensões da sessão. `row_pitch`,
+/// `invalid_frames`, `fail_after` e `frames_per_poll` controlam o
+/// comportamento do provedor nos testes.
+#[derive(Debug, Clone)]
+pub struct MockCaptureConfig {
+    /// `row_pitch` real por linha, quando diferente de `width × 4`
+    /// (alinhamento — item 12). `None` usa `width × 4`.
+    pub row_pitch: Option<u32>,
+    /// Quantos quadros inválidos (formato desconhecido) gerar no início.
+    pub invalid_frames: usize,
+    /// Falha do dispositivo após N quadros válidos (`None` = nunca falha).
+    pub fail_after: Option<usize>,
+    /// Quadros por chamada de `try_next_frame` (0 = nenhum).
+    pub frames_per_poll: usize,
+}
+
+impl Default for MockCaptureConfig {
+    fn default() -> Self {
+        Self { row_pitch: None, invalid_frames: 0, fail_after: None, frames_per_poll: 1 }
+    }
+}
+
+/// Provedor simulado: janela de teste própria com conteúdo visual
+/// conhecido (item 25).
+///
+/// Cada quadro é um padrão determinístico (gradiente + marca da sequência)
+/// em BGRA8, com dimensões controláveis e animação simples (o canal R
+/// varia com a sequência). Permite verificar a integridade dos quadros —
+/// formato, `row_pitch`, sequência e descarte — sem depender de aplicativos
+/// de terceiros nem do Windows.
+pub struct MockCaptureProvider {
+    config: std::sync::Mutex<MockCaptureConfig>,
+}
+
+impl MockCaptureProvider {
+    pub fn new(config: MockCaptureConfig) -> Self {
+        Self { config: std::sync::Mutex::new(config) }
+    }
+
+    pub fn set_config(&self, config: MockCaptureConfig) {
+        if let Ok(mut current) = self.config.lock() {
+            *current = config;
+        }
+    }
+}
+
+impl CaptureProvider for MockCaptureProvider {
+    fn capabilities(&self) -> CaptureCapabilities {
+        CaptureCapabilities {
+            supported: true,
+            platform: "mock".to_string(),
+            reason: None,
+            wgc_available: false,
+            d3d11_available: false,
+            profiles: vec![
+                CaptureProfile::Minimal,
+                CaptureProfile::Low,
+                CaptureProfile::Balanced,
+                CaptureProfile::High,
+                CaptureProfile::Extreme,
+                CaptureProfile::Custom,
+            ],
+            max_buffers: super::capture_types::MAX_BUFFER_SLOTS,
+        }
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "mock"
+    }
+
+    fn create_session(&self, request: &CaptureSessionRequest) -> CaptureResult<Box<dyn CaptureSessionHandle>> {
+        let config = self.config.lock().map(|c| c.clone()).unwrap_or_default();
+        Ok(Box::new(MockCaptureSession::new(request.clone(), config)))
+    }
+}
+
+/// Sessão simulada: gera quadros sintéticos sob demanda.
+pub struct MockCaptureSession {
+    request: CaptureSessionRequest,
+    config: MockCaptureConfig,
+    width: u32,
+    height: u32,
+    started: bool,
+    alive: bool,
+    sequence: u64,
+    invalid_remaining: usize,
+    valid_produced: usize,
+}
+
+impl MockCaptureSession {
+    fn new(request: CaptureSessionRequest, config: MockCaptureConfig) -> Self {
+        let invalid_remaining = config.invalid_frames;
+        let (width, height) = (request.width, request.height);
+        Self {
+            request,
+            config,
+            width,
+            height,
+            started: false,
+            alive: true,
+            sequence: 0,
+            invalid_remaining,
+            valid_produced: 0,
+        }
+    }
+
+    /// Conteúdo visual conhecido (item 25): gradiente B/G por posição e
+    /// canal R variando com a sequência (animação simples e verificável).
+    fn build_frame(&self, sequence: u64) -> RawCaptureFrame {
+        let width = self.width;
+        let height = self.height;
+        let row_pitch = self.config.row_pitch.unwrap_or(width * 4);
+        let mut bytes = vec![0u8; row_pitch as usize * height as usize];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let offset = y * row_pitch as usize + x * 4;
+                bytes[offset] = ((x * 255) / width.max(1) as usize) as u8; // B: gradiente horizontal
+                bytes[offset + 1] = ((y * 255) / height.max(1) as usize) as u8; // G: gradiente vertical
+                bytes[offset + 2] = ((sequence * 37) % 256) as u8; // R: animação por sequência
+                bytes[offset + 3] = 255; // A: opaco
+            }
+        }
+        RawCaptureFrame {
+            width,
+            height,
+            pixel_format: PixelFormat::Bgra8,
+            row_pitch,
+            bytes,
+            captured_at: SystemTime::now(),
+            geometry_revision: self.request.geometry_revision,
+        }
+    }
+}
+
+impl CaptureSessionHandle for MockCaptureSession {
+    fn start(&mut self) -> CaptureResult<()> {
+        if !self.alive {
+            return Err(CaptureError::device_failed("sessão simulada encerrada."));
+        }
+        self.started = true;
+        Ok(())
+    }
+
+    fn stop(&mut self) -> CaptureResult<()> {
+        self.started = false;
+        self.alive = false;
+        Ok(())
+    }
+
+    fn try_next_frame(&mut self) -> CaptureResult<Option<RawCaptureFrame>> {
+        if !self.started || !self.alive {
+            return Ok(None);
+        }
+        if let Some(fail_after) = self.config.fail_after {
+            if self.valid_produced >= fail_after {
+                self.alive = false;
+                return Err(CaptureError::device_failed(
+                    "falha simulada do dispositivo gráfico após N quadros.",
+                ));
+            }
+        }
+        if self.config.frames_per_poll == 0 {
+            return Ok(None);
+        }
+        if self.invalid_remaining > 0 {
+            self.invalid_remaining -= 1;
+            self.sequence += 1;
+            return Ok(Some(RawCaptureFrame {
+                width: self.width,
+                height: self.height,
+                pixel_format: PixelFormat::Unknown,
+                row_pitch: self.width * 4,
+                bytes: vec![0u8; (self.width * self.height * 4) as usize],
+                captured_at: SystemTime::now(),
+                geometry_revision: self.request.geometry_revision,
+            }));
+        }
+        self.sequence += 1;
+        self.valid_produced += 1;
+        Ok(Some(self.build_frame(self.sequence)))
+    }
+
+    fn reconfigure(&mut self, width: u32, height: u32) -> CaptureResult<()> {
+        if !self.alive {
+            return Err(CaptureError::device_failed("sessão simulada encerrada."));
+        }
+        self.width = width;
+        self.height = height;
+        // O `row_pitch` configurado é descartado na reconfiguração: o
+        // provedor volta a `width × 4` até nova configuração explícita.
+        self.config.row_pitch = None;
+        Ok(())
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> CaptureSessionRequest {
+        CaptureSessionRequest {
+            window_id: "w-100-111-0".to_string(),
+            hwnd: 100,
+            width: 640,
+            height: 360,
+            geometry_revision: 1,
+        }
+    }
+
+    #[test]
+    fn mock_provider_generates_known_visual_content() {
+        let provider = MockCaptureProvider::new(MockCaptureConfig::default());
+        let mut session = provider.create_session(&request()).expect("sessão");
+        session.start().expect("start");
+        let frame = session.try_next_frame().expect("quadro").expect("algum quadro");
+        assert_eq!(frame.pixel_format, PixelFormat::Bgra8);
+        assert_eq!(frame.row_pitch, 640 * 4);
+        assert_eq!(frame.bytes.len(), 640 * 4 * 360);
+        // Canto superior esquerdo: B=0, G=0, A=255; R varia com a sequência.
+        assert_eq!(&frame.bytes[0..4], &[0, 0, 37, 255]);
+        // Último pixel da primeira linha: B=254 (gradiente), G=0.
+        let last = 639 * 4;
+        assert_eq!(frame.bytes[last], 254);
+        assert_eq!(frame.bytes[last + 1], 0);
+    }
+
+    #[test]
+    fn mock_provider_supports_padded_row_pitch() {
+        // Item 12: row pitch maior que largura × 4 (alinhamento) — o
+        // buffer tem `row_pitch × height` bytes, não `width × 4 × height`.
+        let provider = MockCaptureProvider::new(MockCaptureConfig {
+            row_pitch: Some(416),
+            ..Default::default()
+        });
+        let request = CaptureSessionRequest {
+            window_id: "w-100-111-0".to_string(),
+            hwnd: 100,
+            width: 100,
+            height: 10,
+            geometry_revision: 1,
+        };
+        let mut session = provider.create_session(&request).expect("sessão");
+        session.start().expect("start");
+        let frame = session.try_next_frame().expect("quadro").expect("algum quadro");
+        assert_eq!(frame.row_pitch, 416);
+        assert_eq!(frame.bytes.len(), 416 * 10);
+        // Padding no fim da linha é zero.
+        assert_eq!(frame.bytes[400], 0);
+        // Segunda linha começa no offset `row_pitch`, não `width × 4`.
+        assert_eq!(frame.bytes[416 + 1], 25);
+    }
+
+    #[test]
+    fn mock_provider_invalid_frames_are_marked_unknown() {
+        let provider = MockCaptureProvider::new(MockCaptureConfig {
+            invalid_frames: 2,
+            ..Default::default()
+        });
+        let mut session = provider.create_session(&request()).expect("sessão");
+        session.start().expect("start");
+        for _ in 0..2 {
+            let frame = session.try_next_frame().expect("quadro").expect("algum quadro");
+            assert_eq!(frame.pixel_format, PixelFormat::Unknown);
+        }
+        let frame = session.try_next_frame().expect("quadro").expect("algum quadro");
+        assert_eq!(frame.pixel_format, PixelFormat::Bgra8);
+    }
+
+    #[test]
+    fn unsupported_provider_reports_explicit_limitation() {
+        let provider = UnsupportedCaptureProvider;
+        let caps = provider.capabilities();
+        assert!(!caps.supported);
+        assert!(caps.reason.is_some());
+        assert!(provider.create_session(&request()).is_err());
+    }
+}

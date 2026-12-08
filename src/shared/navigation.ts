@@ -21,7 +21,7 @@ export const navigation = [
     to: "/capture",
     label: "Central de captura",
     icon: ScanLine,
-    description: "Fontes visuais e parâmetros de aquisição de frames.",
+    description: "Captura visual da janela autorizada, métricas reais e reprodução local.",
   },
   {
     to: "/vision",

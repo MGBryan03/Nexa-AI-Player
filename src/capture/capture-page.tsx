@@ -38,8 +38,9 @@ export function CapturePage() {
         <Status>Captura nativa indisponível</Status>
       </PageHeading>
       <Notice>
-        O serviço de captura de janelas ainda não foi implementado, inclusive no aplicativo Tauri.
-        Nenhum aplicativo externo está sendo observado.
+        A captura nativa de janelas agora vive na Central de captura (`/capture`, Fase 08): esta
+        página permanece apenas como referência da Arena e de gravações locais. Nenhum aplicativo
+        externo está sendo observado aqui.
       </Notice>
       <div className="resizable-workspace">
         <ResizablePanelGroup orientation="horizontal">
