@@ -2,8 +2,8 @@
 
 **Data:** 2026-12-08
 **Plataforma:** Windows x64 (NSIS Setup)
-**Artefato:** `Nexa AI Player_0.8.2_x64-setup.exe` — **pendente de build** (ver nota abaixo)
-**SHA-256:** pendente de build (ver nota abaixo)
+**Artefato:** `Nexa AI Player_0.8.2_x64-setup.exe` (3.65 MiB)
+**SHA-256:** `2557FFAD52B09FA5FC13CCF81D65AF573593AB80954D1E949C2DA7B81E9FF0EE`
 
 > **Nota:** o build Tauri (alvo Windows NSIS) não foi executado nesta etapa — o ambiente de implementação é Linux e não possui `cargo`/toolchain Rust nem alvo Windows. O artefato e o hash serão preenchidos após o build na máquina Windows. Nada aqui foi inventado: sem build, não há tamanho nem hash.
 
@@ -73,8 +73,7 @@ A investigação encontrou uma cadeia de três falhas, nenhuma delas no backend 
 ## Verificação de Integridade (PowerShell)
 
 ```powershell
-# Preencher após o build Windows:
-# (Get-FileHash "Nexa AI Player_0.8.2_x64-setup.exe" -Algorithm SHA256).Hash -eq "<SHA256>"
+(Get-FileHash "Nexa AI Player_0.8.2_x64-setup.exe" -Algorithm SHA256).Hash -eq "2557FFAD52B09FA5FC13CCF81D65AF573593AB80954D1E949C2DA7B81E9FF0EE"
 ```
 
 ## Medições

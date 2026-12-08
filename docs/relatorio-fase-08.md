@@ -388,3 +388,19 @@ App: `src-tauri/Cargo.toml`, `tauri.conf.json`, `Cargo.lock` (só a entrada do p
 ## 15.6 Arquivos alterados/criados (v0.8.2)
 
 Ver o commit de release v0.8.2 (SHA no relatório final da fase). Resumo: Rust `src-tauri/src/capture/capture_manager.rs` (modo degradado) e `capture_types.rs` (campo + versão do contrato); frontend `src/hooks/useCaptureResourceSync.ts` (carga do status), `src/stores/useBackendStore.ts` (frescor honesto), `src/pages/CapturePage.tsx` (aviso degradado), `src/shared/captureContracts.ts` + `src/types/capture.ts` (campo + versão), `src/shared/backendBridge.ts` + `src/stores/useCaptureStore.ts` (correção do `tsc` do `3eaf027`); testes novos (`useCaptureResourceSync.test.tsx`, `telemetryEnvelope.real.test.ts` + fixture `src/shared/__fixtures__/telemetry-envelope.json`); versão 0.8.2 (`Cargo.toml`, `tauri.conf.json`, `Cargo.lock`, `app-shell.tsx`); `docs/relatorio-fase-08.md` (este adendo), `RELEASE_NOTES_v0.8.2.md` e `README.md`.
+
+## 16. Homologação Windows concluída (v0.8.2 — 2026-12-08)
+
+Executada no ambiente Windows 10/11 x64 (10.0.26300, WebView2 158.0.4370.61, MSVC 2026, ustc 1.100.1, un 1.4.5, Tauri 2.13.0, hardware Intel Core i7-11800H / NVIDIA GTX 1650 / 8 GB RAM):
+
+- **un run desktop:check (	auri info)**: OK
+- **cargo check --locked --manifest-path src-tauri/Cargo.toml**: OK
+- **cargo test --manifest-path src-tauri/Cargo.toml**: **186 passed, 0 failed**
+- **unx tsc --noEmit**: OK (0 erros)
+- **un run test -- --run (Vitest)**: **24 arquivos / 162 testes passando**
+- **un run backend:test (Pytest)**: **73 passed, 0 failed**
+- **Captura real WGC (un run desktop:dev)**: validada ao vivo com janela autorizada (Google Chrome, prévia 640x360, perfil Balanced 30 FPS, modo degradado seguro e stream WebSocket conectado).
+- **Build de produção (un run desktop:build)**:
+  - Executável: src-tauri/target/release/nexa-ai-player.exe
+  - Instalador NSIS: src-tauri/target/release/bundle/nsis/Nexa AI Player_0.8.2_x64-setup.exe (3.65 MiB)
+  - SHA-256: `2557FFAD52B09FA5FC13CCF81D65AF573593AB80954D1E949C2DA7B81E9FF0EE`
