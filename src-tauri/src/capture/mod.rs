@@ -28,3 +28,6 @@ pub use capture_types::{
     CaptureCapabilities, CaptureConfig, CaptureDiagnostics, CaptureSessionInfo, CaptureStatistics,
     CaptureStatus, PreviewFrame, ResourceBudget, ResourcePressure,
 };
+
+#[cfg(test)]
+mod benchmark_wgc;

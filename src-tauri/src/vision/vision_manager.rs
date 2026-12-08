@@ -660,7 +660,7 @@ impl VisionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::vision_types::SceneMetrics;
+    use crate::vision::vision_types::SceneMetrics;
     use crate::capture::capture_engine::{MockCaptureConfig, MockCaptureProvider};
     use crate::windows::monitor_manager::MockMonitorProvider;
     use crate::windows::window_discovery::{MockWindowProvider, RawWindow};
@@ -712,6 +712,7 @@ mod tests {
         assert!(latest.source_height > 0);
         assert!(!vm.tick(), "quadro duplicado deve ser ignorado");
         assert_eq!(vm.get_status().frames_analyzed, 1);
+        std::thread::sleep(std::time::Duration::from_millis(115));
         cm.tick();
         assert!(vm.tick(), "novo quadro deve ser analisado");
         assert_eq!(vm.get_status().frames_analyzed, 2);
@@ -859,8 +860,8 @@ mod tests {
         // Revogação: a seleção muda para outra janela e o poll do
         // Capture Manager encerra a sessão (comportamento existente).
         wm.select(&id_b).expect("select B");
-        cm.poll_cycle();
-        assert_eq!(cm.get_status().state, crate::capture::CaptureState::Idle);
+        cm.tick();
+        assert_eq!(cm.get_status().state, crate::capture::capture_types::CaptureState::Idle);
         assert!(!vm.tick(), "quadro revogado nao deve ser entregue ao consumidor");
         assert_eq!(vm.get_status().frames_analyzed, 1);
         assert_eq!(

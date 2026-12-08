@@ -1581,9 +1581,9 @@ impl CaptureManager {
             // Fase 08.4 (item 7.2): a reserva acompanha a nova
             // configuração efetiva.
             let reservation = Self::reservation_for(active);
-            inner.active_reservation = reservation;
-            let allocated = self.allocated_bytes(&active);
+            let allocated = self.allocated_bytes(active);
             active.stats.set_buffer(active.buffer.usage().0, active.buffer.usage().1, allocated);
+            inner.active_reservation = reservation;
         }
         let revision = self.bump_revision();
         let events = vec![CaptureEventPayload {
@@ -2984,10 +2984,10 @@ mod tests {
         let _ = wm;
         mgr.start(&id, None, true).expect("start");
         mgr.tick();
-        std::thread::sleep(std::time::Duration::from_millis(45));
+        std::thread::sleep(std::time::Duration::from_millis(115));
         mgr.tick();
         assert_eq!(mgr.get_statistics().invalid_frames, 2);
-        std::thread::sleep(std::time::Duration::from_millis(45));
+        std::thread::sleep(std::time::Duration::from_millis(115));
         mgr.tick();
         assert_eq!(mgr.get_statistics().invalid_frames, 2);
         assert_eq!(mgr.get_statistics().buffer_usage, 1);
@@ -3181,8 +3181,8 @@ mod tests {
         mgr.start(&id, None, true).expect("start");
         mgr.tick();
         assert_eq!(mgr.get_statistics().buffer_usage, 1);
-        // O scheduler (30 FPS) exige intervalo entre quadros processados.
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        // O scheduler conservador inicial (10 FPS) exige 100 ms entre quadros.
+        std::thread::sleep(std::time::Duration::from_millis(115));
         mgr.tick();
         // A sessão terminou com erro controlado; o manager volta a IDLE.
         assert_eq!(mgr.get_status().state, CaptureState::Idle);
@@ -3552,7 +3552,7 @@ mod tests {
         mgr.tick();
         assert_eq!(mgr.get_statistics().invalid_frames, 1);
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        std::thread::sleep(std::time::Duration::from_millis(115));
         mgr.tick();
         assert_eq!(mgr.get_statistics().buffer_usage, 1);
         mgr.stop().expect("stop");
@@ -3908,7 +3908,7 @@ mod tests {
         mgr.start(&id, None, true).expect("start");
         for _ in 0..6 {
             mgr.tick();
-            std::thread::sleep(std::time::Duration::from_millis(40));
+            std::thread::sleep(std::time::Duration::from_millis(115));
         }
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
         assert!(mgr.get_statistics().buffer_usage >= 1);

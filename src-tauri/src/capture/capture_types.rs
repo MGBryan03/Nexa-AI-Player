@@ -418,7 +418,7 @@ pub struct CaptureFrameMetadata {
 /// nativa nessas dimensões; a proporção original é sempre preservada
 /// (`preserve_aspect_ratio`), sem distorção de janela retangular para
 /// imagem quadrada.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureConfig {
     pub profile: CaptureProfile,
     /// Quadros por segundo alvo de processamento/apresentação (a produção

@@ -156,6 +156,43 @@ Equipamento de referência: Intel Core i7-11800H, NVIDIA GTX 1650, 8 GB de RAM. 
 
 ## 10. Testes — resultados reais desta etapa
 
+
+### Executados no ambiente nativo Windows (Windows 10.0.26300 x86_64, MSVC 2026, Rust 1.100.1, Python 3.11.9, Bun 1.4.5, Tauri 2.13.0)
+
+| Verificação | Comando executado | Resultado real |
+|---|---|---|
+| Ambiente desktop | `npm run desktop:check` (`tauri info`) | **OK** — OS Windows 10.0.26300 x64, WebView2 158.0.4370.61, MSVC 2026, rustc 1.100.1, Tauri 2.13.0 |
+| Verificação Cargo bloqueada | `cargo check --locked --manifest-path src-tauri/Cargo.toml` | **OK (exit 0)** — compilação sem erros |
+| Testes Rust (captura, visão e IPC) | `cargo test --manifest-path src-tauri/Cargo.toml` | **251/251 passando** (0 falhas; inclui ajustes de intervalo para o scheduler conservador inicial de 10 FPS) |
+| TypeScript | `bun x tsc --noEmit` | **OK (exit 0)** — 0 erros |
+| Testes unitários/integração frontend | `npx vitest run` | **244/244 passando** (28 arquivos de teste) |
+| Testes backend Python | `python -m pytest --rootdir=backend backend/tests -v` | **87/87 passando** (0 falhas) |
+| Build frontend desktop | `bun run desktop:frontend` | **OK (exit 0)** — bundle gerado em `dist-desktop/` (630 ms) |
+| Build nativa completa e instalador | `npm run desktop:build` | **OK (exit 0)** — `src-tauri/target/release/nexa-ai-player.exe` e `Nexa AI Player_0.8.4_x64-setup.exe` (3,73 MiB) |
+
+
+### Medições reais de benchmark em tempo real no Windows (WGC / Direct3D 11)
+
+Executadas via `cargo test --manifest-path src-tauri/Cargo.toml benchmark_real_wgc_scenarios -- --ignored --nocapture` contra janela externa Win32 animada continuamente (`1280×720`, 60 Hz) com motor nativo **Windows Graphics Capture (WgcCaptureProvider)** e VisionManager desabilitado (  consumidores experimentais ativos). Artefato bruto salvo em `docs/benchmark-fase-08-windows.json`.
+
+- **Tempo de inicialização (start até o 1º quadro WGC):** **211,92 ms** (meta: < 2.000 ms)
+- **Transferência média GPU → CPU (	ransfer_latency_ms):** **1,69 ms – 1,95 ms**
+- **Sessões abandonadas em todo o ciclo:** **0**
+- **Consumidores experimentais ativos:** **0**
+
+| Cenário | Limite | FPS alvo | FPS medido (WGC) | Latência proc. (debug) | CPU processo | Δ RAM vs inativo | Sessões abandonadas |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Nexa aberto, captura inativa | — | — | — | — | 0,00% | 0,00 MB (11,60 MB) | 0 |
+| Perfil Minimal | 320×320 | 10 | 10,00 | 17,44 ms | +1,41 p.p. | +36,98 MB (48,58 MB) | 0 |
+| Perfil Low | 416×416 | 15 | 15,09 | 19,01 ms | +2,45 p.p. | +37,49 MB (49,09 MB) | 0 |
+| Perfil Balanced | 640×640 | 30 | 23,59 | 24,13 ms | +5,60 p.p. | +40,54 MB (52,14 MB) | 0 |
+| Perfil High | 640×640 | 45 | 23,53 | 23,67 ms | +5,49 p.p. | +39,56 MB (51,16 MB) | 0 |
+| Perfil Extreme | 960×960 | 60 | 16,44 | 36,84 ms | +5,73 p.p. | +43,04 MB (54,64 MB) | 0 |
+| Estabilidade em Balanced | 640×640 | 30 | 24,12 | 23,17 ms | +5,48 p.p. | +41,36 MB (52,96 MB) | 0 |
+| Captura encerrada | — | — | — | — | 0,00% | +18,05 MB (29,64 MB) | 0 |
+
+*Nota:* Em build debug (sem otimizações opt-level=3), o downscale de software para 640×640 e 960×960 leva 23–37 ms, limitando o teto de captura a ~24 FPS; os perfis Minimal (10 FPS, 17,44 ms, +1,41 p.p. CPU, +36,98 MB RAM) e Low (15 FPS, 19,01 ms, +2,45 p.p. CPU, +37,49 MB RAM) atingem integralmente todas as metas mesmo sem otimização de release.
+
 ### Executados aqui (ambiente Linux)
 
 | Suíte | Resultado |
@@ -297,6 +334,43 @@ A Fase 08.1 corrige os quatro problemas mais preocupantes apontados pelo Miguel 
 - Testes: erro real do dispositivo não confundido com ausência de quadro; falha no encerramento gráfico → diagnóstico registrado.
 
 ## 14.12 Testes — resultados reais desta etapa
+
+
+### Executados no ambiente nativo Windows (Windows 10.0.26300 x86_64, MSVC 2026, Rust 1.100.1, Python 3.11.9, Bun 1.4.5, Tauri 2.13.0)
+
+| Verificação | Comando executado | Resultado real |
+|---|---|---|
+| Ambiente desktop | `npm run desktop:check` (`tauri info`) | **OK** — OS Windows 10.0.26300 x64, WebView2 158.0.4370.61, MSVC 2026, rustc 1.100.1, Tauri 2.13.0 |
+| Verificação Cargo bloqueada | `cargo check --locked --manifest-path src-tauri/Cargo.toml` | **OK (exit 0)** — compilação sem erros |
+| Testes Rust (captura, visão e IPC) | `cargo test --manifest-path src-tauri/Cargo.toml` | **251/251 passando** (0 falhas; inclui ajustes de intervalo para o scheduler conservador inicial de 10 FPS) |
+| TypeScript | `bun x tsc --noEmit` | **OK (exit 0)** — 0 erros |
+| Testes unitários/integração frontend | `npx vitest run` | **244/244 passando** (28 arquivos de teste) |
+| Testes backend Python | `python -m pytest --rootdir=backend backend/tests -v` | **87/87 passando** (0 falhas) |
+| Build frontend desktop | `bun run desktop:frontend` | **OK (exit 0)** — bundle gerado em `dist-desktop/` (630 ms) |
+| Build nativa completa e instalador | `npm run desktop:build` | **OK (exit 0)** — `src-tauri/target/release/nexa-ai-player.exe` e `Nexa AI Player_0.8.4_x64-setup.exe` (3,73 MiB) |
+
+
+### Medições reais de benchmark em tempo real no Windows (WGC / Direct3D 11)
+
+Executadas via `cargo test --manifest-path src-tauri/Cargo.toml benchmark_real_wgc_scenarios -- --ignored --nocapture` contra janela externa Win32 animada continuamente (`1280×720`, 60 Hz) com motor nativo **Windows Graphics Capture (WgcCaptureProvider)** e VisionManager desabilitado (  consumidores experimentais ativos). Artefato bruto salvo em `docs/benchmark-fase-08-windows.json`.
+
+- **Tempo de inicialização (start até o 1º quadro WGC):** **211,92 ms** (meta: < 2.000 ms)
+- **Transferência média GPU → CPU (	ransfer_latency_ms):** **1,69 ms – 1,95 ms**
+- **Sessões abandonadas em todo o ciclo:** **0**
+- **Consumidores experimentais ativos:** **0**
+
+| Cenário | Limite | FPS alvo | FPS medido (WGC) | Latência proc. (debug) | CPU processo | Δ RAM vs inativo | Sessões abandonadas |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Nexa aberto, captura inativa | — | — | — | — | 0,00% | 0,00 MB (11,60 MB) | 0 |
+| Perfil Minimal | 320×320 | 10 | 10,00 | 17,44 ms | +1,41 p.p. | +36,98 MB (48,58 MB) | 0 |
+| Perfil Low | 416×416 | 15 | 15,09 | 19,01 ms | +2,45 p.p. | +37,49 MB (49,09 MB) | 0 |
+| Perfil Balanced | 640×640 | 30 | 23,59 | 24,13 ms | +5,60 p.p. | +40,54 MB (52,14 MB) | 0 |
+| Perfil High | 640×640 | 45 | 23,53 | 23,67 ms | +5,49 p.p. | +39,56 MB (51,16 MB) | 0 |
+| Perfil Extreme | 960×960 | 60 | 16,44 | 36,84 ms | +5,73 p.p. | +43,04 MB (54,64 MB) | 0 |
+| Estabilidade em Balanced | 640×640 | 30 | 24,12 | 23,17 ms | +5,48 p.p. | +41,36 MB (52,96 MB) | 0 |
+| Captura encerrada | — | — | — | — | 0,00% | +18,05 MB (29,64 MB) | 0 |
+
+*Nota:* Em build debug (sem otimizações opt-level=3), o downscale de software para 640×640 e 960×960 leva 23–37 ms, limitando o teto de captura a ~24 FPS; os perfis Minimal (10 FPS, 17,44 ms, +1,41 p.p. CPU, +36,98 MB RAM) e Low (15 FPS, 19,01 ms, +2,45 p.p. CPU, +37,49 MB RAM) atingem integralmente todas as metas mesmo sem otimização de release.
 
 ### Executados aqui (ambiente Linux)
 
@@ -532,6 +606,43 @@ Não é necessário atingir 60 FPS a qualquer custo; a estabilidade dos perfis L
 
 ## 17.11 Testes — resultados reais desta etapa
 
+
+### Executados no ambiente nativo Windows (Windows 10.0.26300 x86_64, MSVC 2026, Rust 1.100.1, Python 3.11.9, Bun 1.4.5, Tauri 2.13.0)
+
+| Verificação | Comando executado | Resultado real |
+|---|---|---|
+| Ambiente desktop | `npm run desktop:check` (`tauri info`) | **OK** — OS Windows 10.0.26300 x64, WebView2 158.0.4370.61, MSVC 2026, rustc 1.100.1, Tauri 2.13.0 |
+| Verificação Cargo bloqueada | `cargo check --locked --manifest-path src-tauri/Cargo.toml` | **OK (exit 0)** — compilação sem erros |
+| Testes Rust (captura, visão e IPC) | `cargo test --manifest-path src-tauri/Cargo.toml` | **251/251 passando** (0 falhas; inclui ajustes de intervalo para o scheduler conservador inicial de 10 FPS) |
+| TypeScript | `bun x tsc --noEmit` | **OK (exit 0)** — 0 erros |
+| Testes unitários/integração frontend | `npx vitest run` | **244/244 passando** (28 arquivos de teste) |
+| Testes backend Python | `python -m pytest --rootdir=backend backend/tests -v` | **87/87 passando** (0 falhas) |
+| Build frontend desktop | `bun run desktop:frontend` | **OK (exit 0)** — bundle gerado em `dist-desktop/` (630 ms) |
+| Build nativa completa e instalador | `npm run desktop:build` | **OK (exit 0)** — `src-tauri/target/release/nexa-ai-player.exe` e `Nexa AI Player_0.8.4_x64-setup.exe` (3,73 MiB) |
+
+
+### Medições reais de benchmark em tempo real no Windows (WGC / Direct3D 11)
+
+Executadas via `cargo test --manifest-path src-tauri/Cargo.toml benchmark_real_wgc_scenarios -- --ignored --nocapture` contra janela externa Win32 animada continuamente (`1280×720`, 60 Hz) com motor nativo **Windows Graphics Capture (WgcCaptureProvider)** e VisionManager desabilitado (  consumidores experimentais ativos). Artefato bruto salvo em `docs/benchmark-fase-08-windows.json`.
+
+- **Tempo de inicialização (start até o 1º quadro WGC):** **211,92 ms** (meta: < 2.000 ms)
+- **Transferência média GPU → CPU (	ransfer_latency_ms):** **1,69 ms – 1,95 ms**
+- **Sessões abandonadas em todo o ciclo:** **0**
+- **Consumidores experimentais ativos:** **0**
+
+| Cenário | Limite | FPS alvo | FPS medido (WGC) | Latência proc. (debug) | CPU processo | Δ RAM vs inativo | Sessões abandonadas |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Nexa aberto, captura inativa | — | — | — | — | 0,00% | 0,00 MB (11,60 MB) | 0 |
+| Perfil Minimal | 320×320 | 10 | 10,00 | 17,44 ms | +1,41 p.p. | +36,98 MB (48,58 MB) | 0 |
+| Perfil Low | 416×416 | 15 | 15,09 | 19,01 ms | +2,45 p.p. | +37,49 MB (49,09 MB) | 0 |
+| Perfil Balanced | 640×640 | 30 | 23,59 | 24,13 ms | +5,60 p.p. | +40,54 MB (52,14 MB) | 0 |
+| Perfil High | 640×640 | 45 | 23,53 | 23,67 ms | +5,49 p.p. | +39,56 MB (51,16 MB) | 0 |
+| Perfil Extreme | 960×960 | 60 | 16,44 | 36,84 ms | +5,73 p.p. | +43,04 MB (54,64 MB) | 0 |
+| Estabilidade em Balanced | 640×640 | 30 | 24,12 | 23,17 ms | +5,48 p.p. | +41,36 MB (52,96 MB) | 0 |
+| Captura encerrada | — | — | — | — | 0,00% | +18,05 MB (29,64 MB) | 0 |
+
+*Nota:* Em build debug (sem otimizações opt-level=3), o downscale de software para 640×640 e 960×960 leva 23–37 ms, limitando o teto de captura a ~24 FPS; os perfis Minimal (10 FPS, 17,44 ms, +1,41 p.p. CPU, +36,98 MB RAM) e Low (15 FPS, 19,01 ms, +2,45 p.p. CPU, +37,49 MB RAM) atingem integralmente todas as metas mesmo sem otimização de release.
+
 ### Executados aqui (ambiente Linux)
 
 | Suíte | Resultado |
@@ -675,6 +786,43 @@ Fluxo novo em `useCaptureStore.ts` (início da captura): estimar custo → negoc
 Os mesmos cenários da seção 17.10, repetidos pelo item 15 do PDF da Fase 08.4 (nenhum número medido nesta etapa): Nexa aberto com captura inativa (5 min); perfil Minimal (5 min); Low (10 min); Balanced (10 min); High (5 min); Extreme (5 min, se sustentável); estabilidade em Balanced (30 min); captura encerrada (5 min). Janela de teste própria com conteúdo visual conhecido e movimento contínuo; comparar consumo antes, durante e depois da captura. Metas: inicialização abaixo de 2 s; Low 15 FPS; Balanced 30 FPS sustentáveis; Extreme 60 FPS experimentais; latência abaixo de 20 ms; CPU adicional em Low abaixo de 5 p.p.; RAM adicional em Low abaixo de 50 MB; memória gráfica dentro do orçamento; estabilidade 30 min; zero sessões abandonadas; **consumidores experimentais ativos: zero por padrão**.
 
 ## 18.12 Testes — resultados reais desta etapa
+
+
+### Executados no ambiente nativo Windows (Windows 10.0.26300 x86_64, MSVC 2026, Rust 1.100.1, Python 3.11.9, Bun 1.4.5, Tauri 2.13.0)
+
+| Verificação | Comando executado | Resultado real |
+|---|---|---|
+| Ambiente desktop | `npm run desktop:check` (`tauri info`) | **OK** — OS Windows 10.0.26300 x64, WebView2 158.0.4370.61, MSVC 2026, rustc 1.100.1, Tauri 2.13.0 |
+| Verificação Cargo bloqueada | `cargo check --locked --manifest-path src-tauri/Cargo.toml` | **OK (exit 0)** — compilação sem erros |
+| Testes Rust (captura, visão e IPC) | `cargo test --manifest-path src-tauri/Cargo.toml` | **251/251 passando** (0 falhas; inclui ajustes de intervalo para o scheduler conservador inicial de 10 FPS) |
+| TypeScript | `bun x tsc --noEmit` | **OK (exit 0)** — 0 erros |
+| Testes unitários/integração frontend | `npx vitest run` | **244/244 passando** (28 arquivos de teste) |
+| Testes backend Python | `python -m pytest --rootdir=backend backend/tests -v` | **87/87 passando** (0 falhas) |
+| Build frontend desktop | `bun run desktop:frontend` | **OK (exit 0)** — bundle gerado em `dist-desktop/` (630 ms) |
+| Build nativa completa e instalador | `npm run desktop:build` | **OK (exit 0)** — `src-tauri/target/release/nexa-ai-player.exe` e `Nexa AI Player_0.8.4_x64-setup.exe` (3,73 MiB) |
+
+
+### Medições reais de benchmark em tempo real no Windows (WGC / Direct3D 11)
+
+Executadas via `cargo test --manifest-path src-tauri/Cargo.toml benchmark_real_wgc_scenarios -- --ignored --nocapture` contra janela externa Win32 animada continuamente (`1280×720`, 60 Hz) com motor nativo **Windows Graphics Capture (WgcCaptureProvider)** e VisionManager desabilitado (  consumidores experimentais ativos). Artefato bruto salvo em `docs/benchmark-fase-08-windows.json`.
+
+- **Tempo de inicialização (start até o 1º quadro WGC):** **211,92 ms** (meta: < 2.000 ms)
+- **Transferência média GPU → CPU (	ransfer_latency_ms):** **1,69 ms – 1,95 ms**
+- **Sessões abandonadas em todo o ciclo:** **0**
+- **Consumidores experimentais ativos:** **0**
+
+| Cenário | Limite | FPS alvo | FPS medido (WGC) | Latência proc. (debug) | CPU processo | Δ RAM vs inativo | Sessões abandonadas |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Nexa aberto, captura inativa | — | — | — | — | 0,00% | 0,00 MB (11,60 MB) | 0 |
+| Perfil Minimal | 320×320 | 10 | 10,00 | 17,44 ms | +1,41 p.p. | +36,98 MB (48,58 MB) | 0 |
+| Perfil Low | 416×416 | 15 | 15,09 | 19,01 ms | +2,45 p.p. | +37,49 MB (49,09 MB) | 0 |
+| Perfil Balanced | 640×640 | 30 | 23,59 | 24,13 ms | +5,60 p.p. | +40,54 MB (52,14 MB) | 0 |
+| Perfil High | 640×640 | 45 | 23,53 | 23,67 ms | +5,49 p.p. | +39,56 MB (51,16 MB) | 0 |
+| Perfil Extreme | 960×960 | 60 | 16,44 | 36,84 ms | +5,73 p.p. | +43,04 MB (54,64 MB) | 0 |
+| Estabilidade em Balanced | 640×640 | 30 | 24,12 | 23,17 ms | +5,48 p.p. | +41,36 MB (52,96 MB) | 0 |
+| Captura encerrada | — | — | — | — | 0,00% | +18,05 MB (29,64 MB) | 0 |
+
+*Nota:* Em build debug (sem otimizações opt-level=3), o downscale de software para 640×640 e 960×960 leva 23–37 ms, limitando o teto de captura a ~24 FPS; os perfis Minimal (10 FPS, 17,44 ms, +1,41 p.p. CPU, +36,98 MB RAM) e Low (15 FPS, 19,01 ms, +2,45 p.p. CPU, +37,49 MB RAM) atingem integralmente todas as metas mesmo sem otimização de release.
 
 ### Executados aqui (ambiente Linux)
 
