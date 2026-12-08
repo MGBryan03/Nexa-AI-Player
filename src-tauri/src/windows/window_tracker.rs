@@ -452,12 +452,12 @@ fn unhook_event_hooks(
     use windows::Win32::UI::Accessibility::UnhookWinEvent;
     let mut failure = None;
     unsafe {
-        if !system.is_invalid() && UnhookWinEvent(system).is_err() {
+        if !system.is_invalid() && !UnhookWinEvent(system).as_bool() {
             failure = Some(WindowError::hook_failed(
                 "UnhookWinEvent (sistema) falhou ao encerrar o hook de eventos.",
             ));
         }
-        if !object.is_invalid() && UnhookWinEvent(object).is_err() {
+        if !object.is_invalid() && !UnhookWinEvent(object).as_bool() {
             failure = Some(WindowError::hook_failed(
                 "UnhookWinEvent (objeto) falhou ao encerrar o hook de eventos.",
             ));

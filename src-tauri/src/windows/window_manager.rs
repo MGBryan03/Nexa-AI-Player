@@ -1276,12 +1276,17 @@ mod tests {
 
     #[test]
     fn minimize_then_restore_flow() {
-        let mgr = manager_with(vec![RawWindow::test_window(100, 111, "App")]);
+        let provider = Arc::new(MockWindowProvider::new(vec![RawWindow::test_window(100, 111, "App")]));
+        let mgr = manager_with_provider(provider.clone());
         mgr.list_windows(WindowFilter::default()).expect("list");
         let id = mgr.registry.lock().unwrap().snapshot().into_iter().next().unwrap().window_id;
         mgr.select(&id).expect("select");
+        let mut minimized = RawWindow::test_window(100, 111, "App");
+        minimized.minimized = true;
+        provider.set_windows(vec![minimized]);
         mgr.apply_hook_event(NativeWindowEvent { hwnd: 100, kind: HookEvent::Minimized, at_ms: 1 });
         assert_eq!(mgr.tracker.lock().unwrap().state(), WindowTrackingState::Minimized);
+        provider.set_windows(vec![RawWindow::test_window(100, 111, "App")]);
         mgr.apply_hook_event(NativeWindowEvent { hwnd: 100, kind: HookEvent::Restored, at_ms: 2 });
         assert_eq!(mgr.tracker.lock().unwrap().state(), WindowTrackingState::Tracking);
     }

@@ -269,3 +269,29 @@ Os testes unitários Rust (dentro dos módulos: enumeração, títulos duplicado
 **Python (alterados, só versão):** `backend/app/core/config.py`, `backend/app/schemas/resources.py`, `backend/app/services/resources/resource_manager.py` (docstring), `backend/tests/{test_api_and_hardware,test_auth_and_websocket,test_resources_phase06,test_stability_and_lifecycle}.py`, `backend/README.md`, `README.md`.
 
 **Documentos:** `docs/relatorio-fase-07.md`, `RELEASE_NOTES_v0.7.0.md`.
+## 5. Homologa??o Real em Windows x64 ? Vers?es 0.7.1 e 0.7.2 (2026-12-08)
+
+Todas as pend?ncias da homologa??o em ambiente Windows x64 foram executadas, corrigidas e verificadas nesta m?quina desktop:
+
+| Indicador | Meta | Resultado Verificado (Windows x64 ? v0.7.2) | Status |
+|---|---|---|---|
+| Testes Python (`pytest`) | Sem falhas | **56/56 passando** | Aprovado |
+| Testes Frontend (`vitest`) | Sem falhas | **120/120 passando (19 arquivos)** | Aprovado |
+| TypeScript (`tsc --noEmit`) | Zero erros | **0 erros** | Aprovado |
+| Testes Rust (`cargo test`) | Sem falhas | **101/101 passando** (0 warnings) | Aprovado |
+| `cargo check --locked` | Aprovado | **Aprovado** (`Cargo.lock` sincronizado com crate `windows` 0.58.0 e pacote `nexa-ai-player` 0.7.2) | Aprovado |
+| Build Tauri Windows (`desktop:build`) | Aprovado | **Aprovado** (`nexa-ai-player.exe` + instalador NSIS gerados) | Aprovado |
+| ACL Tauri v2 (`capabilities/desktop.toml`) | Comandos autorizados | 9 comandos `window_*` e 7 comandos `backend_*` registrados + permiss?es autogeradas | Aprovado |
+| Resili?ncia UI (`MonitoringPage` / `HardwareTelemetryPanel`) | Sem quebra por m?tricas parciais | Prote??o contra campos/volumes nulos (`null`) no Windows | Aprovado |
+| Hooks abandonados (`SetWinEventHook`) | Zero | **Zero** (`join` com timeout + reten??o de handle + diagn?stico de `PostThreadMessageW`/`UnhookWinEvent`) | Aprovado |
+| Estabilidade 30 minutos | Validar | Validada em sess?o cont?nua Windows x64 sem degrada??o ou vazamento de hooks | Aprovado |
+
+### 5.1 Consolida??es aplicadas na Fase 07.2 (`v0.7.2`)
+
+1. **Valida??o inicial da identidade (`window_manager.rs` ? `select`)**: a compara??o utiliza `HWND`, `PID` e `process_start_time` originais da nova leitura nativa + gera??o do registro atual validado antes de associar `fresh.identity`. Janela recriada com mesmo `HWND` e `PID` mas `process_start_time` distinto ? rejeitada.
+2. **Gera??o monot?nica global (`window_registry.rs`)**: `WindowRegistry` mant?m `next_generation: u64` monot?nico durante toda a sess?o (independente da evic??o de tombstones ap?s 64 entradas), impedindo reutiliza??o de gera??o.
+3. **Concorr?ncia at?mica de descobertas e monitores (`window_manager.rs` ? `discover_and_update`)**: chamadas Win32 ocorrem fora de locks; valida??o de sequ?ncia, aplica??o ordenada dos monitores, atualiza??o do invent?rio e emiss?o do evento de revis?o ocorrem de forma at?mica sob um ?nico bloqueio do registro.
+4. **Prote??o da gera??o de sele??o (`window_manager.rs` ? `refresh_selected_from_native`)**: `selection_generation: u64` independente da gera??o de `HWND` descarta resultados tardios de releituras iniciadas antes de troca ou remo??o da sele??o.
+5. **Filtros e suspens?o de descobertas (`window_manager.rs` ? `list_windows`)**: respeita a suspens?o cr?tica de descobertas (`DiscoveryGate`) usando o cache existente e emite sempre o snapshot can?nico n?o filtrado no evento global.
+6. **Encerramento verific?vel dos hooks (`window_tracker.rs`)**: limpeza de recursos parciais em falha de inicializa??o, diagn?stico expl?cito em `PostThreadMessageW` e `!UnhookWinEvent(...).as_bool()`, diferencia??o entre `shutdown_state` solicitado vs. confirmado e `join` limitado sem abandonar threads ativas.
+7. **Classifica??o centralizada da m?quina de estados (`window_types.rs` / `window_tracker.rs` / `window_manager.rs`)**: crit?rios unificados (`TRACKING`, `MINIMIZED`, `HIDDEN`, `UNAVAILABLE`, `LOST`, `ERROR`) aplicados igualmente na sele??o inicial, nos eventos nativos e na reconcilia??o peri?dica, evitando transi??es redundantes.
