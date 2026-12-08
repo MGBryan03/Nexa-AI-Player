@@ -206,3 +206,23 @@ export interface CaptureConfigPair {
   requested: CaptureConfig;
   effective: CaptureConfig;
 }
+
+/**
+ * Fase 08.5 (itens 6 e 7) — resultado EXPLÍCITO da aplicação de uma
+ * concessão de orçamento pelo Rust (`capture_set_resource_budget`).
+ * Antes, o comando devolvia sucesso (`Ack { ok: true }`) mesmo quando a
+ * concessão era descartada como antiga, e o frontend lia "IPC concluiu"
+ * como "orçamento aplicado". Agora só `applied` conta como aplicação:
+ * `discarded` (identidade divergente ou revisão obsoleta) e `rejected`
+ * (recusada) NUNCA atualizam o estado local de orçamento.
+ * `status` é o `CaptureStatus` devolvido junto (quando o Rust o inclui);
+ * no formato legado (`Ack` ou `CaptureStatus` direto) o resultado é
+ * `applied` com o status quando houver.
+ */
+export type BudgetApplicationOutcome = "applied" | "discarded" | "rejected";
+
+export interface BudgetApplicationResult {
+  outcome: BudgetApplicationOutcome;
+  status: CaptureStatus | null;
+  reason: string | null;
+}

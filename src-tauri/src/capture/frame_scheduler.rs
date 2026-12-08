@@ -493,10 +493,12 @@ mod tests {
     fn central_policy_reduced_budget_reduces_config() {
         // Item 6: orçamento reduzido durante a captura → configuração
         // reduzida (não rejeição, quando a reduzida cabe).
-        // Extreme 800×600: RAM cheia = 3×800×600×4 + prévia 921.600 =
-        // 6.681.600; reduzida (416×312, 2 buffers) = 2×416×312×4 +
-        // 921.600 = 1.959.936. RAM concedida de 3 MiB só admite a reduzida.
-        let budget = ResourceBudget { ram_bytes: Some(3 * 1024 * 1024), vram_bytes: None, ..Default::default() };
+        // Extreme 800×600 (Fase 08.5, item 8 — RAM agora inclui o vetor
+        // de pixels nativos e a admissão compara o PICO):
+        // cheia: RAM 8.601.600, pico 10.521.600;
+        // reduzida (416×312, 2 buffers): RAM 3.879.936, pico 5.799.936.
+        // RAM concedida de 6 MiB só admite a reduzida.
+        let budget = ResourceBudget { ram_bytes: Some(6 * 1024 * 1024), vram_bytes: None, ..Default::default() };
         let decision = resolve_effective_config(
             &extreme_requested(),
             ResourcePressure::Normal,
@@ -511,8 +513,27 @@ mod tests {
                 assert_eq!(config.target_fps, 10);
                 assert_eq!(config.max_buffers, 2);
             }
-            EffectiveConfigDecision::OverBudget(_) => panic!("a reduzida cabe em 3 MiB"),
+            EffectiveConfigDecision::OverBudget(_) => panic!("a reduzida cabe em 6 MiB"),
         }
+    }
+
+    #[test]
+    fn central_policy_peak_ram_above_budget_is_not_admitted() {
+        // Fase 08.5 (item 8): RAM temporária acima do orçamento →
+        // alocação IMPEDIDA. Orçamento de 5 MiB cobre a RAM em regime
+        // da reduzida (3.879.936) mas NÃO o pico (5.799.936) — nem a
+        // reduzida é admitida.
+        let budget = ResourceBudget { ram_bytes: Some(5 * 1024 * 1024), vram_bytes: None, ..Default::default() };
+        let decision = resolve_effective_config(
+            &extreme_requested(),
+            ResourcePressure::Normal,
+            TelemetryAvailability::Available,
+            false,
+            &budget,
+            800,
+            600,
+        );
+        assert!(matches!(decision, EffectiveConfigDecision::OverBudget(_)));
     }
 
     #[test]

@@ -8,6 +8,7 @@
 
 import { z } from "zod";
 import type {
+  BudgetApplicationResult,
   CaptureCapabilities,
   CaptureConfig,
   CaptureConfigPair,
@@ -22,7 +23,7 @@ import type {
   PreviewFrameMetadata,
 } from "@/types/capture";
 
-export const CAPTURE_CONTRACT_VERSION = "0.8.4" as const;
+export const CAPTURE_CONTRACT_VERSION = "0.8.5" as const;
 
 export const CaptureContractVersionSchema = z.literal(CAPTURE_CONTRACT_VERSION);
 
@@ -284,6 +285,13 @@ export type PreviewConfirmation = z.infer<typeof PreviewConfirmationSchema>;
  *   Management Engine e devolvida na entrada do consumidor;
  * - `backend_session_id`: o motor que concedeu (instância do backend
  *   Python, `snapshot.instanceId`).
+ * - `admission_id` (Fase 08.5, item 7): a tentativa única de admissão
+ *   que originou a negociação pré-sessão. A concessão pré-sessão é
+ *   vinculada a essa tentativa: criada a sessão, a reserva é transferida
+ *   para ela; cancelado o início, a reserva é invalidada. O parâmetro é
+ *   enviado ao comando Rust com a chave snake_case exata; comandos Rust
+ *   que ainda não o declaram ignoram o campo (serde ignora chaves
+ *   desconhecidas), então o envio é compatível com o Rust da v0.8.4.
  */
 export const CaptureBudgetIdentitySchema = z.object({
   session_id: z
@@ -299,9 +307,83 @@ export const CaptureBudgetIdentitySchema = z.object({
     .refine((s) => s.trim().length > 0, "backend_session_id não pode estar em branco")
     .nullable()
     .optional(),
+  admission_id: z
+    .string()
+    .min(1)
+    .refine((s) => s.trim().length > 0, "admission_id não pode estar em branco")
+    .optional(),
 });
 
 export type CaptureBudgetIdentity = z.infer<typeof CaptureBudgetIdentitySchema>;
+
+/**
+ * Fase 08.5 (item 6) — resultado EXPLÍCITO de `capture_set_resource_budget`.
+ * O Rust da v0.8.5 passa a diferenciar concessão aplicada, descartada e
+ * rejeitada; o frontend SÓ registra aplicação quando o resultado é
+ * `applied`. O schema aceita, de forma compatível, todos os formatos que
+ * o comando pode devolver:
+ * - NOVO (v0.8.5): `{ outcome: "applied" | "discarded" | "rejected",
+ *   status?: CaptureStatus | null, reason?: string | null }` — também
+ *   aceito com a chave `result` no lugar de `outcome`, e como string
+ *   nua (`"applied"` / `"discarded"` / `"rejected"`);
+ * - LEGADO (v0.8.4): `CaptureStatus` direto → `applied` com o status;
+ * - LEGADO (comando Tauri real): `Ack { ok: true }` ou `null` → `applied`
+ *   sem status (`{ ok: false }` → `rejected`).
+ * No formato novo, um `status` fora do contrato (ex.: versão divergente)
+ * não invalida o resultado: o `outcome` continua valendo e `status`
+ * vira `null` — a decisão de aplicar ou não nunca depende do status.
+ */
+export const BudgetApplicationOutcomeSchema = z.enum(["applied", "discarded", "rejected"]);
+
+function toBudgetApplicationResult(
+  outcome: "applied" | "discarded" | "rejected",
+  status: unknown,
+  reason: string | null,
+): BudgetApplicationResult {
+  const parsedStatus = CaptureStatusSchema.safeParse(status);
+  return {
+    outcome,
+    status: parsedStatus.success ? parsedStatus.data : null,
+    reason,
+  };
+}
+
+export const BudgetApplicationResultSchema = z.union([
+  CaptureStatusSchema.transform((status) => toBudgetApplicationResult("applied", status, null)),
+  z
+    .object({ ok: z.boolean() })
+    .transform(({ ok }) =>
+      toBudgetApplicationResult(
+        ok ? "applied" : "rejected",
+        null,
+        ok ? null : "orçamento recusado pelo Capture Manager",
+      ),
+    ),
+  z.null().transform(() => toBudgetApplicationResult("applied", null, null)),
+  z
+    .object({
+      outcome: BudgetApplicationOutcomeSchema,
+      status: z.unknown().optional(),
+      reason: z.string().nullable().optional(),
+    })
+    .transform(({ outcome, status, reason }) =>
+      toBudgetApplicationResult(outcome, status ?? null, reason ?? null),
+    ),
+  z
+    .object({
+      result: BudgetApplicationOutcomeSchema,
+      status: z.unknown().optional(),
+      reason: z.string().nullable().optional(),
+    })
+    .transform(({ result, status, reason }) =>
+      toBudgetApplicationResult(result, status ?? null, reason ?? null),
+    ),
+  BudgetApplicationOutcomeSchema.transform((outcome) =>
+    toBudgetApplicationResult(outcome, null, null),
+  ),
+]);
+
+export type BudgetApplicationResultValidated = z.infer<typeof BudgetApplicationResultSchema>;
 
 export type CaptureFrameMetadataValidated = z.infer<typeof CaptureFrameMetadataSchema>;
 export type CaptureConfigValidated = z.infer<typeof CaptureConfigSchema>;
@@ -333,3 +415,7 @@ type _CheckEvent = _AssertAssignable<CaptureEventPayload, CaptureEventPayloadVal
 type _CheckPreview = _AssertAssignable<PreviewFrame, PreviewFrameValidated>;
 type _CheckPreviewMeta = _AssertAssignable<PreviewFrameMetadata, PreviewFrameMetadataValidated>;
 type _CheckPair = _AssertAssignable<CaptureConfigPair, CaptureConfigPairValidated>;
+type _CheckBudgetResult = _AssertAssignable<
+  BudgetApplicationResult,
+  BudgetApplicationResultValidated
+>;

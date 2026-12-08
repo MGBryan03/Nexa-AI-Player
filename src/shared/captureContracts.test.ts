@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  BudgetApplicationOutcomeSchema,
+  BudgetApplicationResultSchema,
   CAPTURE_CONTRACT_VERSION,
   CaptureBudgetIdentitySchema,
   CaptureCapabilitiesSchema,
@@ -18,7 +20,7 @@ import {
 } from "@/shared/captureContracts";
 
 const status = {
-  contract_version: "0.8.4",
+  contract_version: "0.8.5",
   state: "CAPTURING",
   session: {
     session_id: "cap-1",
@@ -69,8 +71,8 @@ const statistics = {
 };
 
 describe("captureContracts (Fase 08)", () => {
-  it("usa a versão do contrato 0.8.4", () => {
-    expect(CAPTURE_CONTRACT_VERSION).toBe("0.8.4");
+  it("usa a versão do contrato 0.8.5", () => {
+    expect(CAPTURE_CONTRACT_VERSION).toBe("0.8.5");
   });
 
   it("aceita status válido", () => {
@@ -152,7 +154,7 @@ describe("captureContracts (Fase 08)", () => {
     ).toBe(true);
     expect(
       CaptureDiagnosticsSchema.safeParse({
-        contract_version: "0.8.4",
+        contract_version: "0.8.5",
         status,
         statistics,
         event_history: [],
@@ -274,5 +276,59 @@ describe("contratos da Fase 08.4 (itens 7, 7.2, 13)", () => {
     expect(CaptureBudgetIdentitySchema.safeParse({ budget_revision: -1 }).success).toBe(false);
     expect(CaptureBudgetIdentitySchema.safeParse({ session_id: "" }).success).toBe(false);
     expect(CaptureBudgetIdentitySchema.safeParse({ backend_session_id: "" }).success).toBe(false);
+  });
+});
+
+describe("captureContracts — Fase 08.5 (itens 6 e 7)", () => {
+  it("CaptureBudgetIdentitySchema aceita admission_id e rejeita vazio (item 7)", () => {
+    const parsed = CaptureBudgetIdentitySchema.safeParse({
+      budget_revision: 3,
+      backend_session_id: "backend-inst-1",
+      admission_id: "adm-123",
+    });
+    expect(parsed.success).toBe(true);
+    expect(parsed.data?.admission_id).toBe("adm-123");
+    expect(CaptureBudgetIdentitySchema.safeParse({ admission_id: "" }).success).toBe(false);
+    expect(CaptureBudgetIdentitySchema.safeParse({ admission_id: "   " }).success).toBe(false);
+  });
+
+  it("BudgetApplicationOutcomeSchema só aceita applied/discarded/rejected (item 6)", () => {
+    expect(BudgetApplicationOutcomeSchema.safeParse("applied").success).toBe(true);
+    expect(BudgetApplicationOutcomeSchema.safeParse("discarded").success).toBe(true);
+    expect(BudgetApplicationOutcomeSchema.safeParse("rejected").success).toBe(true);
+    expect(BudgetApplicationOutcomeSchema.safeParse("ok").success).toBe(false);
+    expect(BudgetApplicationOutcomeSchema.safeParse(true).success).toBe(false);
+  });
+
+  it("BudgetApplicationResultSchema interpreta formato novo, legado e Ack (item 6)", () => {
+    // Novo: outcome explícito.
+    expect(
+      BudgetApplicationResultSchema.safeParse({ outcome: "discarded", reason: "obsoleta" }).data,
+    ).toEqual({ outcome: "discarded", status: null, reason: "obsoleta" });
+    expect(BudgetApplicationResultSchema.safeParse({ result: "rejected" }).data?.outcome).toBe(
+      "rejected",
+    );
+    expect(BudgetApplicationResultSchema.safeParse("applied").data?.outcome).toBe("applied");
+    // Legado: CaptureStatus direto → applied com status.
+    expect(BudgetApplicationResultSchema.safeParse(status).data).toEqual({
+      outcome: "applied",
+      status,
+      reason: null,
+    });
+    // Legado: Ack do comando Tauri real → applied sem status.
+    expect(BudgetApplicationResultSchema.safeParse({ ok: true }).data).toEqual({
+      outcome: "applied",
+      status: null,
+      reason: null,
+    });
+    expect(BudgetApplicationResultSchema.safeParse({ ok: false }).data?.outcome).toBe("rejected");
+    expect(BudgetApplicationResultSchema.safeParse(null).data?.outcome).toBe("applied");
+    // Status fora do contrato no formato novo: o outcome vale, status vira null.
+    expect(
+      BudgetApplicationResultSchema.safeParse({ outcome: "applied", status: { foo: 1 } }).data,
+    ).toEqual({ outcome: "applied", status: null, reason: null });
+    // Fora de todos os formatos: rejeitado.
+    expect(BudgetApplicationResultSchema.safeParse({ foo: 1 }).success).toBe(false);
+    expect(BudgetApplicationResultSchema.safeParse(42).success).toBe(false);
   });
 });

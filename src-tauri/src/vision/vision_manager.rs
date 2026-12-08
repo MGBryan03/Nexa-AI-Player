@@ -3,6 +3,7 @@ use super::vision_types::{
     estimate_vision_memory_bytes, VisionConfig, VisionDiagnosticEntry, VisionDiagnostics,
     VisionEngineMode, VisionFrameResult, VisionResourceBudget, VisionState, VisionStatus,
 };
+use crate::capture::capture_types::CaptureState;
 use crate::capture::{CaptureManager, ResourcePressure};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -47,7 +48,21 @@ struct VisionInner {
     granted_budget: VisionResourceBudget,
     analyzer: SpatialFrameAnalyzer,
     last_capture_session_id: Option<String>,
-    last_capture_generation: u64,
+    /// Geração da SESSÃO de captura que forneceu o último quadro
+    /// analisado (Fase 08.5, item 5): `CaptureSession.generation`,
+    /// registrada no momento da obtenção do quadro e revalidada na
+    /// publicação. `0` = nenhum quadro obtido desde `start()`.
+    last_capture_session_generation: u64,
+    /// Geração PROCESSADA vigente quando o último quadro foi obtido
+    /// (Fase 08.5, item 9): o segundo elemento de
+    /// `latest_processed_frame_for_consumer` — acompanha o pipeline de
+    /// processamento (resolução de saída) e incrementa a cada mudança
+    /// real da configuração efetiva, sem exigir recriação do frame
+    /// pool. É o valor carregado em
+    /// `VisionFrameResult.capture_generation`. Não confundir com a
+    /// geração da sessão (`last_capture_session_generation`) nem com a
+    /// geração nativa do frame pool.
+    last_processed_generation: u64,
     last_processed_sequence: u64,
     frames_analyzed: u64,
     frames_skipped: u64,
@@ -95,7 +110,8 @@ impl VisionManager {
                 granted_budget: VisionResourceBudget::default(),
                 analyzer: SpatialFrameAnalyzer::default(),
                 last_capture_session_id: None,
-                last_capture_generation: 0,
+                last_capture_session_generation: 0,
+                last_processed_generation: 0,
                 last_processed_sequence: 0,
                 frames_analyzed: 0,
                 frames_skipped: 0,
@@ -309,7 +325,8 @@ impl VisionManager {
         inner.config_effective = effective;
         inner.analyzer.reset();
         inner.last_capture_session_id = None;
-        inner.last_capture_generation = 0;
+        inner.last_capture_session_generation = 0;
+        inner.last_processed_generation = 0;
         inner.last_processed_sequence = 0;
         inner.frames_analyzed = 0;
         inner.frames_skipped = 0;
@@ -478,8 +495,34 @@ impl VisionManager {
         }
     }
 
+    /// Último resultado visual, SOMENTE se sua origem continua
+    /// autorizada (Fase 08.5, item 5).
+    ///
+    /// O cache NÃO é devolvido às cegas: antes de retornar a cópia, a
+    /// origem é revalidada (`origin_still_authorized`) — sessão de
+    /// captura, geração da sessão, geração processada, sequência e
+    /// autorização vigente. Um resultado derivado de uma captura
+    /// revogada ou encerrada é INVALIDADO e REMOVIDO do cache
+    /// (`latest_result = None`, com registro no diagnóstico) e a
+    /// consulta retorna `None`. A invalidação é definitiva: o resultado
+    /// não volta a ficar disponível sem uma nova análise de um quadro
+    /// de origem autorizada.
     pub fn get_latest_detections(&self) -> Option<VisionFrameResult> {
-        self.inner.lock().ok().and_then(|g| g.latest_result.clone())
+        let mut inner = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return None,
+        };
+        let result = inner.latest_result.clone()?;
+        if !self.origin_still_authorized(&inner, &result) {
+            inner.latest_result = None;
+            Self::record_error(
+                &mut inner,
+                "Resultado visual invalidado e removido do cache: origem da captura revogada ou encerrada.",
+            );
+            self.bump_revision();
+            return None;
+        }
+        Some(result)
     }
 
     pub fn get_diagnostics(&self) -> VisionDiagnostics {
@@ -516,6 +559,24 @@ impl VisionManager {
     ///    novo antes da publicação: resultados de sessão revogada,
     ///    encerrada ou de geração antiga são descartados em
     ///    `publish_result` e nunca chegam à store nem aos eventos.
+    ///
+    /// Fase 08.5, item 5 — revalidação da ORIGEM no momento da
+    /// publicação (`publish_result` + `origin_still_authorized`): não
+    /// basta o portão central na obtenção do quadro. Entre a obtenção e
+    /// a publicação a autorização pode ter sido revogada; nesse caso o
+    /// resultado é descartado e o cache invalidado. A validação
+    /// considera as DUAS sessões: Vision Session ID, Capture Session
+    /// ID, Session Generation (geração da sessão de captura), Config
+    /// Generation (geração PROCESSADA, carregada em
+    /// `VisionFrameResult.capture_generation`), Frame Sequence e a
+    /// autorização vigente da origem (portão central executado de novo).
+    ///
+    /// Fase 08.5, item 9 (integração): o quadro é obtido por
+    /// `latest_processed_frame_for_consumer`, que devolve a geração
+    /// nativa do frame pool E a geração processada — o resultado
+    /// carrega a PROCESSADA, então uma mudança só na resolução de
+    /// saída (sem reconfiguração do pool) também invalida resultados
+    /// pendentes. A reconfiguração do pool incrementa as duas.
     pub fn tick(&self) -> bool {
         // 1. Portão próprio — antes de tocar no Frame Buffer.
         let (vision_session_id, config) = {
@@ -533,9 +594,22 @@ impl VisionManager {
         };
 
         // 2. Só agora o quadro é consultado. Revogação → `None` → "sem
-        // quadro", sem fallback.
-        let Some((generation, slot)) = self.capture_manager.latest_frame_for_consumer() else {
+        // quadro", sem fallback. O trio devolve a geração NATIVA do
+        // frame pool, a geração PROCESSADA (resolução de saída) e o
+        // quadro — o consumidor valida a processada antes de publicar
+        // (Fase 08.5, item 9).
+        let Some((_native_generation, processed_generation, slot)) =
+            self.capture_manager.latest_processed_frame_for_consumer()
+        else {
             return false;
+        };
+        // Origem coerente no instante da obtenção: a geração da SESSÃO
+        // de captura é registrada junto com o quadro. Se a sessão viva
+        // já não é a do quadro (sessão encerrada entre as duas leituras),
+        // não há origem válida para analisar.
+        let session_generation = match self.capture_manager.get_status().session {
+            Some(s) if s.session_id == slot.metadata.session_id => s.generation,
+            _ => return false,
         };
 
         // 3. Fluxo/sequência — revalida estado + sessão (a sessão pode
@@ -551,14 +625,16 @@ impl VisionManager {
                 return false;
             }
             let same_stream = inner.last_capture_session_id.as_deref() == Some(&slot.metadata.session_id)
-                && inner.last_capture_generation == generation;
+                && inner.last_capture_session_generation == session_generation
+                && inner.last_processed_generation == processed_generation;
             if same_stream && slot.metadata.sequence <= inner.last_processed_sequence {
                 return false;
             }
             if !same_stream {
                 inner.analyzer.reset();
                 inner.last_capture_session_id = Some(slot.metadata.session_id.clone());
-                inner.last_capture_generation = generation;
+                inner.last_capture_session_generation = session_generation;
+                inner.last_processed_generation = processed_generation;
                 inner.last_processed_sequence = 0;
             }
         }
@@ -576,7 +652,7 @@ impl VisionManager {
             }
             inner.analyzer.analyze(
                 &slot.metadata.session_id,
-                generation,
+                processed_generation,
                 slot.metadata.width,
                 slot.metadata.height,
                 &slot.bytes,
@@ -593,7 +669,7 @@ impl VisionManager {
         let result = VisionFrameResult {
             vision_session_id: vision_session_id.clone(),
             capture_session_id: slot.metadata.session_id.clone(),
-            capture_generation: generation,
+            capture_generation: processed_generation,
             frame_sequence: slot.metadata.sequence,
             source_width: slot.metadata.width,
             source_height: slot.metadata.height,
@@ -614,12 +690,79 @@ impl VisionManager {
         true
     }
 
+    /// Revalidação da ORIGEM de um resultado no momento da publicação
+    /// ou da consulta (Fase 08.5, item 5): as DUAS sessões.
+    ///
+    /// Falha fechada (`false` em qualquer dúvida, inclusive bloqueio
+    /// indisponível): um resultado só é publicável/disponibilizável
+    /// quando TODOS estes itens valem no instante da verificação:
+    /// - a sessão de captura viva é a mesma que forneceu o quadro
+    ///   (`capture_session_id` igual);
+    /// - a geração da sessão viva é a registrada na obtenção do quadro
+    ///   (`inner.last_capture_session_generation`) — uma nova sessão
+    ///   com outro ID ou outra geração invalida o resultado;
+    /// - a sessão viva está em `Capturing` (pausa/suspensão também
+    ///   bloqueia a publicação: o portão central não entrega quadros
+    ///   fora de `Capturing`);
+    /// - o portão central (`latest_frame_for_consumer`) ainda entrega
+    ///   quadros — isto é, a autorização NÃO foi revogada (troca de
+    ///   seleção ou `AuthorizationRevoked`) desde a obtenção;
+    /// - o quadro mais recente entregue pertence à mesma sessão e à
+    ///   mesma geração PROCESSADA do resultado
+    ///   (`result.capture_generation`) — uma reconfiguração do pool ou
+    ///   uma mudança só na resolução de saída invalida resultados
+    ///   pendentes da geração anterior;
+    /// - a sequência do resultado não está à frente do quadro mais
+    ///   recente (o quadro analisado pertence ao fluxo vigente).
+    ///
+    /// Ordem de bloqueio: este método é chamado com o bloqueio interno
+    /// do Vision Manager já adquirido e só adquire bloqueios do Capture
+    /// Manager, que nunca adquire o bloqueio do Vision Manager — não
+    /// há inversão de ordem.
+    fn origin_still_authorized(&self, inner: &VisionInner, result: &VisionFrameResult) -> bool {
+        let status = self.capture_manager.get_status();
+        let Some(session) = status.session else {
+            return false;
+        };
+        if session.session_id != result.capture_session_id {
+            return false;
+        }
+        if session.generation != inner.last_capture_session_generation {
+            return false;
+        }
+        if session.state != CaptureState::Capturing {
+            return false;
+        }
+        let Some((_live_native_generation, latest)) = self.capture_manager.latest_frame_for_consumer() else {
+            return false;
+        };
+        if latest.metadata.session_id != result.capture_session_id {
+            return false;
+        }
+        // Geração PROCESSADA vigente (Fase 08.5, item 9): a comparação
+        // é contra a geração do pipeline, não a do frame pool — uma
+        // mudança só na resolução de saída também invalida o resultado.
+        let Some(live_processed_generation) = self.capture_manager.processed_generation() else {
+            return false;
+        };
+        if live_processed_generation != result.capture_generation {
+            return false;
+        }
+        if latest.metadata.sequence < result.frame_sequence {
+            return false;
+        }
+        true
+    }
+
     /// Publica um resultado analisado após revalidar a identidade da
-    /// sessão (Fase 08.4, item 9). Retorna `Some(resultado)` quando o
-    /// resultado pertence à sessão vigente e foi armazenado, ou `None`
-    /// quando a sessão foi revogada/encerrada (ou substituída por uma
-    /// geração mais recente) durante a análise — nesse caso o resultado
-    /// é descartado e nada é emitido.
+    /// sessão (Fase 08.4, item 9) E da origem da captura
+    /// (Fase 08.5, item 5). Retorna `Some(resultado)` quando o
+    /// resultado pertence à sessão de visão vigente E à origem de
+    /// captura ainda autorizada, ou `None` quando a sessão de visão
+    /// foi revogada/encerrada, a origem foi revogada/encerrada, a
+    /// sessão ou a geração processada mudou durante a análise —
+    /// nesse caso o resultado é descartado, nada é emitido e o cache
+    /// (que deriva da mesma origem) é invalidado.
     fn publish_result(
         &self,
         expected_session_id: &str,
@@ -632,6 +775,14 @@ impl VisionManager {
         if inner.state != VisionState::Running
             || inner.session_id.as_deref() != Some(expected_session_id)
         {
+            return None;
+        }
+        if !self.origin_still_authorized(&inner, &result) {
+            inner.latest_result = None;
+            Self::record_error(
+                &mut inner,
+                "Resultado visual descartado na publicacao: origem da captura revogada, encerrada ou de geracao divergente.",
+            );
             return None;
         }
         let target_fps = inner.config_effective.target_fps;
@@ -808,12 +959,29 @@ mod tests {
         (wm, cm, ids[0].clone(), ids[1].clone())
     }
 
-    fn stale_frame_result(session_id: &str) -> VisionFrameResult {
+    /// Origem viva da captura no instante da chamada: (capture
+    /// session id, session generation, geração PROCESSADA, sequência do
+    /// quadro mais recente). Usado para construir resultados de teste
+    /// com identidade de origem coerente com a captura real.
+    fn live_origin(cm: &CaptureManager) -> (String, u64, u64, u64) {
+        let session = cm.get_status().session.expect("sessao de captura viva");
+        let (_native_gen, processed_gen, slot) = cm
+            .latest_processed_frame_for_consumer()
+            .expect("quadro disponivel");
+        (session.session_id, session.generation, processed_gen, slot.metadata.sequence)
+    }
+
+    fn frame_result_for(
+        vision_session_id: &str,
+        capture_session_id: &str,
+        capture_generation: u64,
+        frame_sequence: u64,
+    ) -> VisionFrameResult {
         VisionFrameResult {
-            vision_session_id: session_id.to_string(),
-            capture_session_id: "cap-1".to_string(),
-            capture_generation: 1,
-            frame_sequence: 1,
+            vision_session_id: vision_session_id.to_string(),
+            capture_session_id: capture_session_id.to_string(),
+            capture_generation,
+            frame_sequence,
             source_width: 640,
             source_height: 360,
             mode: VisionEngineMode::NativeSpatialAnalyzer,
@@ -849,14 +1017,16 @@ mod tests {
         // Fase 08.4, itens 9 e 14: revogação antes da entrega ao
         // consumidor → quadro indisponível. O Vision Manager trata o
         // `None` de `latest_frame_for_consumer` como "sem quadro", sem
-        // caminho alternativo — o resultado anterior é preservado e
-        // nenhum quadro novo é analisado.
+        // caminho alternativo — nenhum quadro novo é analisado.
+        // Fase 08.5, item 5: o resultado publicado ANTES da revogação
+        // também deixa de ser disponibilizável — a consulta invalida e
+        // remove do cache o resultado cuja origem foi revogada.
         let (wm, cm, _id_a, id_b) = setup_capture_two_windows();
         let vm = VisionManager::new(cm.clone());
         vm.start(None).expect("start vision");
         assert!(vm.tick(), "primeiro quadro deve ser analisado");
         assert_eq!(vm.get_status().frames_analyzed, 1);
-        let first_seq = vm.get_latest_detections().expect("resultado").frame_sequence;
+        assert!(vm.get_latest_detections().is_some(), "resultado disponivel antes da revogacao");
         // Revogação: a seleção muda para outra janela e o poll do
         // Capture Manager encerra a sessão (comportamento existente).
         wm.select(&id_b).expect("select B");
@@ -864,24 +1034,29 @@ mod tests {
         assert_eq!(cm.get_status().state, crate::capture::capture_types::CaptureState::Idle);
         assert!(!vm.tick(), "quadro revogado nao deve ser entregue ao consumidor");
         assert_eq!(vm.get_status().frames_analyzed, 1);
-        assert_eq!(
-            vm.get_latest_detections().expect("resultado anterior").frame_sequence,
-            first_seq,
-            "nenhum resultado novo apos a revogacao"
+        assert!(
+            vm.get_latest_detections().is_none(),
+            "resultado de origem revogada deve ser invalidado e removido do cache"
         );
     }
 
     #[test]
     fn stale_session_result_is_discarded() {
-        // Fase 08.4, itens 9 e 14: revogação durante o processamento
-        // visual → o resultado da sessão encerrada é descartado na
-        // publicação; o resultado da sessão vigente é aceito.
+        // Fase 08.4, itens 9 e 14 + Fase 08.5, item 5: revogação da
+        // sessão de visão durante o processamento → o resultado da
+        // sessão encerrada é descartado na publicação; o resultado da
+        // sessão vigente, com origem de captura ainda autorizada, é
+        // aceito. Os resultados fabricados usam a origem REAL da
+        // captura viva (id, geração processada e sequência) —
+        // a revalidação da origem (item 5) rejeitaria identidade
+        // inventada mesmo para a sessão vigente.
         let (_wm, cm, _id) = setup_capture_with_content(1);
         let vm = VisionManager::new(cm.clone());
         let first = vm.start(None).expect("start 1");
         let first_sid = first.session_id.clone().expect("sessao 1");
         assert!(vm.tick(), "quadro da sessao 1 analisado");
         assert_eq!(vm.get_status().frames_analyzed, 1);
+        let (cap_sid, cap_gen, cfg_gen, seq) = live_origin(&cm);
         // A sessão 1 é encerrada e uma nova começa antes da publicação
         // do resultado tardio.
         vm.stop().expect("stop 1");
@@ -889,24 +1064,93 @@ mod tests {
         let second_sid = second.session_id.clone().expect("sessao 2");
         assert_ne!(first_sid, second_sid);
         assert_eq!(vm.get_status().frames_analyzed, 0);
+        // A sessão 2 registra a origem com um tick antes de publicar
+        // um resultado com ela — a revalidação compara com a origem
+        // registrada na obtenção do quadro.
+        assert!(vm.tick(), "quadro da sessao 2 analisado");
+        assert_eq!(vm.get_status().frames_analyzed, 1);
+        assert_eq!(
+            vm.inner.lock().expect("inner").last_capture_session_generation,
+            cap_gen,
+            "geracao da sessao de captura registrada na obtencao do quadro"
+        );
 
-        let stale = stale_frame_result(&first_sid);
+        let stale = frame_result_for(&first_sid, &cap_sid, cfg_gen, seq);
         assert!(
             vm.publish_result(&first_sid, stale).is_none(),
             "resultado de sessao revogada deve ser descartado"
         );
-        assert_eq!(vm.get_status().frames_analyzed, 0);
-        assert!(vm.get_latest_detections().is_none());
+        assert_eq!(vm.get_status().frames_analyzed, 1);
 
-        let current = stale_frame_result(&second_sid);
+        let current = frame_result_for(&second_sid, &cap_sid, cfg_gen, seq);
         assert!(
             vm.publish_result(&second_sid, current).is_some(),
             "resultado da sessao vigente deve ser publicado"
         );
-        assert_eq!(vm.get_status().frames_analyzed, 1);
+        assert_eq!(vm.get_status().frames_analyzed, 2);
         assert_eq!(
             vm.get_latest_detections().expect("resultado").vision_session_id,
             second_sid
+        );
+    }
+
+    #[test]
+    fn revocation_during_analysis_discards_pending_result() {
+        // Fase 08.5, item 5 / item 13: quadro autorizado recebido →
+        // análise inicia → usuário revoga a autorização → análise
+        // conclui → o resultado NÃO pode ser publicado. A revogação
+        // acontece entre a obtenção do quadro (o tick registra a
+        // origem) e a publicação tardia do resultado da mesma sessão
+        // de visão — a sessão de visão continua Running, só a ORIGEM
+        // foi revogada.
+        let (wm, cm, _id_a, id_b) = setup_capture_two_windows();
+        let vm = VisionManager::new(cm.clone());
+        let started = vm.start(None).expect("start vision");
+        let vision_sid = started.session_id.clone().expect("sessao de visao");
+        assert!(vm.tick(), "primeiro quadro deve ser analisado");
+        assert_eq!(vm.get_status().frames_analyzed, 1);
+        let (cap_sid, _cap_gen, cfg_gen, seq) = live_origin(&cm);
+        // Revogação: a seleção muda e o poll encerra a sessão de captura.
+        wm.select(&id_b).expect("select B");
+        cm.tick();
+        assert_eq!(cm.get_status().state, crate::capture::capture_types::CaptureState::Idle);
+        assert_eq!(vm.get_status().state, VisionState::Running);
+        // Publicação tardia do resultado da análise em curso: descartada.
+        let pending = frame_result_for(&vision_sid, &cap_sid, cfg_gen, seq);
+        assert!(
+            vm.publish_result(&vision_sid, pending).is_none(),
+            "resultado de origem revogada deve ser descartado na publicacao"
+        );
+        assert_eq!(vm.get_status().frames_analyzed, 1, "nenhum resultado novo apos a revogacao");
+        assert!(!vm.tick(), "sem origem autorizada, nenhum quadro novo e analisado");
+    }
+
+    #[test]
+    fn revoked_origin_result_is_removed_from_cache() {
+        // Fase 08.5, item 5 / item 13: consulta de resultado após a
+        // revogação → cache indisponível. O resultado publicado antes
+        // da revogação é invalidado e removido — consultas seguintes
+        // também retornam `None`, sem ressuscitar o resultado.
+        let (wm, cm, _id_a, id_b) = setup_capture_two_windows();
+        let vm = VisionManager::new(cm.clone());
+        vm.start(None).expect("start vision");
+        assert!(vm.tick(), "primeiro quadro deve ser analisado");
+        assert!(vm.get_latest_detections().is_some(), "resultado disponivel antes da revogacao");
+        wm.select(&id_b).expect("select B");
+        cm.tick();
+        assert_eq!(cm.get_status().state, crate::capture::capture_types::CaptureState::Idle);
+        assert!(
+            vm.get_latest_detections().is_none(),
+            "resultado de origem revogada nao pode ser consultado"
+        );
+        assert!(
+            vm.get_latest_detections().is_none(),
+            "cache invalidado nao ressuscita o resultado"
+        );
+        assert_eq!(vm.get_status().frames_analyzed, 1);
+        assert!(
+            vm.get_diagnostics().recent_errors.iter().any(|e| e.message.contains("invalidado")),
+            "invalidacao do cache deve ficar registrada no diagnostico"
         );
     }
 

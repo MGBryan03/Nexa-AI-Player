@@ -19,11 +19,33 @@ use std::time::SystemTime;
 /// Contador global de sessões (identificadores únicos).
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Contador global de tentativas de admissão (identificadores únicos).
+static ADMISSION_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Gera um identificador único de sessão (`cap-<millis>-<contador>`).
 pub fn new_session_id() -> String {
     let millis = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let counter = SESSION_COUNTER.fetch_add(1, Ordering::SeqCst);
     format!("cap-{millis}-{counter}")
+}
+
+/// Gera um identificador único de tentativa de admissão
+/// (`adm-<millis>-<contador>`, Fase 08.5, item 7).
+///
+/// O Admission ID identifica UMA tentativa de captura, antes de existir
+/// sessão — a concessão pré-sessão é vinculada a ele. O Rust gera o id
+/// com o MESMO padrão dos ids de sessão (milissegundos + contador
+/// atômico), para que uma única fonte produza identificadores únicos
+/// sem depender de entrada do frontend. O frontend também gera o seu
+/// próprio Admission ID na negociação que ele conduz
+/// (`crypto.randomUUID`): o manager ACEITA ids externos — o registro
+/// pendente é chaveado pela string do id, nunca pela origem dele — e
+/// `request_admission` existe para o fluxo conduzido pelo Rust (e para
+/// os testes). Um id aceito de fora nunca é re-gerado nem substituído.
+pub fn new_admission_id() -> String {
+    let millis = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let counter = ADMISSION_COUNTER.fetch_add(1, Ordering::SeqCst);
+    format!("adm-{millis}-{counter}")
 }
 
 /// Estado de uma sessão de captura.
@@ -169,6 +191,12 @@ mod tests {
         let a = session();
         let b = session();
         assert_ne!(a.session_id, b.session_id);
+    }
+
+    #[test]
+    fn admission_ids_are_unique() {
+        // Fase 08.5 (item 7): cada tentativa de admissão tem id único.
+        assert_ne!(new_admission_id(), new_admission_id());
     }
 
     #[test]

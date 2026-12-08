@@ -13,7 +13,46 @@ use std::{sync::{Arc, Mutex}, time::Instant};
 use tauri::{Manager, State};
 use storage::{DiskStorage, NativeError, NativeResult, WindowPreferences};
 
-struct Runtime { disk: Mutex<DiskStorage>, started: Instant, stopping: Mutex<bool> }
+struct Runtime { disk: Mutex<DiskStorage>, started: Instant, stopping: Mutex<bool>, shutdown_outcome: Mutex<Option<AppShutdownOutcome>> }
+
+/// Resultado final observável do encerramento do aplicativo
+/// (Fase 08.5, item 10): distingue encerramento LIMPO de encerramento
+/// FORÇADO. Só `Clean` significa encerramento confirmado da captura.
+/// `ForcedCaptureTimeout` = a segunda tentativa de encerramento da
+/// captura também retornou `STOP_TIMEOUT` — o aplicativo encerrou de
+/// forma controlada, mas SEM confirmação limpa; o handle e o
+/// diagnóstico do Capture Manager continuam acompanhados por ele (nunca
+/// descartados por `main.rs`) e o fato fica registrado no log de ciclo
+/// de vida (`shutdown_forced_capture_timeout`). `CaptureFailed` =
+/// encerramento da captura falhou (`STOP_FAILED`). Registrado em
+/// `Runtime` no caminho de saída e exposto pelo comando
+/// `app_shutdown_outcome` (diagnóstico); `None` = nenhum encerramento
+/// registrado neste processo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AppShutdownOutcome {
+    Clean,
+    ForcedCaptureTimeout,
+    CaptureFailed,
+}
+
+/// Classifica o resultado do encerramento da captura após as (no
+/// máximo duas) tentativas permitidas: só `Stopped` é limpo.
+/// `StopTimeout` persistente e `StopFailed` são encerramento
+/// forçado/não confirmado — nunca limpo por omissão. Os demais estados
+/// (`Running`/`StopRequested`/`Stopping`) não ocorrem após
+/// `shutdown()` e, se ocorressem, também não seriam confirmação.
+fn classify_capture_shutdown(state: crate::capture::capture_manager::ShutdownState) -> AppShutdownOutcome {
+    use crate::capture::capture_manager::ShutdownState;
+    match state {
+        ShutdownState::Stopped => AppShutdownOutcome::Clean,
+        ShutdownState::StopTimeout => AppShutdownOutcome::ForcedCaptureTimeout,
+        ShutdownState::StopFailed => AppShutdownOutcome::CaptureFailed,
+        ShutdownState::Running | ShutdownState::StopRequested | ShutdownState::Stopping => {
+            AppShutdownOutcome::ForcedCaptureTimeout
+        }
+    }
+}
 #[derive(Serialize)] struct Ack { ok: bool }
 fn lock_error() -> NativeError { NativeError::io("Estado do aplicativo indisponível.") }
 fn check_main(window: &tauri::WebviewWindow) -> NativeResult<()> {
@@ -126,6 +165,11 @@ fn restore_geometry(window: &tauri::WebviewWindow, p: &WindowPreferences) -> Res
         if visible { window.set_position(tauri::PhysicalPosition::new(x,y))?; } else { window.center()?; }
     }
     Ok(())
+}
+
+#[tauri::command]
+fn app_shutdown_outcome(runtime: State<'_, Runtime>) -> Option<AppShutdownOutcome> {
+    runtime.shutdown_outcome.lock().ok().and_then(|g| *g)
 }
 
 #[tauri::command]
@@ -551,7 +595,8 @@ fn capture_set_resource_budget(
     session_generation: Option<u64>,
     budget_revision: Option<u64>,
     backend_session_id: Option<String>,
-) -> NativeResult<Ack> {
+    admission_id: Option<String>,
+) -> NativeResult<crate::capture::GrantOutcome> {
     check_main(&window)?;
     ready(&runtime)?;
     // Fase 08.3 (item 10): orçamento CONCEDIDO pelo Resource Management
@@ -565,6 +610,11 @@ fn capture_set_resource_budget(
     // obsoleta são descartadas pelo manager; concessões sem identidade
     // só aplicam quando não há conflito com uma concessão identificada
     // da sessão ativa.
+    // Fase 08.5 (item 6): o comando devolve o resultado EXPLÍCITO
+    // (`applied` / `discarded` / `rejected`) em vez de um `Ack`
+    // genérico — descarte ou rejeição nunca mais parecem sucesso.
+    // Fase 08.5 (item 7): `admission_id` vincula a concessão pré-sessão
+    // à tentativa única de admissão negociada antes de `capture_start`.
     let budget = crate::capture::ResourceBudget {
         ram_bytes,
         vram_bytes,
@@ -572,9 +622,9 @@ fn capture_set_resource_budget(
         session_generation,
         budget_revision,
         backend_session_id,
+        admission_id,
     };
-    manager.set_granted_budget(budget).map_err(capture_error)?;
-    Ok(Ack { ok: true })
+    manager.set_granted_budget(budget).map_err(capture_error)
 }
 
 /// Estima o custo de uma sessão de captura ANTES de criá-la
@@ -654,7 +704,7 @@ fn main() {
             // Invalid records abort startup without overwriting user files.
             disk.read_all().map_err(|e| std::io::Error::other(e.message))?;
             if let Some(window) = app.get_webview_window("main") { restore_geometry(&window,&preferences)?; }
-            app.manage(Runtime { disk:Mutex::new(disk),started:Instant::now(),stopping:Mutex::new(false) });
+            app.manage(Runtime { disk:Mutex::new(disk),started:Instant::now(),stopping:Mutex::new(false),shutdown_outcome:Mutex::new(None) });
             // Fase 07 — Window Manager: proprietário das operações nativas
             // de janelas externas (Windows). Fora do Windows responde com
             // erro controlado de plataforma sem suporte.
@@ -683,7 +733,7 @@ fn main() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_post, backend_refresh_hardware, backend_logs, window_list, window_select, window_deselect, window_get_selected, window_refresh, window_get_geometry, window_get_monitors, window_get_status, window_get_diagnostics, capture_get_capabilities, capture_start, capture_stop, capture_pause, capture_resume, capture_get_status, capture_get_statistics, capture_get_config, capture_update_config, capture_get_diagnostics, capture_get_preview_frame, capture_note_preview_presented, capture_report_backend_unavailable, capture_apply_resource_state, capture_set_resource_budget, capture_estimate_session_cost,
+        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, app_shutdown_outcome, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_post, backend_refresh_hardware, backend_logs, window_list, window_select, window_deselect, window_get_selected, window_refresh, window_get_geometry, window_get_monitors, window_get_status, window_get_diagnostics, capture_get_capabilities, capture_start, capture_stop, capture_pause, capture_resume, capture_get_status, capture_get_statistics, capture_get_config, capture_update_config, capture_get_diagnostics, capture_get_preview_frame, capture_note_preview_presented, capture_report_backend_unavailable, capture_apply_resource_state, capture_set_resource_budget, capture_estimate_session_cost,
             vision_commands::vision_get_status,
             vision_commands::vision_start,
             vision_commands::vision_stop,
@@ -727,18 +777,36 @@ fn main() {
                                 // COORDENADA acontece antes da finalização
                                 // dos demais serviços — sem bloquear
                                 // indefinidamente: aguarda um intervalo
-                                // limitado (500 ms) e tenta novamente. Se
-                                // persistir o timeout, o encerramento
-                                // segue (os recursos continuam
-                                // acompanhados pelo Capture Manager, que
-                                // mantém o handle da thread até a
-                                // finalização efetiva).
+                                // limitado (500 ms) e tenta novamente.
                                 if matches!(
                                     capture.shutdown_state(),
                                     crate::capture::capture_manager::ShutdownState::StopTimeout
                                 ) {
                                     std::thread::sleep(std::time::Duration::from_millis(500));
                                     capture.shutdown();
+                                }
+                                // Fase 08.5 (item 10): se a segunda
+                                // tentativa TAMBÉM retornou `STOP_TIMEOUT`
+                                // (ou `STOP_FAILED`), o encerramento é
+                                // registrado como FORÇADO/NÃO CONFIRMADO
+                                // — nunca como limpo. O handle e o
+                                // diagnóstico continuam acompanhados pelo
+                                // Capture Manager (`shutdown()` nunca os
+                                // descarta em `StopTimeout`); NÃO há
+                                // terceira tentativa nem espera nova — o
+                                // fluxo segue de forma controlada para os
+                                // demais serviços, e a interface não fica
+                                // bloqueada aguardando a thread travada.
+                                let outcome = classify_capture_shutdown(capture.shutdown_state());
+                                if let Ok(mut slot) = runtime.shutdown_outcome.lock() {
+                                    *slot = Some(outcome);
+                                }
+                                if outcome != AppShutdownOutcome::Clean {
+                                    eprintln!(
+                                        "Encerramento FORCADO (nao confirmado): captura em estado {:?} apos {} timeout(s) — recursos seguem acompanhados pelo Capture Manager.",
+                                        capture.shutdown_state(),
+                                        capture.shutdown_timeout_count()
+                                    );
                                 }
                             }
                             // Fase 07 — libera hooks nativos e tarefas do
@@ -750,7 +818,20 @@ fn main() {
                                 tauri::async_runtime::block_on(bridge.stop_managed(None));
                             }
                             if let Ok(disk) = runtime.disk.lock() {
-                                if let Err(e) = disk.event("shutdown") {
+                                // Fase 08.5 (item 10): o evento de ciclo
+                                // de vida registra o resultado FINAL do
+                                // encerramento — limpo (`shutdown`) ou
+                                // forçado (`shutdown_forced_capture_timeout`
+                                // / `shutdown_capture_failed`). Um
+                                // encerramento forçado nunca é registrado
+                                // como limpo.
+                                let outcome = runtime.shutdown_outcome.lock().ok().and_then(|g| *g);
+                                let event = match outcome {
+                                    Some(AppShutdownOutcome::ForcedCaptureTimeout) => "shutdown_forced_capture_timeout",
+                                    Some(AppShutdownOutcome::CaptureFailed) => "shutdown_capture_failed",
+                                    Some(AppShutdownOutcome::Clean) | None => "shutdown",
+                                };
+                                if let Err(e) = disk.event(event) {
                                     eprintln!("{}", e.message);
                                 }
                             }
@@ -760,5 +841,51 @@ fn main() {
             }
         }),
         Err(error) => { eprintln!("Falha de inicialização do Nexa AI Player: {error}"); std::process::exit(1); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::capture_manager::ShutdownState;
+
+    #[test]
+    fn persistent_timeout_is_forced_never_clean() {
+        // Fase 08.5, item 10 / item 13: segunda tentativa também
+        // `STOP_TIMEOUT` → encerramento FORÇADO registrado, nunca
+        // limpo. Só `Stopped` é limpo; `StopFailed` é falha registrada
+        // (também não limpa); estados intermediários nunca contam como
+        // confirmação.
+        assert_eq!(
+            classify_capture_shutdown(ShutdownState::StopTimeout),
+            AppShutdownOutcome::ForcedCaptureTimeout
+        );
+        assert_ne!(
+            classify_capture_shutdown(ShutdownState::StopTimeout),
+            AppShutdownOutcome::Clean
+        );
+        assert_eq!(
+            classify_capture_shutdown(ShutdownState::StopFailed),
+            AppShutdownOutcome::CaptureFailed
+        );
+        assert_ne!(
+            classify_capture_shutdown(ShutdownState::StopFailed),
+            AppShutdownOutcome::Clean
+        );
+        assert_eq!(
+            classify_capture_shutdown(ShutdownState::Stopped),
+            AppShutdownOutcome::Clean
+        );
+        for pending in [
+            ShutdownState::Running,
+            ShutdownState::StopRequested,
+            ShutdownState::Stopping,
+        ] {
+            assert_ne!(
+                classify_capture_shutdown(pending),
+                AppShutdownOutcome::Clean,
+                "estado {pending:?} nao pode ser encerramento limpo"
+            );
+        }
     }
 }

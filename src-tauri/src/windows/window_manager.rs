@@ -781,6 +781,32 @@ impl WindowManager {
         }))
     }
 
+    /// Revalidação NATIVA da origem selecionada (Fase 08.5, item 9).
+    ///
+    /// Relê a janela selecionada no Windows (`read_window` por HWND —
+    /// a mesma releitura nativa de `select()`) e atualiza o inventário
+    /// ANTES de devolver o snapshot atômico: uma janela encerrada ou
+    /// um processo recriado (HWND reutilizado) depois da última
+    /// descoberta é detectado AQUI, não só na próxima reconciliação do
+    /// `tick`. Sem seleção → `Ok(None)`; janela encerrada ou identidade
+    /// alterada → a seleção é marcada como perdida e o snapshot é
+    /// `None`. A leitura nativa acontece SEM bloqueios (dentro de
+    /// `refresh_selected_from_native`); só a aplicação é serializada
+    /// sob a proteção da seleção.
+    pub fn revalidate_selected_native(&self) -> WindowResult<Option<AuthorizedSourceSnapshot>> {
+        let hwnd = {
+            let tracker = self.tracker.lock().map_err(|_| {
+                WindowError::api_failed("WindowTracker", "rastreador indisponível")
+            })?;
+            match tracker.selected() {
+                Some(identity) => identity.hwnd,
+                None => return Ok(None),
+            }
+        };
+        self.refresh_selected_from_native(hwnd);
+        self.selected_source_snapshot()
+    }
+
     pub fn get_geometry(&self, window_id: &str) -> WindowResult<WindowGeometryResponse> {
         if window_id.trim().is_empty() {
             return Err(WindowError::invalid_argument("window_id não pode ser vazio."));
@@ -2249,5 +2275,58 @@ mod tests {
         // Deseleção: sem snapshot.
         mgr.deselect().expect("deselect");
         assert!(mgr.selected_source_snapshot().expect("snapshot").is_none());
+    }
+
+    #[test]
+    fn revalidate_selected_native_detects_closed_window() {
+        // Fase 08.5 (item 9): a janela some no Windows depois da
+        // seleção, sem nova descoberta — o snapshot interno ainda a
+        // conhece, mas a releitura nativa detecta o encerramento e
+        // invalida a seleção.
+        let provider = Arc::new(MockWindowProvider::new(vec![RawWindow::test_window(100, 111, "App")]));
+        let mgr = manager_with_provider(provider.clone());
+        mgr.list_windows(WindowFilter::default()).expect("list");
+        let id = first_window_id(&mgr);
+        mgr.select(&id).expect("select");
+        assert!(mgr.selected_source_snapshot().expect("snapshot").is_some());
+        provider.set_windows(vec![]);
+        // Sem descoberta, o snapshot interno ainda conhece a janela.
+        assert!(mgr.selected_source_snapshot().expect("snapshot").is_some());
+        // A revalidação nativa relê o Windows: janela encerrada.
+        assert!(mgr.revalidate_selected_native().expect("revalidação").is_none());
+        assert_eq!(mgr.tracker.lock().unwrap().state(), WindowTrackingState::Lost);
+    }
+
+    #[test]
+    fn revalidate_selected_native_detects_recreated_process() {
+        // Fase 08.5 (item 9): processo recriado com o mesmo HWND (PID
+        // diferente) depois da seleção — a releitura nativa detecta a
+        // identidade alterada e invalida a seleção.
+        let provider = Arc::new(MockWindowProvider::new(vec![RawWindow::test_window(100, 111, "App")]));
+        let mgr = manager_with_provider(provider.clone());
+        mgr.list_windows(WindowFilter::default()).expect("list");
+        let id = first_window_id(&mgr);
+        mgr.select(&id).expect("select");
+        let mut recreated = RawWindow::test_window(100, 222, "App");
+        recreated.process_start_time = 2_000_000;
+        provider.set_windows(vec![recreated]);
+        assert!(mgr.revalidate_selected_native().expect("revalidação").is_none());
+        assert_eq!(mgr.tracker.lock().unwrap().state(), WindowTrackingState::Lost);
+    }
+
+    #[test]
+    fn revalidate_selected_native_keeps_valid_selection() {
+        // Fase 08.5 (item 9): janela válida e inalterada — a releitura
+        // nativa confirma a seleção e o snapshot continua consistente.
+        let provider = Arc::new(MockWindowProvider::new(vec![RawWindow::test_window(100, 111, "App")]));
+        let mgr = manager_with_provider(provider.clone());
+        mgr.list_windows(WindowFilter::default()).expect("list");
+        let id = first_window_id(&mgr);
+        mgr.select(&id).expect("select");
+        let snapshot = mgr.revalidate_selected_native().expect("revalidação").expect("snapshot");
+        assert_eq!(snapshot.window_id, id);
+        assert_eq!(snapshot.hwnd, 100);
+        assert_eq!(snapshot.pid, 111);
+        assert_eq!(mgr.tracker.lock().unwrap().state(), WindowTrackingState::Tracking);
     }
 }

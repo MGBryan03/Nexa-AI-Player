@@ -18,8 +18,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Versão do contrato de captura (padronizada com a versão do app, 0.8.4).
-pub const CAPTURE_CONTRACT_VERSION: &str = "0.8.4";
+/// Versão do contrato de captura (padronizada com a versão do app, 0.8.5).
+pub const CAPTURE_CONTRACT_VERSION: &str = "0.8.5";
 
 /// Buffers de aplicação por padrão (item 24: até 3 por padrão).
 pub const DEFAULT_BUFFER_SLOTS: usize = 3;
@@ -266,7 +266,8 @@ impl SuspensionReason {
 }
 
 /// Orçamento de recursos CONCEDIDO pelo Resource Management Engine
-/// (Fase 08.3, item 10; identidade Fase 08.4, item 7.2).
+/// (Fase 08.3, item 10; identidade Fase 08.4, item 7.2; Fase 08.5,
+/// itens 6 e 7).
 ///
 /// É o limite DINÂMICO que o Capture Manager deve respeitar na admissão
 /// — diferente do teto global de segurança `MAX_CAPTURE_BYTES`, que
@@ -290,6 +291,22 @@ impl SuspensionReason {
 ///   há conflito com uma concessão identificada já aplicada à sessão
 ///   ativa (nunca sobrescreve uma concessão identificada).
 ///
+/// Fase 08.5 (item 6): `backend_session_id` passa a PARTICIPAR da
+/// validação (`check_grant_identity`): quando a instância do backend
+/// muda, a nova instância é validada e a ordenação por revisão
+/// REINICIA (a sequência de revisões recomeça a cada reinício do
+/// backend — comparar só a revisão descartaria a concessão nova).
+/// Uma concessão sem `backend_session_id` NÃO prova troca de instância:
+/// a ordenação por revisão continua valendo (comportamento conservador).
+///
+/// Fase 08.5 (item 7): `admission_id` vincula a concessão PRÉ-SESSÃO
+/// a UMA tentativa única de admissão (a negociação antes de
+/// `capture_start`, quando ainda não existe sessão). A concessão fica
+/// pendente até a sessão ser criada (a reserva é transferida para ela)
+/// ou o início ser cancelado (a reserva é invalidada). Uma concessão
+/// com `admission_id` nunca é aplicada diretamente a uma sessão ativa
+/// — ela pertence à tentativa, não à sessão.
+///
 /// A struct não é mais `Copy` (carrega `String`s de identidade).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResourceBudget {
@@ -306,14 +323,19 @@ pub struct ResourceBudget {
     /// ordenação por revisão).
     pub budget_revision: Option<u64>,
     /// Sessão do backend que concedeu os recursos (`None` = não
-    /// informada).
+    /// informada). Fase 08.5 (item 6): participa da validação — a
+    /// troca de instância reinicia a ordenação por revisão.
     pub backend_session_id: Option<String>,
+    /// Tentativa única de admissão a que a concessão pré-sessão está
+    /// vinculada (Fase 08.5, item 7; `None` = concessão de sessão
+    /// ativa ou legada, sem vínculo de tentativa).
+    pub admission_id: Option<String>,
 }
 
 impl ResourceBudget {
     /// Sem concessão conhecida: só o teto global de segurança limita.
     pub fn unknown() -> Self {
-        Self { ram_bytes: None, vram_bytes: None, session_id: None, session_generation: None, budget_revision: None, backend_session_id: None }
+        Self { ram_bytes: None, vram_bytes: None, session_id: None, session_generation: None, budget_revision: None, backend_session_id: None, admission_id: None }
     }
 
     /// `true` quando a concessão carrega identidade de sessão.
@@ -342,23 +364,43 @@ impl ResourceBudget {
 }
 
 /// Custo estimado de uma sessão de captura, com RAM e VRAM separadas
-/// (Fase 08.3, item 10).
+/// (Fase 08.3, item 10; Fase 08.5, item 8).
 ///
-/// - RAM (CPU): buffers processados + prévia.
+/// - RAM (CPU): buffers processados + prévia + VETOR DE PIXELS NATIVOS
+///   na CPU (o WGC copia a textura nativa para um vetor de memória
+///   antes do processamento — esse vetor também é RAM).
+/// - RAM DE PICO (`ram_peak_bytes`): RAM + margem para alocações
+///   temporárias e picos durante transferências e redimensionamentos
+///   (ver `TRANSIENT_PEAK_NATIVE_FRAMES`). É o valor usado na admissão
+///   (`check_budget`) — a admissão nunca admite um custo cujo pico
+///   exceda o orçamento concedido.
 /// - VRAM (GPU): frame pool do provedor (2 buffers nativos) + textura
 ///   de staging (1 quadro nativo).
-/// - A cópia transitória de um quadro durante a transferência GPU→CPU
-///   (no máximo 1 quadro nativo por vez) NÃO é retida e não entra aqui.
+///
+/// Exemplo do PDF (Fase 08.5, item 8) — nativa 1920×1080, processada
+/// 640×360, 3 buffers: frame pool 15,82 MiB; staging 7,91 MiB; vetor
+/// de pixels nativos 7,91 MiB; buffers processados 2,64 MiB; prévia
+/// 0,88 MiB; RAM 11,43 MiB; total 35,16 MiB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionCostEstimate {
-    /// RAM estimada (buffers processados + prévia).
+    /// RAM estimada (buffers processados + prévia + vetor de pixels
+    /// nativos na CPU).
     pub ram_bytes: u64,
+    /// RAM estimada de PICO (RAM + margem transitória): o valor
+    /// comparado ao orçamento concedido na admissão.
+    pub ram_peak_bytes: u64,
     /// VRAM estimada (frame pool + staging).
     pub vram_bytes: u64,
     /// Bytes do frame pool do provedor (2 quadros nativos).
     pub frame_pool_bytes: u64,
     /// Bytes da textura de staging (1 quadro nativo).
     pub staging_bytes: u64,
+    /// Bytes do vetor de pixels nativos na CPU (1 quadro nativo —
+    /// cópia GPU→CPU do WGC antes do processamento).
+    pub native_pixel_vector_bytes: u64,
+    /// Margem para alocações temporárias e picos durante transferências
+    /// e redimensionamentos (ver `TRANSIENT_PEAK_NATIVE_FRAMES`).
+    pub transient_peak_bytes: u64,
     /// Bytes dos buffers processados (`max_buffers` × quadro processado).
     pub processed_buffers_bytes: u64,
     /// Bytes da prévia (`MAX_PREVIEW_BYTES`).
@@ -371,6 +413,78 @@ impl SessionCostEstimate {
     pub fn total_bytes(&self) -> u64 {
         self.ram_bytes.saturating_add(self.vram_bytes)
     }
+
+    /// Custo total de PICO (RAM de pico + VRAM) — só para diagnóstico.
+    pub fn total_peak_bytes(&self) -> u64 {
+        self.ram_peak_bytes.saturating_add(self.vram_bytes)
+    }
+}
+
+/// Margem de pico transitório na estimativa de admissão (Fase 08.5,
+/// item 8): quantos quadros nativos extras a RAM de pico reserva para
+/// alocações temporárias e picos durante transferências e
+/// redimensionamentos.
+///
+/// O valor é uma MARGEM EXPLÍCITA DE POLÍTICA, não uma medição real:
+/// durante um redimensionamento, o vetor de pixels nativos antigo e o
+/// novo podem coexistir transitoriamente (a cópia GPU→CPU do quadro
+/// anterior ainda está viva quando a do novo começa), e a transferência
+/// GPU→CPU retém um quadro nativo por vez. Reserva-se 1 quadro nativo
+/// extra para cobrir esse pico — nunca se admite uma sessão cujo pico
+/// estimado exceda o orçamento, mesmo que o custo em regime caiba nele.
+/// Nenhum número de desempenho real é afirmado aqui: a margem é
+/// conservadora por construção, não medida.
+pub const TRANSIENT_PEAK_NATIVE_FRAMES: u64 = 1;
+
+/// Resultado EXPLÍCITO da aplicação de uma concessão de orçamento
+/// (Fase 08.5, item 6).
+///
+/// O comando IPC `capture_set_resource_budget` NUNCA mais devolve
+/// sucesso genérico quando descarta uma concessão: o frontend SÓ
+/// registra aplicação quando `outcome` é `applied`. Os valores
+/// serializam em `snake_case` (`applied` / `discarded` / `rejected`),
+/// conforme o contrato do frontend (`BudgetApplicationResultSchema`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantOutcomeKind {
+    /// Concessão aceita: aplicada à sessão ativa ou vinculada à
+    /// admissão pendente (pré-sessão).
+    Applied,
+    /// Concessão descartada: obsoleta (revisão antiga, sessão ou
+    /// geração errada, backend anterior) — o orçamento anterior é
+    /// mantido e `reason` explica o motivo.
+    Discarded,
+    /// Concessão recusada: não pode ser aceita em nenhuma forma
+    /// (ex.: vinculada a uma tentativa de admissão desconhecida ou já
+    /// invalidada) — nada foi armazenado.
+    Rejected,
+}
+
+/// Resposta do comando de concessão de orçamento (Fase 08.5, item 6):
+/// o resultado explícito MAIS o estado atual, para o frontend decidir
+/// sem presumir aplicação a partir da conclusão do IPC.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GrantOutcome {
+    pub outcome: GrantOutcomeKind,
+    pub status: CaptureStatus,
+    pub reason: Option<String>,
+}
+
+/// Tentativa única de admissão pré-sessão (Fase 08.5, item 7).
+///
+/// Criada pela negociação antes de `capture_start`: a solicitação de
+/// captura autorizada gera um Admission ID, a concessão negociada é
+/// vinculada a ele, e a sessão criada a seguir herda a reserva — ou,
+/// cancelado o início, a reserva é invalidada. `ram_bytes` /
+/// `vram_bytes` são o custo estimado da configuração SOLICITADA nas
+/// dimensões nativas da origem (o dado de entrada da negociação).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdmissionInfo {
+    pub admission_id: String,
+    pub window_id: String,
+    pub requested: CaptureConfig,
+    pub ram_bytes: u64,
+    pub vram_bytes: u64,
 }
 
 /// Metadados estruturados de um quadro capturado (item 12).
@@ -583,17 +697,23 @@ pub fn downscale_area_average(
 }
 
 /// Estima o custo de memória de uma sessão de captura (Fase 08.1,
-/// item 12): quadro nativo + textura de staging (mesmo tamanho) +
-/// buffers processados + prévia. Retorna `None` em overflow (a sessão é
-/// recusada) ou quando o total excede `MAX_CAPTURE_BYTES`.
+/// item 12; Fase 08.5, item 8): quadro nativo + textura de staging
+/// (mesmo tamanho) + VETOR DE PIXELS NATIVOS na CPU (a cópia GPU→CPU
+/// do WGC antes do processamento) + buffers processados + prévia.
+/// Retorna `None` em overflow (a sessão é recusada) ou quando o total
+/// excede `MAX_CAPTURE_BYTES`.
 pub fn estimate_session_bytes(source_width: u32, source_height: u32, effective: &CaptureConfig) -> Option<u64> {
     let native = frame_buffer_bytes(source_width, source_height);
     let staging = native;
+    // Fase 08.5 (item 8): o vetor de pixels nativos na CPU também é
+    // consumo de RAM — entra no total, como na estimativa separada.
+    let native_vector = native;
     let (out_w, out_h) = scale_to_limit(source_width, source_height, effective.max_width, effective.max_height);
     let processed_frame = checked_frame_buffer_bytes(out_w, out_h)?;
     let processed = (effective.max_buffers as u64).checked_mul(processed_frame)?;
     let total = native
         .checked_add(staging)?
+        .checked_add(native_vector)?
         .checked_add(processed)?
         .checked_add(MAX_PREVIEW_BYTES as u64)?;
     if total > MAX_CAPTURE_BYTES {
@@ -604,13 +724,19 @@ pub fn estimate_session_bytes(source_width: u32, source_height: u32, effective: 
 }
 
 /// Estima o custo de uma sessão com RAM e VRAM SEPARADAS (Fase 08.3,
-/// item 10), para validação contra o orçamento CONCEDIDO pelo Resource
-/// Management Engine (não só contra o teto global).
+/// item 10; Fase 08.5, item 8), para validação contra o orçamento
+/// CONCEDIDO pelo Resource Management Engine (não só contra o teto global).
 ///
 /// Matemática com checagem de overflow (como `estimate_session_bytes`):
 /// retorna `None` quando qualquer multiplicação/soma estoura `u64`.
 /// O teto global (`MAX_CAPTURE_BYTES`) NÃO é aplicado aqui — a admissão
 /// continua verificando-o separadamente com `estimate_session_bytes`.
+///
+/// Fase 08.5 (item 8): a RAM inclui o VETOR DE PIXELS NATIVOS na CPU
+/// (1 quadro nativo — a cópia GPU→CPU do WGC antes do processamento),
+/// e `ram_peak_bytes` soma a margem transitória
+/// (`TRANSIENT_PEAK_NATIVE_FRAMES` quadros nativos) para picos durante
+/// transferências e redimensionamentos. A admissão compara o PICO.
 pub fn estimate_session_cost(
     source_width: u32,
     source_height: u32,
@@ -621,16 +747,28 @@ pub fn estimate_session_cost(
     // com 2; o mock usa o mesmo tamanho).
     let frame_pool = native.checked_mul(2)?;
     let staging = native;
+    // Fase 08.5 (item 8): o vetor de pixels nativos na CPU é RAM — o
+    // WGC copia a textura nativa para um vetor de memória antes do
+    // processamento (1 quadro nativo, retido durante o processamento).
+    let native_pixel_vector = native;
     let (out_w, out_h) = scale_to_limit(source_width, source_height, effective.max_width, effective.max_height);
     let processed = (effective.max_buffers as u64).checked_mul(checked_frame_buffer_bytes(out_w, out_h)?)?;
     let preview = MAX_PREVIEW_BYTES as u64;
-    let ram = processed.checked_add(preview)?;
+    let ram = processed.checked_add(preview)?.checked_add(native_pixel_vector)?;
+    // Pico transitório: margem explícita de política (não medição) —
+    // 1 quadro nativo extra para a coexistência transitória do vetor
+    // antigo com o novo durante transferências/redimensionamentos.
+    let transient_peak = native.checked_mul(TRANSIENT_PEAK_NATIVE_FRAMES)?;
+    let ram_peak = ram.checked_add(transient_peak)?;
     let vram = frame_pool.checked_add(staging)?;
     Some(SessionCostEstimate {
         ram_bytes: ram,
+        ram_peak_bytes: ram_peak,
         vram_bytes: vram,
         frame_pool_bytes: frame_pool,
         staging_bytes: staging,
+        native_pixel_vector_bytes: native_pixel_vector,
+        transient_peak_bytes: transient_peak,
         processed_buffers_bytes: processed,
         preview_bytes: preview,
     })
@@ -646,7 +784,8 @@ pub fn estimate_session_cost(
 /// - VRAM sobre as DIMENSÕES NATIVAS: frame pool (2 buffers nativos) +
 ///   staging (1 quadro nativo).
 /// - RAM sobre as dimensões PROCESSADAS (`max_width`/`max_height`) +
-///   prévia.
+///   prévia + VETOR DE PIXELS NATIVOS na CPU (Fase 08.5, item 8), com
+///   pico transitório incluído na validação contra o orçamento.
 /// - Matemática com checagem de overflow: `None` em overflow (o
 ///   comando IPC devolve erro) — nunca saturação silenciosa.
 /// - O teto global (`MAX_CAPTURE_BYTES`) NÃO é aplicado aqui — a
@@ -673,17 +812,21 @@ pub fn estimate_session_cost_for_dimensions(
 }
 
 /// Verifica um custo estimado contra o orçamento concedido (Fase 08.3,
-/// item 10).
+/// item 10; Fase 08.5, item 8).
 ///
 /// Retorna `Ok(())` quando o custo cabe no orçamento; `Err(mensagem)`
 /// quando excede um limite CONCEDIDO conhecido. Um recurso com concessão
 /// desconhecida (`None`) NÃO é validado — e nunca é tratado como zero.
+///
+/// Fase 08.5 (item 8): a RAM é comparada pelo PICO (`ram_peak_bytes`),
+/// não pelo custo em regime — uma sessão cujo pico transitório exceda
+/// o orçamento é recusada mesmo que o custo em regime caiba nele.
 pub fn check_budget(cost: &SessionCostEstimate, budget: &ResourceBudget) -> Result<(), String> {
     if let Some(limit) = budget.ram_bytes {
-        if cost.ram_bytes > limit {
+        if cost.ram_peak_bytes > limit {
             return Err(format!(
-                "RAM estimada ({}) excede o orçamento concedido ({}).",
-                cost.ram_bytes, limit
+                "RAM estimada de pico ({}) excede o orçamento concedido ({}).",
+                cost.ram_peak_bytes, limit
             ));
         }
     }
@@ -1086,14 +1229,20 @@ mod tests {
 
     #[test]
     fn session_cost_splits_ram_and_vram() {
-        // Fase 08.3 (item 10): 800×600, Balanced (3 buffers de 640×480).
-        // RAM = 3 × 640×480×4 + prévia 640×360×4.
+        // Fase 08.3 (item 10) + Fase 08.5 (item 8): 800×600, Balanced
+        // (3 buffers de 640×480).
+        // RAM = 3 × 640×480×4 + prévia 640×360×4 + vetor de pixels
+        // nativos na CPU (800×600×4) = 6.528.000.
+        // Pico de RAM = RAM + 1 quadro nativo (margem transitória).
         // VRAM = frame pool (2 × 800×600×4) + staging (800×600×4).
         let effective = CaptureConfig::default();
         let cost = estimate_session_cost(800, 600, &effective).expect("custo");
         assert_eq!(cost.processed_buffers_bytes, 3 * 640 * 480 * 4);
         assert_eq!(cost.preview_bytes, 640 * 360 * 4);
-        assert_eq!(cost.ram_bytes, 3 * 640 * 480 * 4 + 640 * 360 * 4);
+        assert_eq!(cost.native_pixel_vector_bytes, 800 * 600 * 4);
+        assert_eq!(cost.ram_bytes, 3 * 640 * 480 * 4 + 640 * 360 * 4 + 800 * 600 * 4);
+        assert_eq!(cost.transient_peak_bytes, 800 * 600 * 4);
+        assert_eq!(cost.ram_peak_bytes, cost.ram_bytes + 800 * 600 * 4);
         assert_eq!(cost.frame_pool_bytes, 2 * 800 * 600 * 4);
         assert_eq!(cost.staging_bytes, 800 * 600 * 4);
         assert_eq!(cost.vram_bytes, 3 * 800 * 600 * 4);
@@ -1112,14 +1261,19 @@ mod tests {
         // Fase 08.3 (item 10): VRAM desconhecida (None) NÃO é zero — a
         // admissão não é bloqueada por falta de medição; só o teto
         // global e os limites conhecidos valem.
+        // Fase 08.5 (item 8): a comparação de RAM usa o PICO — o
+        // orçamento precisa cobrir `ram_peak_bytes`, não só `ram_bytes`.
         let effective = CaptureConfig::default();
         let cost = estimate_session_cost(800, 600, &effective).expect("custo");
         // Sem concessão conhecida: passa.
         assert!(check_budget(&cost, &ResourceBudget::unknown()).is_ok());
-        // Só RAM concedida (VRAM desconhecida): a RAM decide.
-        let ram_only = ResourceBudget { ram_bytes: Some(cost.ram_bytes), vram_bytes: None, ..Default::default() };
+        // Só RAM concedida (VRAM desconhecida): a RAM decide — pelo pico.
+        let ram_only = ResourceBudget { ram_bytes: Some(cost.ram_peak_bytes), vram_bytes: None, ..Default::default() };
         assert!(check_budget(&cost, &ram_only).is_ok());
-        let ram_short = ResourceBudget { ram_bytes: Some(cost.ram_bytes - 1), vram_bytes: None, ..Default::default() };
+        // Orçamento que cobre o custo em regime mas NÃO o pico: recusado.
+        let ram_steady_only = ResourceBudget { ram_bytes: Some(cost.ram_bytes), vram_bytes: None, ..Default::default() };
+        assert!(check_budget(&cost, &ram_steady_only).is_err());
+        let ram_short = ResourceBudget { ram_bytes: Some(cost.ram_peak_bytes - 1), vram_bytes: None, ..Default::default() };
         assert!(check_budget(&cost, &ram_short).is_err());
         // VRAM concedida abaixo do custo: rejeitada (zero concedido
         // também rejeita — zero É um limite, diferente de desconhecido).
@@ -1130,18 +1284,42 @@ mod tests {
     }
 
     #[test]
+    fn session_cost_matches_pdf_example() {
+        // Fase 08.5 (item 8): exemplo do PDF — nativa 1920×1080,
+        // processada 640×360, 3 buffers.
+        // VRAM = frame pool (2 × 1920×1080×4) + staging (1920×1080×4)
+        //      = 24.883.200 bytes (15,82 + 7,91 MiB).
+        // RAM = processados (3 × 640×360×4 = 2.764.800) + prévia
+        //      (921.600) + vetor de pixels nativos (8.294.400)
+        //      = 11.980.800 bytes (11,43 MiB).
+        // Total (RAM + VRAM) = 36.864.000 bytes (35,16 MiB).
+        // Pico de RAM = RAM + 1 quadro nativo (8.294.400).
+        let cost = estimate_session_cost_for_dimensions(1920, 1080, 640, 360, 3).expect("custo");
+        assert_eq!(cost.vram_bytes, 3 * 1920 * 1080 * 4);
+        assert_eq!(cost.frame_pool_bytes, 2 * 1920 * 1080 * 4);
+        assert_eq!(cost.staging_bytes, 1920 * 1080 * 4);
+        assert_eq!(cost.native_pixel_vector_bytes, 1920 * 1080 * 4);
+        assert_eq!(cost.ram_bytes, 3 * 640 * 360 * 4 + 640 * 360 * 4 + 1920 * 1080 * 4);
+        assert_eq!(cost.ram_bytes, 11_980_800);
+        assert_eq!(cost.ram_peak_bytes, 11_980_800 + 1920 * 1080 * 4);
+        assert_eq!(cost.processed_buffers_bytes, 3 * 640 * 360 * 4);
+        assert_eq!(cost.total_bytes(), 36_864_000);
+    }
+
+    #[test]
     fn session_cost_for_dimensions_uses_native_vram() {
         // Fase 08.4 (item 7.1): exemplo do PDF — janela nativa
         // 1920×1080, saída processada 640×360, 3 buffers.
         // VRAM = frame pool (2 × 1920×1080×4) + staging (1920×1080×4)
         //      = 3 × 8.294.400 = 24.883.200 bytes (sobre as dimensões
         //      NATIVAS, não as processadas).
-        // RAM = 3 × 640×360×4 + prévia 640×360×4 = 3.686.400.
+        // RAM = 3 × 640×360×4 + prévia 640×360×4 + vetor de pixels
+        // nativos 1920×1080×4 = 11.980.800 (Fase 08.5, item 8).
         let cost = estimate_session_cost_for_dimensions(1920, 1080, 640, 360, 3).expect("custo");
         assert_eq!(cost.vram_bytes, 3 * 1920 * 1080 * 4);
         assert_eq!(cost.frame_pool_bytes, 2 * 1920 * 1080 * 4);
         assert_eq!(cost.staging_bytes, 1920 * 1080 * 4);
-        assert_eq!(cost.ram_bytes, 3 * 640 * 360 * 4 + 640 * 360 * 4);
+        assert_eq!(cost.ram_bytes, 3 * 640 * 360 * 4 + 640 * 360 * 4 + 1920 * 1080 * 4);
         assert_eq!(cost.processed_buffers_bytes, 3 * 640 * 360 * 4);
         // Dimensões zero ou overflow → None (erro no comando IPC, nunca
         // saturação silenciosa).

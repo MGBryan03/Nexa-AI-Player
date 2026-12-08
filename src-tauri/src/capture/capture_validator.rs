@@ -157,7 +157,32 @@ pub fn revalidate_source(manager: &WindowManager, authorization: &AuthorizedSour
         Ok(None) => return SourceCheck::Revoked,
         Err(_) => return SourceCheck::Unavailable,
     };
-    if !snapshot_matches(authorization, &snapshot) {
+    check_snapshot(authorization, &snapshot)
+}
+
+/// Revalida a origem com consulta NATIVA FRESCA (Fase 08.5, item 9):
+/// o Window Manager relê a janela selecionada no Windows
+/// (`revalidate_selected_native` — `read_window` por HWND + atualização
+/// do inventário) ANTES de comparar com a autorização armazenada. O
+/// snapshot interno pode estar defasado — janela encerrada ou processo
+/// recriado depois da última descoberta, sem que o inventário saiba —
+/// e só a releitura nativa detecta isso antes de criar a sessão
+/// gráfica. Identidade nativa alterada → `IdentityChanged` (captura
+/// rejeitada); janela encerrada → `Lost`; sem seleção → `Revoked`.
+pub fn revalidate_source_native(manager: &WindowManager, authorization: &AuthorizedSource) -> SourceCheck {
+    let snapshot = match manager.revalidate_selected_native() {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => return SourceCheck::Revoked,
+        Err(_) => return SourceCheck::Unavailable,
+    };
+    check_snapshot(authorization, &snapshot)
+}
+
+/// Compara uma autorização com um snapshot atual (nativo ou interno) e
+/// classifica o resultado (Fase 08.3, item 8): identidade completa +
+/// geração da seleção + estado.
+fn check_snapshot(authorization: &AuthorizedSource, snapshot: &AuthorizedSourceSnapshot) -> SourceCheck {
+    if !snapshot_matches(authorization, snapshot) {
         // Seleção substituída ou refeita, ou identidade alterada: a
         // sessão anterior é encerrada, nunca migrada nem reautorizada.
         return SourceCheck::IdentityChanged;
@@ -343,5 +368,48 @@ mod tests {
         let auth_b = validate_source(&mgr, &ids[1]).expect("autorização B");
         assert!(snapshot_matches(&auth_b, &snap_b));
         assert!(matches!(revalidate_source(&mgr, &auth_b), SourceCheck::Ok { .. }));
+    }
+
+    #[test]
+    fn native_revalidation_detects_window_closed_after_selection() {
+        // Fase 08.5 (item 9): a janela some no Windows depois da
+        // seleção, sem nova descoberta — o snapshot interno ainda a
+        // conhece, mas a releitura nativa detecta o encerramento antes
+        // de criar a sessão gráfica.
+        let provider = Arc::new(MockWindowProvider::new(vec![RawWindow::test_window(100, 111, "App")]));
+        let mgr = Arc::new(WindowManager::with_providers(
+            provider.clone(),
+            Box::new(MockMonitorProvider::dual_different_dpi()),
+            Box::new(NoopHook),
+        ));
+        let id = listed_ids(&mgr).into_iter().next().unwrap();
+        mgr.select(&id).expect("select");
+        let auth = validate_source(&mgr, &id).expect("autorização");
+        assert!(matches!(revalidate_source(&mgr, &auth), SourceCheck::Ok { .. }));
+        provider.set_windows(vec![]);
+        // Sem descoberta, o snapshot interno ainda conhece a janela...
+        assert!(matches!(revalidate_source(&mgr, &auth), SourceCheck::Ok { .. }));
+        // ...mas a revalidação nativa detecta o encerramento.
+        assert_eq!(revalidate_source_native(&mgr, &auth), SourceCheck::Revoked);
+    }
+
+    #[test]
+    fn native_revalidation_detects_recreated_process() {
+        // Fase 08.5 (item 9): processo recriado com o mesmo HWND (PID
+        // diferente, outro horário de criação) depois da seleção — a
+        // releitura nativa detecta a identidade alterada.
+        let provider = Arc::new(MockWindowProvider::new(vec![RawWindow::test_window(100, 111, "App")]));
+        let mgr = Arc::new(WindowManager::with_providers(
+            provider.clone(),
+            Box::new(MockMonitorProvider::dual_different_dpi()),
+            Box::new(NoopHook),
+        ));
+        let id = listed_ids(&mgr).into_iter().next().unwrap();
+        mgr.select(&id).expect("select");
+        let auth = validate_source(&mgr, &id).expect("autorização");
+        let mut recreated = RawWindow::test_window(100, 222, "App");
+        recreated.process_start_time = 2_000_000;
+        provider.set_windows(vec![recreated]);
+        assert_eq!(revalidate_source_native(&mgr, &auth), SourceCheck::Revoked);
     }
 }

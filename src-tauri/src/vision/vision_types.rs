@@ -131,6 +131,10 @@ pub struct SceneMetrics {
 pub struct VisionFrameResult {
     pub vision_session_id: String,
     pub capture_session_id: String,
+    /// Geração PROCESSADA do quadro que originou o resultado
+    /// (Fase 08.5, item 9): resolução de saída vigente na obtenção do
+    /// quadro. Uma mudança só na resolução de saída invalida
+    /// resultados pendentes, sem exigir recriação do frame pool.
     pub capture_generation: u64,
     pub frame_sequence: u64,
     pub source_width: u32,

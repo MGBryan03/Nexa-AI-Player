@@ -1,8 +1,8 @@
-# Nexa AI Player · v0.8.4 (Fase 08 — Motor de captura visual em tempo real)
+# Nexa AI Player · v0.8.5 (Fase 08 — Motor de captura visual em tempo real)
 
 Aplicação desktop nativa (**Tauri 2 + Rust + React 19**) integrada ao backend local de processamento (**Python 3.11 + FastAPI + Uvicorn**) exclusivamente via loopback IPv4 (`127.0.0.1:8765`).
 
-## Arquitetura de Comunicação & Segurança (v0.8.4)
+## Arquitetura de Comunicação & Segurança (v0.8.5)
 
 - **Supervisor único de processo**: O runtime nativo **Rust** é o único responsável por iniciar, monitorar e encerrar o processo filho Python (`backend/run.py`), garantindo desligamento gracioso sem processos órfãos.
 - **Autenticação efêmera por instância**: A cada inicialização, o Rust gera um `NEXA_SESSION_TOKEN` criptograficamente aleatório (32 bytes / 64 hex) injetado apenas via variável de ambiente ao processo filho, exigido via cabeçalho `X-Nexa-Token` em todas as rotas HTTP protegidas e no handshake WebSocket.

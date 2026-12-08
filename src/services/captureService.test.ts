@@ -66,7 +66,7 @@ function buildPreviewResponse(
 }
 
 const statusPayload = {
-  contract_version: "0.8.4",
+  contract_version: "0.8.5",
   state: "CAPTURING",
   session: {
     session_id: "cap-1",
@@ -243,12 +243,14 @@ describe("captureService — IPC tipado da Fase 08", () => {
   it("invoca capture_set_resource_budget com a concessão em bytes (Fase 08.3, item 10)", async () => {
     native();
     invoke.mockResolvedValueOnce(statusPayload);
-    const status = await captureService.setResourceBudget(50 * 1024 * 1024, 12 * 1024 * 1024);
+    const result = await captureService.setResourceBudget(50 * 1024 * 1024, 12 * 1024 * 1024);
     expect(invoke).toHaveBeenCalledWith("capture_set_resource_budget", {
       ram_bytes: 52428800,
       vram_bytes: 12582912,
     });
-    expect(status.state).toBe("CAPTURING");
+    // Formato legado (CaptureStatus direto) → aplicado, com o status.
+    expect(result.outcome).toBe("applied");
+    expect(result.status?.state).toBe("CAPTURING");
 
     // Concessão desconhecida: null (nunca zero) é repassado como None.
     invoke.mockResolvedValueOnce(statusPayload);
@@ -257,6 +259,52 @@ describe("captureService — IPC tipado da Fase 08", () => {
       ram_bytes: null,
       vram_bytes: null,
     });
+  });
+
+  it("setResourceBudget interpreta o resultado explícito do Rust (Fase 08.5, item 6)", async () => {
+    native();
+    // Formato real do comando Tauri na v0.8.4: Ack { ok: true } → aplicado.
+    invoke.mockResolvedValueOnce({ ok: true });
+    const ack = await captureService.setResourceBudget(1024, 1024);
+    expect(ack).toEqual({ outcome: "applied", status: null, reason: null });
+
+    // null (NativeResult<()>) → aplicado.
+    invoke.mockResolvedValueOnce(null);
+    await expect(captureService.setResourceBudget(1024, 1024)).resolves.toMatchObject({
+      outcome: "applied",
+    });
+
+    // Formato novo da v0.8.5: outcome explícito + motivo.
+    invoke.mockResolvedValueOnce({
+      outcome: "discarded",
+      status: null,
+      reason: "revisão obsoleta",
+    });
+    const discarded = await captureService.setResourceBudget(1024, 1024);
+    expect(discarded.outcome).toBe("discarded");
+    expect(discarded.reason).toBe("revisão obsoleta");
+
+    invoke.mockResolvedValueOnce({ result: "rejected", reason: "sessão divergente" });
+    await expect(captureService.setResourceBudget(1024, 1024)).resolves.toMatchObject({
+      outcome: "rejected",
+      reason: "sessão divergente",
+    });
+
+    // String nua também é aceita.
+    invoke.mockResolvedValueOnce("discarded");
+    await expect(captureService.setResourceBudget(1024, 1024)).resolves.toMatchObject({
+      outcome: "discarded",
+    });
+
+    // Formato novo com status junto: o outcome vale e o status é validado.
+    invoke.mockResolvedValueOnce({ outcome: "applied", status: statusPayload });
+    const withStatus = await captureService.setResourceBudget(1024, 1024);
+    expect(withStatus.outcome).toBe("applied");
+    expect(withStatus.status?.state).toBe("CAPTURING");
+
+    // Fora de todos os formatos: erro de contrato, nunca presumido como aplicado.
+    invoke.mockResolvedValueOnce({ foo: 1 });
+    await expect(captureService.setResourceBudget(1024, 1024)).rejects.toThrow(/Resposta inválida/);
   });
 
   it("rejeita configuração inválida antes de invocar o Rust", async () => {
@@ -328,12 +376,14 @@ describe("captureService — Fase 08.4 (itens 7, 7.2, 13)", () => {
   it("setResourceBudget envia a identidade da concessão com chaves snake_case exatas", async () => {
     native();
     invoke.mockResolvedValueOnce(statusPayload);
-    await captureService.setResourceBudget(50 * 1024 * 1024, 8 * 1024 * 1024, {
+    const applied = await captureService.setResourceBudget(50 * 1024 * 1024, 8 * 1024 * 1024, {
       session_id: "cap-1",
       session_generation: 2,
       budget_revision: 7,
       backend_session_id: "backend-inst-1",
+      admission_id: "adm-1",
     });
+    expect(applied.outcome).toBe("applied");
     expect(invoke).toHaveBeenCalledWith("capture_set_resource_budget", {
       ram_bytes: 52428800,
       vram_bytes: 8388608,
@@ -341,6 +391,7 @@ describe("captureService — Fase 08.4 (itens 7, 7.2, 13)", () => {
       session_generation: 2,
       budget_revision: 7,
       backend_session_id: "backend-inst-1",
+      admission_id: "adm-1",
     });
 
     // Identidade parcial: só as chaves definidas são enviadas (a concessão

@@ -39,18 +39,18 @@
 
 use super::capture_engine::{CaptureProvider, CaptureSessionHandle, CaptureSessionRequest, RawCaptureFrame};
 use super::capture_errors::{CaptureError, CaptureErrorKind, CaptureResult};
-use super::capture_session::CaptureSession;
+use super::capture_session::{new_admission_id, CaptureSession};
 use super::capture_statistics::{CaptureStatisticsEngine, PresentedConfirmation};
 use super::capture_types::{
     check_budget, downscale_area_average, estimate_session_bytes, estimate_session_cost, format_rfc3339,
-    frame_buffer_bytes, scale_to_limit, CaptureCapabilities, CaptureConfig, CaptureDiagnostics,
+    frame_buffer_bytes, scale_to_limit, AdmissionInfo, CaptureCapabilities, CaptureConfig, CaptureDiagnostics,
     CaptureEventKind, CaptureEventPayload, CaptureSessionInfo, CaptureState, CaptureStatistics,
-    CaptureStatus, CaptureTransition, FrameAvailability, PixelFormat, PreviewFrame, ResourceBudget,
-    ResourcePressure, SessionCostEstimate, SuspensionReason, TelemetryAvailability, MAX_EVENT_HISTORY,
-    MAX_RECENT_ERRORS,
+    CaptureStatus, CaptureTransition, FrameAvailability, GrantOutcome, GrantOutcomeKind, PixelFormat,
+    PreviewFrame, ResourceBudget, ResourcePressure, SessionCostEstimate, SuspensionReason,
+    TelemetryAvailability, MAX_EVENT_HISTORY, MAX_RECENT_ERRORS,
 };
 use super::capture_validator::{
-    revalidate_source, snapshot_matches, validate_source, AuthorizedSource, SourceCheck,
+    revalidate_source, revalidate_source_native, snapshot_matches, validate_source, AuthorizedSource, SourceCheck,
 };
 use super::capture_wgc::WgcCaptureProvider;
 use super::frame_buffer::{FrameBuffer, PushOutcome};
@@ -58,7 +58,7 @@ use super::frame_scheduler::{resolve_effective_config, EffectiveConfigDecision, 
 use super::frame_transport::FrameTransport;
 use crate::windows::window_types::WindowTrackingState;
 use crate::windows::WindowManager;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
@@ -158,7 +158,7 @@ pub enum ShutdownState {
 }
 
 /// Confirmação de prévia apresentada no canvas (Fase 08.3, item 13;
-/// Fase 08.4, item 13).
+/// Fase 08.4, item 13; Fase 08.5, item 9).
 ///
 /// A identificação completa (sessão, gerações, sequência) é OBRIGATÓRIA
 /// no caminho de produção: os três campos de identidade NÃO são mais
@@ -168,6 +168,10 @@ pub enum ShutdownState {
 /// confirmação parcial, portanto, não existe mais neste tipo: qualquer
 /// divergência de identidade descarta a confirmação silenciosamente
 /// (`Ok`, sem contar).
+///
+/// Fase 08.5 (item 9): `config_generation` aqui é a geração
+/// PROCESSADA (a da prévia servida, que é um quadro processado) — não
+/// a geração nativa do frame pool, validada no quadro bruto.
 ///
 /// A contagem mede o DESENHO confirmado no canvas pelo frontend — NÃO a
 /// apresentação física efetiva pelo compositor do Windows, que o sistema
@@ -190,6 +194,37 @@ enum GrantDecision {
     Apply,
     /// A concessão deve ser descartada (o motivo vai para o diagnóstico).
     Discard(String),
+}
+
+/// Classificação de uma concessão quanto à instância do backend
+/// (Fase 08.5, item 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendInstance {
+    /// Mesma instância da última concessão aplicada — a ordenação por
+    /// revisão continua valendo.
+    Current,
+    /// Instância nunca vista — backend reiniciado; a ordenação por
+    /// revisão reinicia e a concessão é validada.
+    New,
+    /// Instância JÁ VISTA antes, mas não é a atual — concessão atrasada
+    /// do backend anterior; descartada.
+    Stale,
+}
+
+/// Classifica a instância do backend de uma concessão (Fase 08.5,
+/// item 6): `current` é a instância da última concessão aplicada no
+/// escopo (sessão ativa ou tentativa de admissão) e `seen` são as
+/// instâncias já vistas. Sem instância registrada, qualquer id é novo.
+fn classify_backend_instance(
+    current: &Option<String>,
+    seen: &HashSet<String>,
+    backend: &str,
+) -> BackendInstance {
+    match current.as_deref() {
+        Some(current) if current == backend => BackendInstance::Current,
+        _ if seen.contains(backend) => BackendInstance::Stale,
+        _ => BackendInstance::New,
+    }
 }
 
 /// Diagnóstico de encerramento sem bloqueio (Fase 08.4, item 11).
@@ -243,6 +278,31 @@ enum Admission {
     Rejected(String),
 }
 
+/// Tentativa única de admissão pré-sessão (Fase 08.5, item 7).
+///
+/// A negociação acontece ANTES de existir sessão: a solicitação
+/// autorizada cria a tentativa (Admission ID), a concessão negociada é
+/// vinculada a ela (`budget`) e, criada a sessão, a reserva é
+/// transferida para a sessão — ou, cancelado o início, a reserva é
+/// invalidada (`cancel_admission`). Só existe UMA tentativa pendente por
+/// vez: uma nova tentativa substitui a anterior (registrado no
+/// diagnóstico), nunca coexistem duas reservas pré-sessão.
+struct PendingAdmission {
+    admission_id: String,
+    window_id: String,
+    /// Configuração SOLICITADA da tentativa — dado de entrada da
+    /// política central, preservado como solicitado (nunca sobrescrito
+    /// pela configuração efetiva degradada). `Some` quando a tentativa
+    /// foi criada por `request_admission`; `None` quando a tentativa
+    /// foi criada implicitamente por uma concessão externa (o frontend
+    /// conduz a negociação e envia a configuração solicitada no
+    /// `start` — nesse caso o `start` usa a sua própria).
+    requested: Option<CaptureConfig>,
+    /// Concessão vinculada à tentativa (`None` = tentativa registrada,
+    /// negociação ainda sem concessão).
+    budget: Option<ResourceBudget>,
+}
+
 /// Sessão ativa com seus subsistemas.
 struct ActiveSession {
     session: CaptureSession,
@@ -260,7 +320,23 @@ struct ActiveSession {
     /// reconfiguração bem-sucedida. Quadros com geração diferente são
     /// descartados — a revisão global do inventário não substitui esta
     /// geração específica da configuração gráfica.
+    ///
+    /// Fase 08.5 (item 9): esta é a geração NATIVA — dimensões do
+    /// frame pool e superfícies gráficas. A geração do pipeline de
+    /// processamento vive em `processed_generation`: uma mudança só na
+    /// resolução de saída invalida os quadros processados anteriores
+    /// SEM recriar o frame pool.
     config_generation: u64,
+    /// Geração do pipeline de processamento (Fase 08.5, item 9):
+    /// resolução de saída e compatibilidade dos quadros entregues.
+    /// Começa igual à geração nativa e incrementa a cada mudança REAL
+    /// da configuração efetiva (`apply_effective_config`) e a cada
+    /// recriação do frame pool (`reconfigure_to`, que também invalida
+    /// os quadros processados). Consumidores validam ESTA geração
+    /// antes de publicar resultados processados (prévia e
+    /// `latest_processed_frame_for_consumer`); o provedor valida a
+    /// geração NATIVA em cada quadro bruto (`validate_frame`).
+    processed_generation: u64,
     /// Próxima tentativa de reconfiguração após falha (backoff, item 9).
     next_reconfigure_retry: Option<Instant>,
     last_stats_emit: Option<Instant>,
@@ -323,6 +399,25 @@ struct CaptureInner {
     /// esta são obsoletas e descartadas. Zerada a cada nova sessão —
     /// a revisão é ordenada POR SESSÃO, nunca entre sessões.
     last_budget_revision: u64,
+    /// Última instância do backend (sessão do backend) cuja concessão
+    /// foi aplicada (Fase 08.5, item 6): a ordenação por revisão é
+    /// DENTRO da instância — quando a instância muda, a ordenação
+    /// reinicia (`last_budget_revision` zera) e a concessão da nova
+    /// instância é validada, nunca descartada só por ter revisão menor
+    /// que a da instância anterior. `None` = nenhuma concessão com
+    /// instância identificada aplicada ainda.
+    last_backend_session_id: Option<String>,
+    /// Instâncias do backend JÁ VISTAS (Fase 08.5, item 6): uma
+    /// concessão de instância vista antes, mas que NÃO é a atual, é uma
+    /// resposta ATRASADA do backend anterior — descartada, nunca
+    /// tratada como "nova instância" (o que reiniciaria a ordenação a
+    /// cada resposta atrasada e aceitaria concessões obsoletas).
+    seen_backend_session_ids: HashSet<String>,
+    /// Tentativa única de admissão pré-sessão pendente (Fase 08.5,
+    /// item 7): negociação antes de `start`, com a concessão vinculada
+    /// à tentativa. Transferida para a sessão no `start` ou invalidada
+    /// por `cancel_admission` — nunca reutilizada por outra tentativa.
+    pending_admission: Option<PendingAdmission>,
     /// Reserva da sessão ativa (Fase 08.3, item 10; Fase 08.4,
     /// item 7.2): custo estimado admitido — atualizado SEMPRE que a
     /// configuração efetiva ou as dimensões nativas mudam (não só na
@@ -460,6 +555,9 @@ impl CaptureManager {
                 telemetry: TelemetryAvailability::Unknown,
                 granted_budget: ResourceBudget::unknown(),
                 last_budget_revision: 0,
+                last_backend_session_id: None,
+                seen_backend_session_ids: HashSet::new(),
+                pending_admission: None,
                 active_reservation: None,
                 transitions: VecDeque::new(),
                 recent_errors: VecDeque::new(),
@@ -598,6 +696,31 @@ impl CaptureManager {
     /// - `OverBudget`: aplica a configuração reduzida (para operar
     ///   dentro do orçamento enquanto suspensa) e adiciona o motivo
     ///   `BudgetExceeded`.
+    ///
+    /// Política de recursos na SUSPENSÃO por orçamento insuficiente
+    /// (Fase 08.5, item 8): mudar o estado para SUSPENDED, por si só,
+    /// NÃO libera memória — a liberação é explícita e seletiva:
+    /// - LIBERADOS na suspensão: os buffers processados excedentes
+    ///   (`FrameBuffer::resize` + `clear` em `apply_effective_config`)
+    ///   e a prévia publicada (`FrameTransport::clear`) — quadros de
+    ///   outra resolução processada nunca são reutilizados, e a RAM
+    ///   processada volta ao teto da configuração reduzida.
+    /// - MANTIDOS na suspensão: o handle da sessão gráfica — frame pool
+    ///   (2 superfícies nativas) + textura de staging (1 quadro
+    ///   nativo) — mantidos para a retomada ser imediata, sem recriar
+    ///   a sessão WGC. A reserva (`active_reservation`) continua
+    ///   registrada com o custo dessas superfícies.
+    /// - CONSEQUÊNCIA: quando o orçamento cai ABAIXO do custo das
+    ///   superfícies nativas JÁ alocadas (VRAM do frame pool + staging,
+    ///   que não depende da resolução processada), a suspensão NÃO
+    ///   libera essa VRAM — a sessão só libera as superfícies nativas
+    ///   no ENCERRAMENTO (`finish_session` / `stop`, que para o
+    ///   provedor). Uma sessão suspensa por VRAM insuficiente só retoma
+    ///   quando o orçamento voltar a cobrir as superfícies nativas ou
+    ///   a janela encolher; enquanto suspensa, ela NÃO é encerrada
+    ///   automaticamente — o encerramento é decisão explícita (o
+    ///   usuário pode retomar sem recriar a sessão quando o orçamento
+    ///   se recuperar).
     fn apply_budget_decision(active: &mut ActiveSession, decision: EffectiveConfigDecision) {
         match decision {
             EffectiveConfigDecision::Authorized(config) => {
@@ -612,24 +735,45 @@ impl CaptureManager {
     }
 
     /// Valida a identidade de uma concessão de orçamento contra a sessão
-    /// ativa (Fase 08.4, item 7.2). Sem sessão ativa, a concessão fica
-    /// armazenada e é validada no `start()` contra a sessão nova.
-    fn check_grant_identity(&self, inner: &CaptureInner, budget: &ResourceBudget) -> GrantDecision {
-        let Some(active) = inner.active.as_ref() else {
+    /// ativa (Fase 08.4, item 7.2; Fase 08.5, item 6). Sem sessão ativa,
+    /// a concessão fica armazenada e é validada no `start()` contra a
+    /// sessão nova.
+    ///
+    /// Fase 08.5 (item 6): `backend_session_id` PARTICIPA da validação.
+    /// A revisão é ordenada DENTRO da instância do backend: quando a
+    /// instância muda (backend reiniciado — a sequência de revisões
+    /// recomeça), a nova instância é validada, a ordenação reinicia
+    /// (`last_budget_revision` zera) e a concessão é aplicada — nunca
+    /// descartada só por ter revisão menor que a da instância anterior.
+    /// Sem `backend_session_id` na concessão, a troca de instância NÃO
+    /// pode ser provada e a ordenação por revisão continua valendo
+    /// (comportamento conservador: revisão menor ou igual é obsoleta).
+    /// Recebe `&mut inner` porque a troca de instância reinicia a
+    /// ordenação — efeito aplicado aqui, antes de qualquer aplicação.
+    fn check_grant_identity(&self, inner: &mut CaptureInner, budget: &ResourceBudget) -> GrantDecision {
+        // Identidade da sessão ativa copiada antes de qualquer mutação
+        // (a troca de instância do backend reinicia a ordenação abaixo).
+        let Some((active_session_id, active_generation, stored_session_id)) =
+            inner.active.as_ref().map(|active| {
+                (
+                    active.session.session_id.clone(),
+                    active.session.generation,
+                    inner.granted_budget.session_id.clone(),
+                )
+            })
+        else {
             return GrantDecision::Apply;
         };
         if let Some(session_id) = &budget.session_id {
-            if session_id != &active.session.session_id {
+            if session_id != &active_session_id {
                 return GrantDecision::Discard(format!(
-                    "concessão da sessão {session_id} (sessão ativa: {}).",
-                    active.session.session_id
+                    "concessão da sessão {session_id} (sessão ativa: {active_session_id})."
                 ));
             }
             if let Some(generation) = budget.session_generation {
-                if generation != active.session.generation {
+                if generation != active_generation {
                     return GrantDecision::Discard(format!(
-                        "concessão da geração {generation} (geração ativa: {}).",
-                        active.session.generation
+                        "concessão da geração {generation} (geração ativa: {active_generation})."
                     ));
                 }
             }
@@ -639,30 +783,68 @@ impl CaptureManager {
             // sessão — uma concessão sem identidade nunca sobrescreve
             // uma concessão identificada (pode ser uma resposta antiga
             // de outra sessão).
-            if let Some(stored) = &inner.granted_budget.session_id {
-                if stored == &active.session.session_id {
+            if let Some(stored) = &stored_session_id {
+                if stored == &active_session_id {
                     return GrantDecision::Discard(
                         "concessão sem identidade não substitui a concessão identificada da sessão ativa.".to_string(),
                     );
                 }
             }
         }
-        if let Some(revision) = budget.budget_revision {
-            if revision <= inner.last_budget_revision {
-                return GrantDecision::Discard(format!(
-                    "revisão {revision} obsoleta (última revisão aplicada: {}).",
-                    inner.last_budget_revision
-                ));
+        // Fase 08.5 (item 6): troca de instância do backend — valida a
+        // nova instância e reinicia a ordenação por revisão. A concessão
+        // que anuncia a troca estabelece a nova ordenação: a comparação
+        // por revisão NÃO vale para ela (a revisão 1 da instância nova
+        // não é obsoleta só porque a instância anterior chegou a 25).
+        // Uma concessão de instância JÁ VISTA (resposta atrasada do
+        // backend anterior) é descartada, nunca tratada como nova.
+        let mut backend_changed = false;
+        if let Some(backend) = &budget.backend_session_id {
+            match classify_backend_instance(
+                &inner.last_backend_session_id,
+                &inner.seen_backend_session_ids,
+                backend,
+            ) {
+                BackendInstance::Current => {}
+                BackendInstance::Stale => {
+                    return GrantDecision::Discard(format!(
+                        "concessão da instância anterior do backend ({backend}) — concessão atrasada descartada."
+                    ));
+                }
+                BackendInstance::New => {
+                    if let Some(previous) = inner.last_backend_session_id.replace(backend.clone()) {
+                        self.record_error(
+                            inner,
+                            format!(
+                                "backend reiniciado (instância {previous} → {backend}): ordenação de revisões reiniciada; a concessão da nova instância será validada."
+                            ),
+                        );
+                        inner.seen_backend_session_ids.insert(previous);
+                    }
+                    inner.seen_backend_session_ids.insert(backend.clone());
+                    inner.last_budget_revision = 0;
+                    backend_changed = true;
+                }
+            }
+        }
+        if !backend_changed {
+            if let Some(revision) = budget.budget_revision {
+                if revision <= inner.last_budget_revision {
+                    return GrantDecision::Discard(format!(
+                        "revisão {revision} obsoleta (última revisão aplicada: {}).",
+                        inner.last_budget_revision
+                    ));
+                }
             }
         }
         GrantDecision::Apply
     }
 
     /// Aplica uma configuração efetiva a uma sessão ativa (Fase 08.3,
-    /// item 5; Fase 08.4, itens 8 e 12): só toca no scheduler/buffer
-    /// quando a configuração REALMENTE mudou — `set_target_fps` reinicia
-    /// a fase do scheduler, e reiniciá-la a cada tick quebraria a taxa
-    /// de FPS.
+    /// item 5; Fase 08.4, itens 8 e 12; Fase 08.5, item 9): só toca no
+    /// scheduler/buffer quando a configuração REALMENTE mudou —
+    /// `set_target_fps` reinicia a fase do scheduler, e reiniciá-la a
+    /// cada tick quebraria a taxa de FPS.
     ///
     /// Fase 08.4 (item 8): além do teto de bytes, a CAPACIDADE efetiva
     /// do `FrameBuffer` (número de posições) também é atualizada —
@@ -673,16 +855,21 @@ impl CaptureManager {
     /// invalida os quadros anteriores — buffer e prévia publicada são
     /// descartados, mesmo com o frame pool nativo inalterado (buffers
     /// antigos, de outras dimensões processadas, nunca são reutilizados).
-    /// A geração de configuração (`config_generation`) NÃO é incrementada
-    /// aqui: ela acompanha a geração do frame pool, carimbada pelo
-    /// provedor em cada quadro — incrementá-la sem reconfigurar o pool
-    /// faria TODOS os quadros seguintes serem descartados como de
-    /// geração anterior.
+    ///
+    /// Fase 08.5 (item 9): a invalidação dos quadros processados agora
+    /// tem geração PRÓPRIA — `processed_generation` incrementa aqui,
+    /// SEM tocar na geração NATIVA (`config_generation`), que acompanha
+    /// o frame pool. Uma mudança só na resolução de saída invalida a
+    /// geração processada anterior (consumidores assíncronos que já
+    /// receberam cópia do quadro anterior validam a geração processada
+    /// antes de publicar e descartam o resultado) sem exigir recriação
+    /// do frame pool. A geração nativa só muda em `reconfigure_to`.
     fn apply_effective_config(active: &mut ActiveSession, effective: CaptureConfig) {
         if effective == active.session.config_effective {
             return;
         }
         active.session.config_effective = effective.clone();
+        active.processed_generation += 1;
         active.scheduler.set_target_fps(effective.target_fps);
         active.buffer.set_max_bytes(
             effective.max_buffers as u64 * frame_buffer_bytes(effective.max_width, effective.max_height),
@@ -742,6 +929,38 @@ impl CaptureManager {
             )));
         }
         Ok(())
+    }
+
+    /// Revalidação NATIVA da origem (Fase 08.5, item 9): consulta
+    /// FRESCA ao Windows via Window Manager (`revalidate_selected_native`
+    /// — releitura nativa por HWND + atualização do inventário) ANTES de
+    /// comparar com a autorização armazenada. O snapshot interno sozinho
+    /// não basta antes de criar a sessão gráfica: ele pode estar
+    /// defasado (janela encerrada ou processo recriado depois da última
+    /// descoberta, sem que o inventário saiba). Identidade nativa
+    /// alterada (HWND reutilizado, PID ou horário de criação do processo
+    /// divergente, janela encerrada) → captura REJEITADA, antes de
+    /// qualquer alocação gráfica. Usada em `start()`, imediatamente
+    /// antes da criação e da confirmação da sessão gráfica.
+    fn authorization_check_native(&self, source: &AuthorizedSource) -> CaptureResult<()> {
+        match revalidate_source_native(&self.window_manager, source) {
+            SourceCheck::Ok { .. } => Ok(()),
+            SourceCheck::Minimized => Err(CaptureError::invalid_source(
+                "janela minimizada na revalidação nativa: a captura está suspensa até a restauração.",
+            )),
+            SourceCheck::Unavailable => Err(CaptureError::invalid_source(
+                "janela indisponível na revalidação nativa: a superfície ou a geometria não pode ser capturada.",
+            )),
+            SourceCheck::Lost => Err(CaptureError::unauthorized(
+                "janela encerrada na revalidação nativa: selecione e autorize novamente.",
+            )),
+            SourceCheck::IdentityChanged => Err(CaptureError::unauthorized(
+                "identidade nativa alterada antes da criação da sessão gráfica — captura rejeitada.",
+            )),
+            SourceCheck::Revoked => Err(CaptureError::unauthorized(
+                "autorização revogada na revalidação nativa: nenhuma janela selecionada.",
+            )),
+        }
     }
 
     /// Revogação por mudança de seleção (Fase 08.3, item 8): mecanismo
@@ -1118,15 +1337,54 @@ impl CaptureManager {
     ///
     /// Exige `authorized: true` — a seleção de uma janela NUNCA inicia
     /// captura automaticamente. Uma única sessão ativa por vez.
+    ///
+    /// Fase 08.5 (item 7): o `start` simples consome a tentativa de
+    /// admissão pendente da mesma janela, quando existe (é o fluxo de
+    /// produção — o `capture_start` não carrega o Admission ID); para
+    /// vincular explicitamente a tentativa, use `start_with_admission`.
     pub fn start(
         &self,
         window_id: &str,
         config: Option<CaptureConfig>,
         authorized: bool,
     ) -> CaptureResult<CaptureSessionInfo> {
+        self.start_inner(window_id, config, authorized, None)
+    }
+
+    /// Inicia uma sessão a partir de uma tentativa de admissão
+    /// (Fase 08.5, item 7): a tentativa precisa existir, ser da mesma
+    /// janela e ainda estar pendente — a configuração SOLICITADA da
+    /// tentativa é usada (nunca a efetiva degradada de outra tentativa)
+    /// e a concessão vinculada à tentativa é transferida para a sessão
+    /// criada. A tentativa é consumida (sucesso ou falha do início).
+    pub fn start_with_admission(
+        &self,
+        admission_id: &str,
+        window_id: &str,
+        authorized: bool,
+    ) -> CaptureResult<CaptureSessionInfo> {
+        self.start_inner(window_id, None, authorized, Some(admission_id))
+    }
+
+    /// Registra uma tentativa única de admissão pré-sessão
+    /// (Fase 08.5, item 7): solicitação autorizada → Admission ID →
+    /// negociação de recursos (a concessão chega depois, via
+    /// `set_granted_budget` com o `admission_id`) → sessão criada
+    /// (`start`/`start_with_admission`, que transfere a reserva) ou
+    /// início cancelado (`cancel_admission`, que invalida a reserva).
+    /// Só existe UMA tentativa pendente por vez: uma nova tentativa
+    /// substitui a anterior (registrado no diagnóstico). O custo
+    /// devolvido é o da configuração SOLICITADA nas dimensões nativas
+    /// da origem — o dado de entrada da negociação.
+    pub fn request_admission(
+        &self,
+        window_id: &str,
+        config: Option<CaptureConfig>,
+        authorized: bool,
+    ) -> CaptureResult<AdmissionInfo> {
         if !authorized {
             return Err(CaptureError::unauthorized(
-                "a captura exige autorização explícita do usuário. Selecione uma janela na página Janelas e autorize a captura antes de iniciar.",
+                "a admissão exige autorização explícita do usuário. Selecione uma janela na página Janelas e autorize a captura antes de iniciar.",
             ));
         }
         if window_id.trim().is_empty() {
@@ -1137,9 +1395,149 @@ impl CaptureManager {
         // Validação da origem ANTES de travar o manager (o validador só
         // trava o Window Manager — sem dependência reversa).
         let source = validate_source(&self.window_manager, window_id)?;
+        let cost = estimate_session_cost(source.width, source.height, &requested).ok_or_else(|| {
+            CaptureError::new(
+                CaptureErrorKind::ResourceExhausted,
+                "custo estimado da captura com overflow — admissão recusada.",
+            )
+        })?;
+        if estimate_session_bytes(source.width, source.height, &requested).is_none() {
+            return Err(CaptureError::new(
+                CaptureErrorKind::ResourceExhausted,
+                format!(
+                    "custo estimado da captura ({}x{} + buffers) excede o orçamento de {} MiB.",
+                    source.width,
+                    source.height,
+                    super::capture_types::MAX_CAPTURE_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+        let admission_id = new_admission_id();
         let mut inner = self.inner.lock().map_err(|_| {
             CaptureError::initialization_failed("estado do Capture Manager indisponível.")
         })?;
+        if let Some(previous) = inner.pending_admission.replace(PendingAdmission {
+            admission_id: admission_id.clone(),
+            window_id: window_id.to_string(),
+            requested: Some(requested.clone()),
+            budget: None,
+        }) {
+            self.record_error(
+                &mut inner,
+                format!(
+                    "tentativa de admissão anterior ({}) substituída pela nova tentativa ({}).",
+                    previous.admission_id, admission_id
+                ),
+            );
+        }
+        Ok(AdmissionInfo {
+            admission_id,
+            window_id: window_id.to_string(),
+            requested,
+            ram_bytes: cost.ram_bytes,
+            vram_bytes: cost.vram_bytes,
+        })
+    }
+
+    /// Cancela uma tentativa de admissão pendente (Fase 08.5, item 7):
+    /// a reserva negociada para a tentativa é INVALIDADA — a concessão
+    /// vinculada não pode mais ser transferida para nenhuma sessão.
+    /// Tentativa desconhecida ou já consumida/invalidada → erro.
+    pub fn cancel_admission(&self, admission_id: &str) -> CaptureResult<()> {
+        let mut inner = self.inner.lock().map_err(|_| {
+            CaptureError::initialization_failed("estado do Capture Manager indisponível.")
+        })?;
+        let matches = inner
+            .pending_admission
+            .as_ref()
+            .is_some_and(|pending| pending.admission_id == admission_id);
+        if !matches {
+            return Err(CaptureError::invalid_argument(format!(
+                "tentativa de admissão {admission_id} desconhecida ou já invalidada."
+            )));
+        }
+        inner.pending_admission = None;
+        self.record_error(
+            &mut inner,
+            format!("tentativa de admissão {admission_id} cancelada: reserva pré-sessão invalidada."),
+        );
+        Ok(())
+    }
+
+    /// Admission ID da tentativa pendente, quando existe (Fase 08.5,
+    /// item 7) — diagnóstico e testes.
+    pub fn pending_admission_id(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .map(|g| g.pending_admission.as_ref().map(|p| p.admission_id.clone()))
+            .unwrap_or(None)
+    }
+
+    /// Núcleo do início de sessão, compartilhado por `start` (tentativa
+    /// implícita) e `start_with_admission` (tentativa explícita).
+    fn start_inner(
+        &self,
+        window_id: &str,
+        config: Option<CaptureConfig>,
+        authorized: bool,
+        admission_id: Option<&str>,
+    ) -> CaptureResult<CaptureSessionInfo> {
+        if !authorized {
+            return Err(CaptureError::unauthorized(
+                "a captura exige autorização explícita do usuário. Selecione uma janela na página Janelas e autorize a captura antes de iniciar.",
+            ));
+        }
+        if window_id.trim().is_empty() {
+            return Err(CaptureError::invalid_argument("window_id não pode ser vazio."));
+        }
+        // Validação da origem ANTES de travar o manager (o validador só
+        // trava o Window Manager — sem dependência reversa).
+        let source = validate_source(&self.window_manager, window_id)?;
+        let mut inner = self.inner.lock().map_err(|_| {
+            CaptureError::initialization_failed("estado do Capture Manager indisponível.")
+        })?;
+        // Fase 08.5 (item 7): resolve a tentativa de admissão. Tentativa
+        // EXPLÍCITA precisa existir e ser da mesma janela (senão, erro
+        // — a tentativa de outra janela não é consumida). Tentativa
+        // implícita (`start` simples): consome a pendente da mesma
+        // janela, quando existe — é o fluxo de produção. A tentativa é
+        // consumida aqui (sucesso ou falha do início): uma tentativa é
+        // UMA tentativa, nunca reutilizada.
+        let mut pending: Option<PendingAdmission> = None;
+        match admission_id {
+            Some(id) => {
+                let matches = inner.pending_admission.as_ref().is_some_and(|p| {
+                    p.admission_id == id && (p.window_id.is_empty() || p.window_id == window_id)
+                });
+                if !matches {
+                    return Err(CaptureError::invalid_argument(format!(
+                        "tentativa de admissão {id} desconhecida, já consumida ou de outra janela."
+                    )));
+                }
+                pending = inner.pending_admission.take();
+            }
+            None => {
+                if inner.pending_admission.as_ref().is_some_and(|p| {
+                    p.window_id.is_empty() || p.window_id == window_id
+                }) {
+                    pending = inner.pending_admission.take();
+                }
+            }
+        }
+        // A configuração SOLICITADA da tentativa é o dado de entrada da
+        // política central — preservada como solicitada, nunca
+        // sobrescrita pela configuração efetiva (degradada) de outra
+        // tentativa ou de uma sessão anterior. Tentativa criada
+        // implicitamente por concessão externa não tem solicitada
+        // registrada: usa a configuração do `start`.
+        let requested = match &pending {
+            Some(attempt) => attempt
+                .requested
+                .clone()
+                .unwrap_or_else(|| config.clone().unwrap_or_default()),
+            None => config.unwrap_or_default(),
+        };
+        requested.validate().map_err(CaptureError::invalid_argument)?;
         // Fase 08.1 (item 6/11): o orçamento não permite iniciar novas
         // capturas sob pressão crítica ou com o motor de recursos em erro
         // — política conservadora.
@@ -1192,6 +1590,13 @@ impl CaptureManager {
             );
             inner.granted_budget = ResourceBudget::unknown();
         }
+        // Fase 08.5 (item 7): a concessão vinculada à tentativa de
+        // admissão consumida passa a ser o orçamento da sessão — a
+        // admissão abaixo já é avaliada contra ela.
+        let pending_grant = pending.and_then(|attempt| attempt.budget);
+        if let Some(grant) = &pending_grant {
+            inner.granted_budget = grant.clone();
+        }
         inner.last_budget_revision = 0;
         let generation = self.session_generation.fetch_add(1, Ordering::SeqCst) + 1;
         // Fase 08.3 (item 10) + Fase 08.4 (item 6): o custo da captura
@@ -1223,10 +1628,12 @@ impl CaptureManager {
         );
         let mut events = Vec::new();
         self.apply_transition(&mut inner, &mut session, CaptureState::Validating, "origem autorizada validada.", &mut events);
-        // Fase 08.3 (item 8): revalidação ATÔMICA imediatamente antes da
-        // criação da sessão gráfica — uma troca de seleção entre a
-        // validação inicial e este ponto invalida o início.
-        if let Err(err) = self.authorization_check(&source) {
+        // Fase 08.3 (item 8) + Fase 08.5 (item 9): revalidação NATIVA
+        // imediatamente antes da criação da sessão gráfica — consulta
+        // fresca ao Windows, não só o snapshot interno. Uma troca de
+        // seleção ou identidade nativa alterada entre a validação
+        // inicial e este ponto invalida o início.
+        if let Err(err) = self.authorization_check_native(&source) {
             let reason = format!("autorização alterada antes da criação da sessão gráfica: {err}");
             self.record_error(&mut inner, reason.clone());
             self.apply_transition(&mut inner, &mut session, CaptureState::Error, &reason, &mut events);
@@ -1259,11 +1666,11 @@ impl CaptureManager {
             self.emit_all(events);
             return Err(CaptureError::initialization_failed(reason));
         }
-        // Fase 08.3 (itens 8–9): revalidação ATÔMICA imediatamente antes
-        // da CONFIRMAÇÃO da sessão gráfica + portão central de
-        // autorização da transição para CAPTURING (os mesmos critérios
-        // de `resume`/`tick`/`resume_if_recovered`).
-        if let Err(err) = self.authorization_check(&source) {
+        // Fase 08.3 (itens 8–9) + Fase 08.5 (item 9): revalidação NATIVA
+        // imediatamente antes da CONFIRMAÇÃO da sessão gráfica + portão
+        // central de autorização da transição para CAPTURING (os mesmos
+        // critérios de `resume`/`tick`/`resume_if_recovered`).
+        if let Err(err) = self.authorization_check_native(&source) {
             let reason = format!("autorização alterada antes da confirmação da sessão gráfica: {err}");
             self.record_error(&mut inner, reason.clone());
             let _ = handle.stop();
@@ -1283,6 +1690,7 @@ impl CaptureManager {
         let mut stats = CaptureStatisticsEngine::new(effective.max_buffers as u32);
         stats.set_session_start(Instant::now());
         let info = session_info(&session);
+        let session_id = session.session_id.clone();
         inner.active = Some(ActiveSession {
             session,
             handle,
@@ -1294,6 +1702,9 @@ impl CaptureManager {
             expected_width: request.width,
             expected_height: request.height,
             config_generation: request.geometry_revision,
+            // Fase 08.5 (item 9): a geração processada nasce igual à
+            // nativa — o primeiro quadro processado pertence às duas.
+            processed_generation: request.geometry_revision,
             next_reconfigure_retry: None,
             last_stats_emit: None,
             pool_error_since: None,
@@ -1301,6 +1712,24 @@ impl CaptureManager {
             pool_recovery_cooldown_until: None,
             provider_reconfigured_at: None,
         });
+        // Fase 08.5 (item 7): a reserva da tentativa é TRANSFERIDA para
+        // a sessão criada — a concessão passa a identificar a sessão
+        // (id + geração) e deixa de identificar a tentativa.
+        if let Some(grant) = pending_grant {
+            if let Some(revision) = grant.budget_revision {
+                inner.last_budget_revision = revision;
+            }
+            if let Some(backend) = &grant.backend_session_id {
+                inner.seen_backend_session_ids.insert(backend.clone());
+                inner.last_backend_session_id = Some(backend.clone());
+            }
+            inner.granted_budget = ResourceBudget {
+                session_id: Some(session_id),
+                session_generation: Some(generation),
+                admission_id: None,
+                ..grant
+            };
+        }
         // Fase 08.3 (item 10): a reserva admitida fica registrada até o
         // encerramento da sessão.
         inner.active_reservation = Some(admitted_cost);
@@ -1641,12 +2070,48 @@ impl CaptureManager {
     /// revogação, identidade). Verificar só CAPTURING não basta: um
     /// consumidor com autorização revogada não recebe quadros por
     /// nenhum caminho.
+    ///
+    /// Fase 08.5 (item 9): a geração devolvida é a NATIVA (frame pool).
+    /// Consumidores de quadros PROCESSADOS devem usar
+    /// `latest_processed_frame_for_consumer`, que devolve as duas
+    /// gerações para validar a correspondente antes de publicar.
     pub fn latest_frame_for_consumer(&self) -> Option<(u64, super::frame_buffer::FrameSlot)> {
         let inner = self.inner.lock().ok()?;
         let active = inner.active.as_ref()?;
         self.authorize_frame_delivery(active).ok()?;
         let slot = active.buffer.latest()?.clone();
         Some((active.config_generation, slot))
+    }
+
+    /// Quadro processado mais recente para um consumidor (Fase 08.5,
+    /// item 9): devolve `(geração nativa, geração processada, quadro)`.
+    /// O consumidor valida a geração PROCESSADA antes de publicar
+    /// qualquer resultado derivado do quadro — um resultado calculado
+    /// sobre um quadro de geração processada anterior (resolução de
+    /// saída mudada no intervalo) é descartado, sem exigir recriação
+    /// do frame pool. Passa pelo mesmo portão central de autorização.
+    pub fn latest_processed_frame_for_consumer(
+        &self,
+    ) -> Option<(u64, u64, super::frame_buffer::FrameSlot)> {
+        let inner = self.inner.lock().ok()?;
+        let active = inner.active.as_ref()?;
+        self.authorize_frame_delivery(active).ok()?;
+        let slot = active.buffer.latest()?.clone();
+        Some((active.config_generation, active.processed_generation, slot))
+    }
+
+    /// Gerações da sessão ativa (Fase 08.5, item 9): `(nativa,
+    /// processada)`. `None` sem sessão ativa.
+    pub fn frame_generations(&self) -> Option<(u64, u64)> {
+        self.inner.lock().ok()?.active.as_ref().map(|active| {
+            (active.config_generation, active.processed_generation)
+        })
+    }
+
+    /// Geração processada da sessão ativa (Fase 08.5, item 9). `None`
+    /// sem sessão ativa.
+    pub fn processed_generation(&self) -> Option<u64> {
+        self.frame_generations().map(|(_, processed)| processed)
     }
 
     /// Prévia visual do transporte binário limitado (item 19).
@@ -1848,16 +2313,34 @@ impl CaptureManager {
     }
 
     /// Define o orçamento de recursos CONCEDIDO pelo Resource Management
-    /// Engine (Fase 08.3, item 10; Fase 08.4, itens 6 e 7.2).
+    /// Engine (Fase 08.3, item 10; Fase 08.4, itens 6 e 7.2; Fase 08.5,
+    /// itens 6 e 7).
     ///
     /// Recebido via IPC (`capture_set_resource_budget`) quando o engine
     /// avalia e concede RAM/VRAM ao consumidor `visual_capture`.
     /// `None` = concessão desconhecida (nunca zero). A concessão carrega
-    /// identidade (sessão, geração, revisão, sessão do backend):
-    /// concessões de sessão antiga ou com revisão obsoleta são
-    /// DESCARTADAS (diagnóstico registrado, orçamento anterior mantido);
-    /// concessões legadas (sem identidade) só aplicam quando não há
-    /// conflito com uma concessão identificada da sessão ativa.
+    /// identidade (sessão, geração, revisão, sessão do backend,
+    /// tentativa de admissão).
+    ///
+    /// Fase 08.5 (item 6): o retorno é o resultado EXPLÍCITO
+    /// (`GrantOutcome`) — `applied`, `discarded` ou `rejected`, com
+    /// motivo. O método NUNCA mais devolve sucesso genérico quando
+    /// descarta uma concessão: o frontend SÓ registra aplicação quando
+    /// o resultado é `applied`. Atenção: o comando IPC em `main.rs`
+    /// ainda devolve `Ack { ok: true }` e DESCARTA este resultado — o
+    /// contrato explícito só chega ao frontend quando o comando passar
+    /// a devolver o `GrantOutcome` (ver relatório da Fase 08.5).
+    ///
+    /// - Concessão de sessão antiga, geração errada ou revisão obsoleta
+    ///   → `discarded` (diagnóstico registrado, orçamento anterior
+    ///   mantido).
+    /// - Concessão vinculada a tentativa de admissão desconhecida ou já
+    ///   invalidada → `rejected` (nada armazenado).
+    /// - Concessão com `admission_id` (pré-sessão) → vinculada à
+    ///   tentativa (`applied`, sem tocar na sessão ativa); a reserva é
+    ///   transferida no `start` ou invalidada no `cancel_admission`.
+    /// - Concessão legada (sem identidade) só aplica quando não há
+    ///   conflito com uma concessão identificada da sessão ativa.
     ///
     /// Efeitos sobre a sessão ativa, pela POLÍTICA CENTRAL (item 6):
     /// - Orçamento suficiente → mantém a configuração autorizada.
@@ -1869,19 +2352,55 @@ impl CaptureManager {
     ///   `BudgetExceeded` — nunca outros motivos) e tenta a retomada
     ///   (`resume_if_recovered`); a pressão crítica e a pausa manual
     ///   continuam preservadas.
-    pub fn set_granted_budget(&self, budget: ResourceBudget) -> CaptureResult<CaptureStatus> {
+    pub fn set_granted_budget(&self, budget: ResourceBudget) -> CaptureResult<GrantOutcome> {
         let mut inner = self.inner.lock().map_err(|_| {
             CaptureError::initialization_failed("estado do Capture Manager indisponível.")
         })?;
-        // Fase 08.4 (item 7.2): identidade e revisão antes de qualquer
-        // aplicação — resposta de sessão antiga ou obsoleta é descartada.
-        if let GrantDecision::Discard(reason) = self.check_grant_identity(&inner, &budget) {
+        // Fase 08.5 (item 7): concessão pré-sessão vinculada a uma
+        // tentativa única — nunca aplicada direto à sessão ativa.
+        // Uma concessão que nomeia uma sessão NÃO pode ser vinculada a
+        // uma tentativa, salvo quando nomeia a sessão ativa (caso em
+        // que segue o caminho de sessão abaixo).
+        if let Some(admission_id) = budget.admission_id.clone() {
+            let names_other_session = match &budget.session_id {
+                Some(session_id) => inner
+                    .active
+                    .as_ref()
+                    .is_none_or(|active| active.session.session_id != *session_id),
+                None => false,
+            };
+            if names_other_session {
+                let reason = format!(
+                    "concessão vinculada à tentativa {admission_id} nomeia uma sessão inexistente ou diferente da ativa."
+                );
+                self.record_error(&mut inner, format!("concessão de orçamento rejeitada: {reason}"));
+                drop(inner);
+                return Ok(GrantOutcome {
+                    outcome: GrantOutcomeKind::Rejected,
+                    status: self.get_status(),
+                    reason: Some(reason),
+                });
+            }
+            if budget.session_id.is_none() {
+                let (outcome, reason) = self.store_admission_grant(&mut inner, admission_id, budget);
+                drop(inner);
+                return Ok(GrantOutcome { outcome, status: self.get_status(), reason });
+            }
+        }
+        // Fase 08.4 (item 7.2) + Fase 08.5 (item 6): identidade, instância
+        // do backend e revisão antes de qualquer aplicação — resposta de
+        // sessão antiga, de backend anterior ou obsoleta é descartada.
+        if let GrantDecision::Discard(reason) = self.check_grant_identity(&mut inner, &budget) {
             self.record_error(
                 &mut inner,
                 format!("concessão de orçamento descartada: {reason}"),
             );
             drop(inner);
-            return Ok(self.get_status());
+            return Ok(GrantOutcome {
+                outcome: GrantOutcomeKind::Discarded,
+                status: self.get_status(),
+                reason: Some(reason),
+            });
         }
         if let Some(revision) = budget.budget_revision {
             inner.last_budget_revision = revision;
@@ -1932,7 +2451,163 @@ impl CaptureManager {
         if budget_recovered {
             self.resume_if_recovered();
         }
-        Ok(self.get_status())
+        Ok(GrantOutcome {
+            outcome: GrantOutcomeKind::Applied,
+            status: self.get_status(),
+            reason: None,
+        })
+    }
+
+    /// Armazena uma concessão pré-sessão vinculada a uma tentativa de
+    /// admissão (Fase 08.5, item 7). A concessão NÃO toca na sessão
+    /// ativa nem no orçamento dela — fica pendente até o `start`
+    /// (transferência) ou o `cancel_admission` (invalidação).
+    ///
+    /// Ordenação por revisão DENTRO da tentativa (a mesma regra do
+    /// item 6, no escopo da tentativa): revisão menor ou igual à última
+    /// da tentativa → `discarded`; troca de instância do backend
+    /// reinicia a ordenação da tentativa. Tentativa nova (id diferente
+    /// da pendente) substitui a anterior — só existe uma tentativa
+    /// pendente por vez. Devolve `(resultado, motivo)`.
+    fn store_admission_grant(
+        &self,
+        inner: &mut CaptureInner,
+        admission_id: String,
+        budget: ResourceBudget,
+    ) -> (GrantOutcomeKind, Option<String>) {
+        // Mesma tentativa pendente: decide por leitura (instância do
+        // backend + revisão) e só depois muta.
+        if inner
+            .pending_admission
+            .as_ref()
+            .is_some_and(|pending| pending.admission_id == admission_id)
+        {
+            enum Decision {
+                Accept { backend_changed: bool },
+                Discard(String),
+            }
+            let decision = {
+                let stored = inner
+                    .pending_admission
+                    .as_ref()
+                    .and_then(|pending| pending.budget.clone());
+                match stored {
+                    Some(stored) => {
+                        let mut backend_changed = false;
+                        let mut discard: Option<String> = None;
+                        if let Some(new_backend) = &budget.backend_session_id {
+                            match classify_backend_instance(
+                                &stored.backend_session_id,
+                                &inner.seen_backend_session_ids,
+                                new_backend,
+                            ) {
+                                BackendInstance::Current => {}
+                                BackendInstance::Stale => {
+                                    discard = Some(format!(
+                                        "concessão da instância anterior do backend ({new_backend}) para a tentativa {admission_id} — concessão atrasada descartada."
+                                    ));
+                                }
+                                BackendInstance::New => backend_changed = true,
+                            }
+                        }
+                        if discard.is_none() && !backend_changed {
+                            if let (Some(new_revision), Some(old_revision)) =
+                                (budget.budget_revision, stored.budget_revision)
+                            {
+                                if new_revision <= old_revision {
+                                    discard = Some(format!(
+                                        "revisão {new_revision} obsoleta para a tentativa {admission_id} (última revisão aplicada: {old_revision})."
+                                    ));
+                                }
+                            }
+                        }
+                        match discard {
+                            Some(reason) => Decision::Discard(reason),
+                            None => Decision::Accept { backend_changed },
+                        }
+                    }
+                    None => Decision::Accept { backend_changed: false },
+                }
+            };
+            match decision {
+                Decision::Discard(reason) => {
+                    self.record_error(
+                        inner,
+                        format!("concessão de orçamento descartada: {reason}"),
+                    );
+                    return (GrantOutcomeKind::Discarded, Some(reason));
+                }
+                Decision::Accept { backend_changed } => {
+                    if backend_changed {
+                        if let Some(new_backend) = &budget.backend_session_id {
+                            if let Some(old_backend) = inner
+                                .pending_admission
+                                .as_ref()
+                                .and_then(|pending| pending.budget.as_ref())
+                                .and_then(|stored| stored.backend_session_id.clone())
+                            {
+                                inner.seen_backend_session_ids.insert(old_backend);
+                            }
+                            inner.seen_backend_session_ids.insert(new_backend.clone());
+                            inner.last_backend_session_id = Some(new_backend.clone());
+                        }
+                    }
+                    if let Some(pending) = inner.pending_admission.as_mut() {
+                        pending.budget = Some(budget);
+                    }
+                    return (
+                        GrantOutcomeKind::Applied,
+                        Some(format!("concessão vinculada à tentativa de admissão {admission_id}.")),
+                    );
+                }
+            }
+        }
+        // Concessão de instância anterior do backend não abre tentativa
+        // nova (resposta atrasada do backend anterior).
+        if let Some(new_backend) = &budget.backend_session_id {
+            if classify_backend_instance(
+                &inner.last_backend_session_id,
+                &inner.seen_backend_session_ids,
+                new_backend,
+            ) == BackendInstance::Stale
+            {
+                let reason = format!(
+                    "concessão da instância anterior do backend ({new_backend}) — concessão atrasada descartada."
+                );
+                self.record_error(inner, format!("concessão de orçamento descartada: {reason}"));
+                return (GrantOutcomeKind::Discarded, Some(reason));
+            }
+        }
+        // Outra tentativa pendente: substituída pela nova (só existe
+        // uma tentativa pendente por vez).
+        if let Some(previous) = inner.pending_admission.take() {
+            self.record_error(
+                inner,
+                format!(
+                    "tentativa de admissão anterior ({}) substituída pela tentativa ({}).",
+                    previous.admission_id, admission_id
+                ),
+            );
+        }
+        if let Some(new_backend) = &budget.backend_session_id {
+            inner.seen_backend_session_ids.insert(new_backend.clone());
+            inner.last_backend_session_id = Some(new_backend.clone());
+        }
+        // Tentativa criada implicitamente pela concessão externa (o
+        // frontend conduz a negociação e gera o Admission ID): a janela
+        // e a configuração solicitada chegam no `start`, não aqui —
+        // `window_id` vazio significa "janela ainda não registrada" e
+        // o `start` consome a tentativa seja qual for a janela.
+        inner.pending_admission = Some(PendingAdmission {
+            admission_id: admission_id.clone(),
+            window_id: String::new(),
+            requested: None,
+            budget: Some(budget),
+        });
+        (
+            GrantOutcomeKind::Applied,
+            Some(format!("concessão vinculada à tentativa de admissão {admission_id}.")),
+        )
     }
 
     /// Confirma a apresentação de uma prévia no canvas (T4, item 13).
@@ -1959,9 +2634,12 @@ impl CaptureManager {
         // Identidade da confirmação: sessão e gerações devem ser as da
         // sessão ativa — confirmação de sessão anterior, de geração
         // anterior ou com identidade divergente é descartada.
+        // Fase 08.5 (item 9): a prévia é um quadro processado — a
+        // geração comparada aqui é a PROCESSADA (a nativa é validada no
+        // quadro bruto, em `validate_frame`).
         if confirmation.session_id != active.session.session_id
             || confirmation.session_generation != active.session.generation
-            || confirmation.config_generation != active.config_generation
+            || confirmation.config_generation != active.processed_generation
         {
             return Ok(());
         }
@@ -2422,6 +3100,11 @@ impl CaptureManager {
                 active.expected_width = width;
                 active.expected_height = height;
                 active.config_generation += 1;
+                // Fase 08.5 (item 9): a recriação do pool invalida
+                // TAMBÉM os quadros processados — a geração processada
+                // acompanha a nativa aqui (só a mudança de resolução de
+                // saída, sem recriar o pool, mexe só na processada).
+                active.processed_generation += 1;
                 active.stats.record_reconfiguration();
                 // Fase 08.4 (item 7.2): a reserva acompanha as novas
                 // dimensões nativas.
@@ -2702,7 +3385,12 @@ impl CaptureManager {
                     sequence: metadata.sequence,
                     session_id: metadata.session_id.clone(),
                     session_generation: active.session.generation,
-                    config_generation: active.config_generation,
+                    // Fase 08.5 (item 9): a prévia é um quadro
+                    // PROCESSADO — o cabeçalho carrega a geração
+                    // processada, não a nativa. Um consumidor que
+                    // recebeu a prévia de antes da mudança de resolução
+                    // valida esta geração e descarta o quadro antigo.
+                    config_generation: active.processed_generation,
                     captured_at: metadata.captured_at.clone(),
                     received_at: metadata.received_at.clone(),
                     processed_at: metadata.processed_at.clone(),
@@ -3790,9 +4478,11 @@ mod tests {
         let err = mgr.start(&id, None, true).expect_err("start sem orçamento");
         assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::ResourceExhausted);
         assert_eq!(mgr.get_status().state, CaptureState::Idle);
-        // RAM concedida de 3 MiB: a pedida (4,6 MiB) não cabe, mas a
-        // reduzida (~2,3 MiB) cabe → início com configuração reduzida.
-        mgr.set_granted_budget(ResourceBudget { ram_bytes: Some(3 * 1024 * 1024), vram_bytes: None, ..Default::default() })
+        // RAM concedida de 6 MiB: a pedida (pico 10,5 MiB) não cabe,
+        // mas a reduzida (pico ~5,8 MiB) cabe → início com configuração
+        // reduzida (Fase 08.5, item 8: a RAM inclui o vetor de pixels
+        // nativos e a admissão compara o pico).
+        mgr.set_granted_budget(ResourceBudget { ram_bytes: Some(6 * 1024 * 1024), vram_bytes: None, ..Default::default() })
             .expect("budget");
         mgr.start(&id, None, true).expect("start com redução");
         let (_r, effective) = mgr.get_config();
@@ -4078,10 +4768,10 @@ mod tests {
         let (_wm, mgr, id) = started_manager();
         mgr.start(&id, None, true).expect("start");
         assert_eq!(mgr.get_config().1.target_fps, 30);
-        // RAM de 3 MiB: a pedida (4,6 MiB) não cabe, mas a reduzida
-        // (~1,9 MiB) cabe → redução, sem suspensão.
+        // RAM de 6 MiB: a pedida (pico 10,5 MiB) não cabe, mas a
+        // reduzida (pico ~5,8 MiB) cabe → redução, sem suspensão.
         mgr.set_granted_budget(ResourceBudget {
-            ram_bytes: Some(3 * 1024 * 1024),
+            ram_bytes: Some(6 * 1024 * 1024),
             vram_bytes: None,
             ..Default::default()
         })
@@ -4102,7 +4792,7 @@ mod tests {
         let (_wm, mgr, id) = started_manager();
         mgr.start(&id, None, true).expect("start");
         mgr.set_granted_budget(ResourceBudget {
-            ram_bytes: Some(3 * 1024 * 1024),
+            ram_bytes: Some(6 * 1024 * 1024),
             vram_bytes: None,
             ..Default::default()
         })
@@ -4179,10 +4869,10 @@ mod tests {
             max_buffers: 3,
             preserve_aspect_ratio: true,
         };
-        // RAM de 3 MiB: a pedida não cabe, a reduzida cabe → início
+        // RAM de 6 MiB: a pedida não cabe, a reduzida cabe → início
         // LIMITADO (não rejeitado).
         mgr.set_granted_budget(ResourceBudget {
-            ram_bytes: Some(3 * 1024 * 1024),
+            ram_bytes: Some(6 * 1024 * 1024),
             vram_bytes: None,
             ..Default::default()
         })
@@ -4240,7 +4930,7 @@ mod tests {
         assert_eq!(mgr.get_config().1, effective_before);
         // Concessão válida (revisão 5): aplicada — reduz a configuração.
         mgr.set_granted_budget(ResourceBudget {
-            ram_bytes: Some(3 * 1024 * 1024),
+            ram_bytes: Some(6 * 1024 * 1024),
             vram_bytes: None,
             session_id: Some(session_id.clone()),
             session_generation: Some(generation),
@@ -4251,7 +4941,7 @@ mod tests {
         .expect("budget");
         assert_eq!(mgr.get_config().1.target_fps, 10);
         // Revisão OBSOLETA (3 <= 5): descartada — a redução permanece
-        // (o orçamento anterior, de 3 MiB, continua valendo).
+        // (o orçamento anterior, de 6 MiB, continua valendo).
         mgr.set_granted_budget(ResourceBudget {
             ram_bytes: Some(1024 * 1024 * 1024),
             vram_bytes: None,
@@ -4279,7 +4969,7 @@ mod tests {
         let session_id = mgr.get_status().session.expect("sessão").session_id;
         let generation = mgr.get_status().session.expect("sessão").generation;
         mgr.set_granted_budget(ResourceBudget {
-            ram_bytes: Some(3 * 1024 * 1024),
+            ram_bytes: Some(6 * 1024 * 1024),
             vram_bytes: None,
             session_id: Some(session_id),
             session_generation: Some(generation),
@@ -4306,7 +4996,7 @@ mod tests {
         let generation_a = mgr.get_status().session.expect("sessão").generation;
         // Concessão identificada para A, que força a configuração reduzida.
         mgr.set_granted_budget(ResourceBudget {
-            ram_bytes: Some(3 * 1024 * 1024),
+            ram_bytes: Some(6 * 1024 * 1024),
             vram_bytes: None,
             session_id: Some(session_a),
             session_generation: Some(generation_a),
@@ -4342,9 +5032,10 @@ mod tests {
         mgr.report_backend_unavailable(false).expect("sincronização");
         mgr.start(&id, None, true).expect("start");
         let before = mgr.reserved_cost().expect("reserva inicial");
-        // 800×600: VRAM = 3 × 800×600×4; RAM = 3 × 640×480×4 + prévia.
+        // 800×600: VRAM = 3 × 800×600×4; RAM = 3 × 640×480×4 + prévia
+        // + vetor de pixels nativos 800×600×4 (Fase 08.5, item 8).
         assert_eq!(before.vram_bytes, 3 * 800 * 600 * 4);
-        assert_eq!(before.ram_bytes, 3 * 640 * 480 * 4 + 640 * 360 * 4);
+        assert_eq!(before.ram_bytes, 3 * 640 * 480 * 4 + 640 * 360 * 4 + 800 * 600 * 4);
         // Janela maior (1200×750): a reserva acompanha as novas
         // dimensões nativas — VRAM sobe, RAM processada cai (a saída
         // processada continua limitada a 640, com outra proporção).
@@ -4521,6 +5212,49 @@ mod tests {
     }
 
     #[test]
+    fn persistent_shutdown_timeout_stays_timeout_and_keeps_handle() {
+        // Fase 08.5, item 10 / item 13: timeout PERSISTENTE — a segunda
+        // tentativa também atinge o timeout (operação gráfica de 3 s
+        // ainda em curso). O estado permanece `StopTimeout`, o contador
+        // registra as DUAS tentativas e o handle da thread permanece
+        // acompanhado (nunca descartado): quando a operação termina, o
+        // encerramento seguinte retoma o join e confirma `Stopped`.
+        // `main.rs` classifica esse estado persistente como encerramento
+        // FORÇADO (nunca limpo) — ver `classify_capture_shutdown`.
+        let (_wm, mgr, id) = {
+            let wm = window_manager_with(vec![RawWindow::test_window(100, 111, "App")]);
+            let window_id = selected_window_id(&wm);
+            wm.select(&window_id).expect("select");
+            let mgr = manager_with_provider(
+                wm.clone(),
+                MockCaptureConfig { poll_delay_ms: 3000, ..Default::default() },
+            );
+            mgr.report_backend_unavailable(false).expect("sincronização");
+            (wm, mgr, window_id)
+        };
+        mgr.start(&id, None, true).expect("start");
+        mgr.start_background_tasks();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        mgr.shutdown_with_timeout(Duration::from_millis(50));
+        assert_eq!(mgr.shutdown_state(), ShutdownState::StopTimeout);
+        assert_eq!(mgr.shutdown_timeout_count(), 1);
+        // Segunda tentativa, ainda dentro da operação gráfica: timeout
+        // de novo — sem falsa confirmação.
+        mgr.shutdown_with_timeout(Duration::from_millis(50));
+        assert_eq!(mgr.shutdown_state(), ShutdownState::StopTimeout);
+        assert_eq!(mgr.shutdown_timeout_count(), 2);
+        assert!(
+            mgr.background_started(),
+            "handle da thread mantido para nova tentativa de encerramento"
+        );
+        // A thread finaliza sozinha; o encerramento seguinte confirma.
+        std::thread::sleep(std::time::Duration::from_millis(3500));
+        mgr.shutdown();
+        assert_eq!(mgr.shutdown_state(), ShutdownState::Stopped);
+        assert_eq!(mgr.get_status().state, CaptureState::Idle);
+    }
+
+    #[test]
     fn divergent_content_size_beyond_500ms_does_not_ping_pong() {
         // Item 12/14: ContentSize divergente por mais de 500 ms → SEM
         // alternância repetitiva. O provedor confirma 1280×720 enquanto
@@ -4558,5 +5292,400 @@ mod tests {
         assert_eq!(mgr.get_statistics().invalid_frames, 1);
         assert!(mgr.get_statistics().buffer_usage >= 1);
         mgr.stop().expect("stop");
+    }
+
+    // -- Fase 08.5 (itens 6–9, 13): garantias específicas --
+
+    #[test]
+    fn backend_restart_accepts_new_revision_sequence() {
+        // Item 6/13 (cenário do PDF): Backend A — Revisão 25; backend
+        // reinicia (Backend B — Revisão 1). Comparação só por revisão
+        // descartaria a concessão nova; a política esperada é validar
+        // a nova instância e reiniciar a ordenação.
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        let session_id = mgr.get_status().session.expect("sessão").session_id;
+        let generation = mgr.get_status().session.expect("sessão").generation;
+        // Backend A, revisão 25: aplicada (reduz a configuração).
+        let outcome = mgr
+            .set_granted_budget(ResourceBudget {
+                ram_bytes: Some(6 * 1024 * 1024),
+                vram_bytes: None,
+                session_id: Some(session_id.clone()),
+                session_generation: Some(generation),
+                budget_revision: Some(25),
+                backend_session_id: Some("backend-A".to_string()),
+                ..Default::default()
+            })
+            .expect("budget");
+        assert_eq!(outcome.outcome, GrantOutcomeKind::Applied);
+        assert_eq!(mgr.get_config().1.target_fps, 10);
+        // Backend B (reiniciado), revisão 1: ACEITA — nova instância
+        // validada, ordenação reiniciada; o perfil cheio volta.
+        let outcome = mgr
+            .set_granted_budget(ResourceBudget {
+                ram_bytes: Some(1024 * 1024 * 1024),
+                vram_bytes: None,
+                session_id: Some(session_id.clone()),
+                session_generation: Some(generation),
+                budget_revision: Some(1),
+                backend_session_id: Some("backend-B".to_string()),
+                ..Default::default()
+            })
+            .expect("budget");
+        assert_eq!(outcome.outcome, GrantOutcomeKind::Applied);
+        assert_eq!(mgr.get_config().1.target_fps, 30);
+        // A ordenação da instância nova vale daqui em diante: revisão 1
+        // de B, repetida, é obsoleta e descartada.
+        let outcome = mgr
+            .set_granted_budget(ResourceBudget {
+                ram_bytes: Some(1024),
+                vram_bytes: None,
+                session_id: Some(session_id.clone()),
+                session_generation: Some(generation),
+                budget_revision: Some(1),
+                backend_session_id: Some("backend-B".to_string()),
+                ..Default::default()
+            })
+            .expect("budget");
+        assert_eq!(outcome.outcome, GrantOutcomeKind::Discarded);
+        assert_eq!(mgr.get_config().1.target_fps, 30);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn grant_from_previous_backend_instance_is_discarded() {
+        // Item 6/13: concessão do backend ANTERIOR, chegando depois que
+        // a instância nova já concedeu, é uma resposta ATRASADA —
+        // descartada, nunca tratada como "nova instância" (o que
+        // reiniciaria a ordenação a cada resposta atrasada).
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        let session_id = mgr.get_status().session.expect("sessão").session_id;
+        let generation = mgr.get_status().session.expect("sessão").generation;
+        let grant = |ram: u64, revision: u64, backend: &str| ResourceBudget {
+            ram_bytes: Some(ram),
+            vram_bytes: None,
+            session_id: Some(session_id.clone()),
+            session_generation: Some(generation),
+            budget_revision: Some(revision),
+            backend_session_id: Some(backend.to_string()),
+            ..Default::default()
+        };
+        mgr.set_granted_budget(grant(6 * 1024 * 1024, 25, "backend-A")).expect("budget A");
+        assert_eq!(mgr.get_config().1.target_fps, 10);
+        mgr.set_granted_budget(grant(1024 * 1024 * 1024, 1, "backend-B")).expect("budget B");
+        assert_eq!(mgr.get_config().1.target_fps, 30);
+        // Resposta atrasada do backend A (revisão 26, maior que 25):
+        // descartada — a instância A já foi substituída por B.
+        let outcome = mgr.set_granted_budget(grant(1024, 26, "backend-A")).expect("budget A atrasado");
+        assert_eq!(outcome.outcome, GrantOutcomeKind::Discarded);
+        assert!(outcome.reason.as_deref().unwrap_or("").contains("anterior"));
+        assert_eq!(mgr.get_config().1.target_fps, 30);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn discarded_grant_returns_explicit_discard_not_applied() {
+        // Item 6/13: concessão descartada pelo Rust → resultado
+        // EXPLÍCITO de descarte (não sucesso de aplicação). O frontend
+        // só registra aplicação quando o resultado é `applied`.
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        let session_id = mgr.get_status().session.expect("sessão").session_id;
+        let generation = mgr.get_status().session.expect("sessão").generation;
+        // Concessão válida primeiro (revisão 5).
+        let applied = mgr
+            .set_granted_budget(ResourceBudget {
+                ram_bytes: Some(6 * 1024 * 1024),
+                vram_bytes: None,
+                session_id: Some(session_id.clone()),
+                session_generation: Some(generation),
+                budget_revision: Some(5),
+                backend_session_id: Some("backend-1".to_string()),
+                ..Default::default()
+            })
+            .expect("budget");
+        assert_eq!(applied.outcome, GrantOutcomeKind::Applied);
+        assert!(applied.reason.is_none());
+        // Revisão obsoleta (3 <= 5): descarte explícito, com motivo — e
+        // o estado devolvido junto mostra que nada mudou.
+        let discarded = mgr
+            .set_granted_budget(ResourceBudget {
+                ram_bytes: Some(1024 * 1024 * 1024),
+                vram_bytes: None,
+                session_id: Some(session_id.clone()),
+                session_generation: Some(generation),
+                budget_revision: Some(3),
+                backend_session_id: Some("backend-1".to_string()),
+                ..Default::default()
+            })
+            .expect("budget");
+        assert_eq!(discarded.outcome, GrantOutcomeKind::Discarded);
+        assert_ne!(discarded.outcome, GrantOutcomeKind::Applied);
+        assert!(discarded.reason.as_deref().unwrap_or("").contains("obsoleta"));
+        assert_eq!(mgr.get_config().1.target_fps, 10);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn cancelled_admission_invalidates_reservation() {
+        // Item 7/13: admissão cancelada → reserva invalidada. A
+        // concessão vinculada à tentativa não pode mais ser transferida
+        // para nenhuma sessão: o `start` seguinte usa o orçamento
+        // vigente (sem a concessão cancelada).
+        let (_wm, mgr, id) = started_manager();
+        let admission = mgr.request_admission(&id, None, true).expect("admissão");
+        assert_eq!(mgr.pending_admission_id().as_deref(), Some(admission.admission_id.as_str()));
+        // Negociação pré-sessão: concessão de 1 GiB vinculada à tentativa.
+        let outcome = mgr
+            .set_granted_budget(ResourceBudget {
+                ram_bytes: Some(1024 * 1024 * 1024),
+                vram_bytes: None,
+                budget_revision: Some(1),
+                backend_session_id: Some("backend-1".to_string()),
+                admission_id: Some(admission.admission_id.clone()),
+                ..Default::default()
+            })
+            .expect("budget");
+        assert_eq!(outcome.outcome, GrantOutcomeKind::Applied);
+        // Início cancelado: a reserva é invalidada.
+        mgr.cancel_admission(&admission.admission_id).expect("cancel");
+        assert_eq!(mgr.pending_admission_id(), None);
+        // Cancelar de novo é erro (tentativa já invalidada).
+        assert!(mgr.cancel_admission(&admission.admission_id).is_err());
+        // A concessão cancelada NÃO vaza para a sessão: com orçamento
+        // insuficiente vigente, o início é reduzido/rejeitado — nunca
+        // com o 1 GiB cancelado.
+        mgr.set_granted_budget(ResourceBudget {
+            ram_bytes: Some(1024 * 1024),
+            vram_bytes: None,
+            ..Default::default()
+        })
+        .expect("budget");
+        let err = mgr.start(&id, None, true).expect_err("start sem orçamento");
+        assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::ResourceExhausted);
+    }
+
+    #[test]
+    fn admission_grant_transfers_to_created_session() {
+        // Item 7/13: sessão criada a partir da tentativa → a reserva é
+        // TRANSFERIDA para a sessão (a concessão passa a identificar a
+        // sessão criada, e a tentativa é consumida).
+        let (_wm, mgr, id) = started_manager();
+        let admission = mgr.request_admission(&id, None, true).expect("admissão");
+        mgr.set_granted_budget(ResourceBudget {
+            ram_bytes: Some(6 * 1024 * 1024),
+            vram_bytes: None,
+            budget_revision: Some(2),
+            backend_session_id: Some("backend-1".to_string()),
+            admission_id: Some(admission.admission_id.clone()),
+            ..Default::default()
+        })
+        .expect("budget");
+        let info = mgr
+            .start_with_admission(&admission.admission_id, &id, true)
+            .expect("start com admissão");
+        assert_eq!(mgr.pending_admission_id(), None);
+        // A concessão transferida rege a sessão: 6 MiB → reduzida.
+        assert_eq!(mgr.get_config().1.target_fps, 10);
+        // Uma concessão da mesma instância, revisão maior, para a sessão
+        // criada, aplica normalmente (a ordenação continua na sessão).
+        let outcome = mgr
+            .set_granted_budget(ResourceBudget {
+                ram_bytes: Some(1024 * 1024 * 1024),
+                vram_bytes: None,
+                session_id: Some(info.session_id.clone()),
+                session_generation: Some(info.generation),
+                budget_revision: Some(3),
+                backend_session_id: Some("backend-1".to_string()),
+                ..Default::default()
+            })
+            .expect("budget");
+        assert_eq!(outcome.outcome, GrantOutcomeKind::Applied);
+        assert_eq!(mgr.get_config().1.target_fps, 30);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn recovered_budget_preserves_requested_profile() {
+        // Item 7/13: orçamento recuperado → PERFIL SOLICITADO
+        // preservado. A política central nunca sobrescreve o solicitado
+        // com a configuração degradada: durante a redução, o solicitado
+        // continua sendo o perfil pedido; na recuperação, ele volta.
+        let (_wm, mgr, id) = started_manager();
+        let requested = CaptureConfig {
+            profile: super::super::capture_types::CaptureProfile::Extreme,
+            target_fps: 60,
+            max_width: 960,
+            max_height: 960,
+            max_buffers: 3,
+            preserve_aspect_ratio: true,
+        };
+        mgr.start(&id, Some(requested.clone()), true).expect("start");
+        assert_eq!(mgr.get_config().0, requested);
+        assert_eq!(mgr.get_config().1.target_fps, 60);
+        // Orçamento reduzido: a EFETIVA cai, a SOLICITADA não muda.
+        mgr.set_granted_budget(ResourceBudget {
+            ram_bytes: Some(6 * 1024 * 1024),
+            vram_bytes: None,
+            ..Default::default()
+        })
+        .expect("budget");
+        assert_eq!(mgr.get_config().1.target_fps, 10);
+        assert_eq!(mgr.get_config().0, requested);
+        // Orçamento recuperado: a efetiva volta ao solicitado.
+        mgr.set_granted_budget(ResourceBudget::unknown()).expect("budget");
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        assert_eq!(mgr.get_config().0, requested);
+        assert_eq!(mgr.get_config().1.target_fps, 60);
+        assert_eq!((mgr.get_config().1.max_width, mgr.get_config().1.max_height), (960, 960));
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn suspension_by_insufficient_budget_releases_documented_resources() {
+        // Item 8/13: suspensão por memória insuficiente → recursos
+        // liberados conforme a política documentada: buffers
+        // processados e prévia são liberados (uso do buffer zera); as
+        // superfícies nativas (frame pool + staging, no handle gráfico)
+        // são MANTIDAS para retomada imediata — a reserva continua
+        // registrada com o custo delas.
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        // Enche o buffer com quadros processados.
+        for _ in 0..3 {
+            mgr.tick();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        assert!(mgr.get_statistics().buffer_usage >= 1);
+        let allocated_before = mgr.get_statistics().allocated_memory_bytes;
+        assert!(allocated_before > 0);
+        // Orçamento insuficiente (1 MiB): nem a reduzida cabe → suspensão.
+        mgr.set_granted_budget(ResourceBudget {
+            ram_bytes: Some(1024 * 1024),
+            vram_bytes: None,
+            ..Default::default()
+        })
+        .expect("budget");
+        assert_eq!(mgr.get_status().state, CaptureState::Suspended);
+        // Buffers processados liberados; só as superfícies nativas
+        // permanecem (staging simulada: 800×600×4).
+        let stats = mgr.get_statistics();
+        assert_eq!(stats.buffer_usage, 0);
+        assert_eq!(stats.allocated_memory_bytes, 800 * 600 * 4);
+        assert!(stats.allocated_memory_bytes < allocated_before);
+        // A reserva continua registrada (superfícies mantidas).
+        assert!(mgr.reserved_cost().is_some());
+        mgr.stop().expect("stop");
+        assert_eq!(mgr.get_status().state, CaptureState::Idle);
+    }
+
+    #[test]
+    fn processed_resolution_change_invalidates_previous_generation_without_recreating_pool() {
+        // Item 9/13: alteração da resolução processada → geração
+        // anterior invalidada SEM recriar o frame pool. A geração
+        // NATIVA não muda (nenhuma reconfiguração); a geração
+        // PROCESSADA incrementa; a confirmação de prévia da geração
+        // antiga é descartada.
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        mgr.tick();
+        let preview = mgr.get_preview_frame().expect("prévia").expect("quadro");
+        let (native_before, processed_before) = mgr.frame_generations().expect("gerações");
+        assert_eq!(native_before, processed_before);
+        let base = PreviewConfirmation {
+            session_id: preview.metadata.session_id.clone(),
+            session_generation: preview.metadata.session_generation,
+            config_generation: preview.metadata.config_generation,
+            sequence: preview.metadata.sequence,
+        };
+        // A confirmação da geração atual conta.
+        mgr.note_preview_presented(base.clone()).expect("note");
+        assert_eq!(mgr.get_statistics().presented_frames, 1);
+        // Muda SÓ a resolução processada (Custom 320×320): sem
+        // reconfiguração do frame pool.
+        let smaller = CaptureConfig {
+            profile: super::super::capture_types::CaptureProfile::Custom,
+            target_fps: 30,
+            max_width: 320,
+            max_height: 320,
+            max_buffers: 3,
+            preserve_aspect_ratio: true,
+        };
+        let effective = mgr.update_config(smaller.clone()).expect("update");
+        assert_eq!((effective.max_width, effective.max_height), (320, 320));
+        let (native_after, processed_after) = mgr.frame_generations().expect("gerações");
+        assert_eq!(native_after, native_before, "o frame pool não foi recriado");
+        assert_eq!(processed_after, processed_before + 1, "a geração processada invalidou a anterior");
+        assert_eq!(mgr.get_statistics().reconfigurations, 0);
+        // A confirmação da geração antiga (prévia de antes da mudança)
+        // é descartada — não conta duas vezes.
+        mgr.note_preview_presented(base).expect("note antiga");
+        assert_eq!(mgr.get_statistics().presented_frames, 1);
+        // Quadro novo, na geração processada nova: confirmação conta.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        mgr.tick();
+        let preview2 = mgr.get_preview_frame().expect("prévia").expect("quadro");
+        assert_eq!(preview2.metadata.config_generation, processed_after);
+        assert_eq!((preview2.width, preview2.height), (320, 240));
+        mgr.note_preview_presented(PreviewConfirmation {
+            session_id: preview2.metadata.session_id.clone(),
+            session_generation: preview2.metadata.session_generation,
+            config_generation: preview2.metadata.config_generation,
+            sequence: preview2.metadata.sequence,
+        })
+        .expect("note nova");
+        assert_eq!(mgr.get_statistics().presented_frames, 2);
+        // Consumidor assíncrono valida as duas gerações.
+        let (native, processed, _slot) =
+            mgr.latest_processed_frame_for_consumer().expect("quadro do consumidor");
+        assert_eq!(native, native_after);
+        assert_eq!(processed, processed_after);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn native_identity_changed_before_start_rejects_capture() {
+        // Item 9/13: identidade nativa alterada antes do início →
+        // captura REJEITADA. A janela foi encerrada no Windows depois
+        // da seleção (o inventário interno ainda a conhece), e a
+        // revalidação nativa — consulta fresca ao Windows — detecta
+        // antes de criar a sessão gráfica.
+        let provider = Arc::new(MockWindowProvider::new(vec![RawWindow::test_window(100, 111, "App")]));
+        let wm = Arc::new(WindowManager::with_providers(
+            provider.clone(),
+            Box::new(MockMonitorProvider::dual_different_dpi()),
+            Box::new(NoopHook),
+        ));
+        let id = selected_window_id(&wm);
+        wm.select(&id).expect("select");
+        let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
+        mgr.report_backend_unavailable(false).expect("sincronização");
+        // A janela some no Windows (sem nova descoberta — o snapshot
+        // interno ainda a conhece).
+        provider.set_windows(vec![]);
+        let err = mgr.start(&id, None, true).expect_err("início com origem encerrada");
+        assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::Unauthorized);
+        assert_eq!(mgr.get_status().state, CaptureState::Idle);
+        assert!(mgr.get_status().session.is_none());
+        // Processo recriado com o mesmo HWND (PID diferente): a
+        // identidade nativa mudou — também rejeitado.
+        let provider = Arc::new(MockWindowProvider::new(vec![RawWindow::test_window(100, 111, "App")]));
+        let wm = Arc::new(WindowManager::with_providers(
+            provider.clone(),
+            Box::new(MockMonitorProvider::dual_different_dpi()),
+            Box::new(NoopHook),
+        ));
+        let id = selected_window_id(&wm);
+        wm.select(&id).expect("select");
+        let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
+        mgr.report_backend_unavailable(false).expect("sincronização");
+        let mut recreated = RawWindow::test_window(100, 222, "App");
+        recreated.process_start_time = 2_000_000;
+        provider.set_windows(vec![recreated]);
+        let err = mgr.start(&id, None, true).expect_err("início com processo recriado");
+        assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::Unauthorized);
+        assert_eq!(mgr.get_status().state, CaptureState::Idle);
     }
 }

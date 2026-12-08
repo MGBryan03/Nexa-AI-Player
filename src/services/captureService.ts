@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { z } from "zod";
 import { isTauriRuntime } from "@/shared/backendBridge";
 import {
+  BudgetApplicationResultSchema,
   CaptureBudgetIdentitySchema,
   CaptureCapabilitiesSchema,
   CaptureConfigPairSchema,
@@ -22,6 +23,7 @@ import type {
   PreviewConfirmation,
   SessionCostEstimate,
 } from "@/shared/captureContracts";
+import type { BudgetApplicationResult } from "@/types/capture";
 import type {
   CaptureCapabilities,
   CaptureConfig,
@@ -387,7 +389,6 @@ export const captureService = {
    * `visual_capture` (RAM/VRAM em bytes). `null` = concessão
    * desconhecida para aquele recurso (nunca zero — sem concessão
    * conhecida, só o teto global de 256 MiB limita a admissão).
-   * Retorna o `CaptureStatus` atualizado.
    *
    * Fase 08.4 (item 7.2) — aceita a identidade opcional da concessão
    * (`session_id`, `session_generation`, `budget_revision`,
@@ -397,13 +398,26 @@ export const captureService = {
    * revisão obsoleta. Na concessão pré-sessão (negociada antes de
    * `capture_start`) não há sessão ainda: `session_id` e
    * `session_generation` são omitidos e a concessão é identificada por
-   * `budget_revision` + `backend_session_id`.
+   * `budget_revision` + `backend_session_id` + `admission_id`.
+   *
+   * Fase 08.5 (item 6) — o retorno DEIXOU de ser `CaptureStatus` e
+   * passou a ser o resultado EXPLÍCITO (`BudgetApplicationResult`):
+   * `applied` (aplicada), `discarded` (descartada pelo Rust) ou
+   * `rejected` (recusada). Só `applied` conta como aplicação — quem
+   * chama NUNCA deve tratar a conclusão do IPC como confirmação.
+   * Compatibilidade: o comando Rust da v0.8.4 devolve `Ack { ok: true }`
+   * (ou `null`) e o da v0.8.3 devolvia `CaptureStatus` — ambos são
+   * interpretados como `applied` (com o status, quando houver). O
+   * formato novo da v0.8.5 (`{ outcome, status?, reason? }`, também
+   * com a chave `result` ou como string nua) é interpretado
+   * literalmente. Resposta fora de todos os formatos → erro de
+   * contrato (nunca presumida como aplicada).
    */
   setResourceBudget: (
     ramBytes: number | null,
     vramBytes: number | null,
     identity?: CaptureBudgetIdentity,
-  ): Promise<CaptureStatus> => {
+  ): Promise<BudgetApplicationResult> => {
     const params: Record<string, unknown> = { ram_bytes: ramBytes, vram_bytes: vramBytes };
     if (identity !== undefined) {
       const checked = CaptureBudgetIdentitySchema.safeParse(identity);
@@ -422,8 +436,14 @@ export const captureService = {
         params["budget_revision"] = checked.data.budget_revision;
       if (checked.data.backend_session_id !== undefined && checked.data.backend_session_id !== null)
         params["backend_session_id"] = checked.data.backend_session_id;
+      if (checked.data.admission_id !== undefined)
+        params["admission_id"] = checked.data.admission_id;
     }
-    return invokeCaptureCommand("capture_set_resource_budget", params, CaptureStatusSchema);
+    return invokeCaptureCommand(
+      "capture_set_resource_budget",
+      params,
+      BudgetApplicationResultSchema,
+    );
   },
 
   /**
