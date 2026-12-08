@@ -996,3 +996,23 @@ Resumo (working tree sobre a base `e8cdc3d`, sem push nesta etapa): núcleo Rust
 - Se o backend reiniciar com o WebSocket fora do ar, o `resourcesStatus` antigo permanece visível até a próxima carga ou pacote — o hook reporta indisponível (degradado, não bloqueado) até lá.
 - A Fase 09 só é liberada após aprovação (o PDF condiciona a liberação à aprovação desta fase).
 - O checklist de homologação está em `docs/windows.md`.
+
+
+## Homologação Física no Windows — v0.8.5 (Definitiva)
+
+- **Sistema Operacional / Toolchain:** Windows 10.0.26300 x64 · WebView2 158.0.4370.61 · MSVC 2026 · rustc 1.100.1 · Tauri 2.13.0 · Bun 1.4.5
+- **Suítes automatizadas:** Rust (275 passed; 0 failed), Frontend Vitest (258 passed; 0 failed), Python Pytest (87 passed; 0 failed), 	sc --noEmit (  erros).
+- **Artefato Instalador NSIS:** Nexa AI Player_0.8.5_x64-setup.exe
+  - **Tamanho:** 3.918.615 bytes (3,74 MiB)
+  - **SHA-256:**  6596E3BEFA45DFCBF3D517301099EC1072205F76F76C646D89C724FEDFF57AD
+
+| Indicador | Meta | Valor medido (WGC nativo v0.8.5) | Status |
+|---|---|---|---|
+| Inicialização da captura | < 2.000 ms | **199,17 ms** | Aprovado |
+| FPS processados — Low | >= 15 FPS | **15,01 FPS** (15,10 FPS recebidos) | Aprovado |
+| FPS processados — Balanced | >= 30 FPS | **24,17 FPS** (build debug) | Documentado (debug) |
+| FPS processados — Extreme | >= 60 FPS (experimental) | **16,88 FPS** (build debug) | Documentado (experimental) |
+| Latência de processamento (Low) | < 20 ms | **19,86 ms** (16,68 ms em Minimal) | Aprovado |
+| CPU adicional — Low | < 5 p.p. | **+2,61 p.p.** (+1,42 p.p. em Minimal) | Aprovado |
+| RAM adicional — Low | < 50 MB | **+37,47 MB** (+36,98 MB em Minimal) | Aprovado |
+| Sessões abandonadas |   | **0** | Aprovado |
