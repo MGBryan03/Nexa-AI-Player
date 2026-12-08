@@ -18,6 +18,10 @@ function mapStateTone(state: CapabilityState): "success" | "warning" | "destruct
   }
 }
 
+function fmtNum(val: unknown, digits = 1): string {
+  return typeof val === "number" && Number.isFinite(val) ? val.toFixed(digits) : "0.0";
+}
+
 function formatGibFromMb(mb: number | null | undefined): string {
   if (mb === null || mb === undefined || Number.isNaN(mb)) return "Capacidade não exposta";
   return `${(mb / 1024).toFixed(1)} GB (${Math.round(mb)} MB)`;
@@ -109,7 +113,7 @@ export function HardwareTelemetryPanel({ backendConnected }: { backendConnected:
                   {"Clock Máx.: " + (info.cpu.max_freq_mhz ? Math.round(info.cpu.max_freq_mhz) + " MHz" : "Não exposto")}
                 </span>
                 <span>
-                  {"Uso CPU: " + (metrics ? metrics.cpu.usage_percent.toFixed(1) + "%" : "Aguardando amostra")}
+                  {"Uso CPU: " + (metrics ? fmtNum(metrics.cpu?.usage_percent, 1) + "%" : "Aguardando amostra")}
                 </span>
                 <span>
                   {"Temp. CPU: " + (metrics?.cpu.temperature_celsius !== null && metrics?.cpu.temperature_celsius !== undefined ? metrics.cpu.temperature_celsius + " °C" : "Indisponível no driver")}
@@ -132,17 +136,17 @@ export function HardwareTelemetryPanel({ backendConnected }: { backendConnected:
                   <div className="flex justify-between gap-2">
                     <span>RAM Sistema em Uso:</span>
                     <span className="text-foreground">
-                      {(metrics.ram.used_mb / 1024).toFixed(1) + " / " + (metrics.ram.total_mb / 1024).toFixed(1) + " GB (" + metrics.ram.usage_percent.toFixed(1) + "%)"}
+                      {fmtNum((metrics.ram?.used_mb ?? 0) / 1024, 1) + " / " + fmtNum((metrics.ram?.total_mb ?? 0) / 1024, 1) + " GB (" + fmtNum(metrics.ram?.usage_percent, 1) + "%)"}
                     </span>
                   </div>
                   <div className="flex justify-between gap-2">
                     <span>Total Agregado Nexa (RSS):</span>
-                    <span className="text-foreground">{metrics.ram.nexa_processes.nexa_aggregate_rss_mb.toFixed(1) + " MB"}</span>
+                    <span className="text-foreground">{fmtNum(metrics.ram?.nexa_processes?.nexa_aggregate_rss_mb, 1) + " MB"}</span>
                   </div>
                   <div className="flex justify-between gap-2">
                     <span>Backend Python / Host Rust:</span>
                     <span className="text-foreground">
-                      {metrics.ram.nexa_processes.python_backend_rss_mb.toFixed(1) + " MB / " + (metrics.ram.nexa_processes.rust_host_rss_mb !== null ? metrics.ram.nexa_processes.rust_host_rss_mb.toFixed(1) + " MB" : "Não exposto")}
+                      {fmtNum(metrics.ram?.nexa_processes?.python_backend_rss_mb, 1) + " MB / " + (typeof metrics.ram?.nexa_processes?.rust_host_rss_mb === "number" ? fmtNum(metrics.ram.nexa_processes.rust_host_rss_mb, 1) + " MB" : "Não exposto")}
                     </span>
                   </div>
                 </div>

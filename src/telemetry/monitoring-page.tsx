@@ -19,6 +19,14 @@ import { PerformanceChart } from "@/components/nexa/performance-chart";
 import { useBackendTelemetry } from "@/hooks/useBackendTelemetry";
 import { HardwareTelemetryPanel } from "@/components/HardwareTelemetryPanel";
 
+function fmtFixed(val: unknown, digits = 1): string {
+  return typeof val === "number" && Number.isFinite(val) ? val.toFixed(digits) : "0.0";
+}
+
+function fmtRound(val: unknown): number {
+  return typeof val === "number" && Number.isFinite(val) ? Math.round(val) : 0;
+}
+
 export function MonitoringPage() {
   const uiLogs = useAppStore((s) => s.logs);
   const backend = useBackendTelemetry();
@@ -132,7 +140,7 @@ export function MonitoringPage() {
                     <Cpu className="h-3.5 w-3.5 text-primary" />
                   </div>
                   <div className="mt-1 font-mono text-lg font-semibold">
-                    {backend.metrics.cpu_percent.toFixed(1)}%
+                    {fmtFixed(backend.metrics.cpu_percent, 1)}%
                   </div>
                   <div className="text-[11px] text-muted-foreground">
                     {backend.systemInfo
@@ -147,11 +155,11 @@ export function MonitoringPage() {
                     <Activity className="h-3.5 w-3.5 text-success" />
                   </div>
                   <div className="mt-1 font-mono text-lg font-semibold">
-                    {backend.metrics.ram_percent.toFixed(1)}%
+                    {fmtFixed(backend.metrics.ram_percent, 1)}%
                   </div>
                   <div className="text-[11px] text-muted-foreground">
-                    {Math.round(backend.metrics.ram_used_mb)} /{" "}
-                    {Math.round(backend.metrics.ram_total_mb)} MB
+                    {fmtRound(backend.metrics.ram_used_mb)} /{" "}
+                    {fmtRound(backend.metrics.ram_total_mb)} MB
                   </div>
                 </div>
 
@@ -161,11 +169,11 @@ export function MonitoringPage() {
                     <HardDrive className="h-3.5 w-3.5 text-sky-400" />
                   </div>
                   <div className="mt-1 font-mono text-lg font-semibold">
-                    {backend.metrics.disk_percent.toFixed(1)}%
+                    {fmtFixed(backend.metrics.disk_percent, 1)}%
                   </div>
                   <div className="text-[11px] text-muted-foreground">
-                    {backend.metrics.disk_used_gb.toFixed(1)} /{" "}
-                    {backend.metrics.disk_total_gb.toFixed(1)} GB
+                    {fmtFixed(backend.metrics.disk_used_gb, 1)} /{" "}
+                    {fmtFixed(backend.metrics.disk_total_gb, 1)} GB
                   </div>
                 </div>
               </div>
@@ -195,7 +203,7 @@ export function MonitoringPage() {
               <span>RAM / GPU</span>
               <strong>
                 {backend.metrics
-                  ? `${Math.round(backend.metrics.ram_used_mb)} MB / GPU: ${backend.metrics.gpu.status}`
+                  ? `${fmtRound(backend.metrics.ram_used_mb)} MB / GPU: ${backend.metrics.gpu.status}`
                   : "— / —"}
               </strong>
             </div>
