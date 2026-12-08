@@ -39,6 +39,7 @@ commands.allow = [
   "capture_report_backend_unavailable",
   "capture_apply_resource_state",
   "capture_set_resource_budget",
+  "capture_estimate_session_cost",
   "vision_get_status",
   "vision_start",
   "vision_stop",

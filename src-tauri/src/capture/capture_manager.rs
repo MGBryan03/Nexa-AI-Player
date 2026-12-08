@@ -46,14 +46,15 @@ use super::capture_types::{
     frame_buffer_bytes, scale_to_limit, CaptureCapabilities, CaptureConfig, CaptureDiagnostics,
     CaptureEventKind, CaptureEventPayload, CaptureSessionInfo, CaptureState, CaptureStatistics,
     CaptureStatus, CaptureTransition, FrameAvailability, PixelFormat, PreviewFrame, ResourceBudget,
-    ResourcePressure, SessionCostEstimate, SuspensionReason, MAX_EVENT_HISTORY, MAX_RECENT_ERRORS,
+    ResourcePressure, SessionCostEstimate, SuspensionReason, TelemetryAvailability, MAX_EVENT_HISTORY,
+    MAX_RECENT_ERRORS,
 };
 use super::capture_validator::{
     revalidate_source, snapshot_matches, validate_source, AuthorizedSource, SourceCheck,
 };
 use super::capture_wgc::WgcCaptureProvider;
 use super::frame_buffer::{FrameBuffer, PushOutcome};
-use super::frame_scheduler::{effective_config_with_telemetry, FrameScheduler};
+use super::frame_scheduler::{resolve_effective_config, EffectiveConfigDecision, FrameScheduler};
 use super::frame_transport::FrameTransport;
 use crate::windows::window_types::WindowTrackingState;
 use crate::windows::WindowManager;
@@ -156,30 +157,88 @@ pub enum ShutdownState {
     StopFailed,
 }
 
-/// Confirmação de prévia apresentada no canvas (Fase 08.3, item 13).
+/// Confirmação de prévia apresentada no canvas (Fase 08.3, item 13;
+/// Fase 08.4, item 13).
 ///
-/// A identificação completa (sessão, gerações, sequência) é o que
-/// valida a confirmação: uma confirmação válida corresponde a um quadro
-/// efetivamente entregue naquela sessão e ainda não contabilizado.
-/// Os campos de identidade são `Option` por compatibilidade com o
-/// comando IPC atual (que envia só `sequence`): sem eles, a validação
-/// usa só a sequência dentro da sessão ativa.
+/// A identificação completa (sessão, gerações, sequência) é OBRIGATÓRIA
+/// no caminho de produção: os três campos de identidade NÃO são mais
+/// `Option` — o comando IPC `capture_note_preview_presented` exige
+/// `session_id`, `session_generation` e `config_generation`, e uma
+/// chamada sem eles é rejeitada pelo Tauri antes de chegar aqui. Uma
+/// confirmação parcial, portanto, não existe mais neste tipo: qualquer
+/// divergência de identidade descarta a confirmação silenciosamente
+/// (`Ok`, sem contar).
+///
+/// A contagem mede o DESENHO confirmado no canvas pelo frontend — NÃO a
+/// apresentação física efetiva pelo compositor do Windows, que o sistema
+/// não consegue medir (não há callback do compositor). Não existe
+/// métrica de apresentação física neste contrato: onde ela seria
+/// necessária, o valor é a ausência da métrica, nunca um número com
+/// precisão que o sistema não tem.
 #[derive(Debug, Clone, Default)]
 pub struct PreviewConfirmation {
-    pub session_id: Option<String>,
-    pub session_generation: Option<u64>,
-    pub config_generation: Option<u64>,
+    pub session_id: String,
+    pub session_generation: u64,
+    pub config_generation: u64,
     pub sequence: u64,
 }
 
+/// Decisão de aplicabilidade de uma concessão de orçamento
+/// (Fase 08.4, item 7.2).
+enum GrantDecision {
+    /// A concessão pode ser aplicada à sessão ativa.
+    Apply,
+    /// A concessão deve ser descartada (o motivo vai para o diagnóstico).
+    Discard(String),
+}
+
+/// Diagnóstico de encerramento sem bloqueio (Fase 08.4, item 11).
+///
+/// O registro de diagnóstico após um timeout de encerramento NÃO pode
+/// depender do bloqueio interno (`inner`), que pode estar retido pela
+/// operação gráfica que causou o timeout. Este canal é separado:
+/// - `timeout_count` é um contador ATÔMICO (lock-free) — o sinal
+///   primário de que o encerramento atingiu o timeout.
+/// - `notes` usa um bloqueio PRÓPRIO, que NUNCA é adquirido pela thread
+///   de fundo nem por nenhuma operação gráfica (só pelo caminho de
+///   encerramento) e é acessado com `try_lock` — nunca com espera.
+///   Se o `try_lock` falhar, o contador atômico ainda registra o evento.
+#[derive(Debug, Default)]
+struct ShutdownDiagnostics {
+    timeout_count: AtomicU64,
+    notes: Mutex<Vec<String>>,
+}
+
+impl ShutdownDiagnostics {
+    /// Registra um timeout de encerramento sem aguardar nenhum bloqueio
+    /// da operação que causou o timeout.
+    fn record_timeout(&self, message: String) {
+        self.timeout_count.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut notes) = self.notes.try_lock() {
+            notes.push(message);
+            while notes.len() > MAX_RECENT_ERRORS {
+                notes.remove(0);
+            }
+        }
+    }
+
+    fn timeout_count(&self) -> u64 {
+        self.timeout_count.load(Ordering::SeqCst)
+    }
+
+    fn notes(&self) -> Vec<String> {
+        self.notes.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
 /// Resultado da validação de admissão contra o orçamento (Fase 08.3,
-/// item 10).
+/// item 10; Fase 08.4, item 6: a admissão usa a política central —
+/// `Admitted` já carrega a configuração autorizada, que pode ser a
+/// reduzida quando o orçamento só admite ela).
 enum Admission {
-    /// Custo cabe no orçamento concedido (ou não há concessão conhecida).
-    Admitted(SessionCostEstimate),
-    /// Custo excede o concedido com a configuração pedida, mas cabe com
-    /// a configuração reduzida (limites conservadores).
-    Reduced(CaptureConfig, SessionCostEstimate),
+    /// Custo cabe no orçamento concedido (ou não há concessão conhecida),
+    /// com a configuração autorizada e o custo admitido.
+    Admitted(CaptureConfig, SessionCostEstimate),
     /// Custo excede o orçamento (global ou concedido) mesmo reduzido.
     Rejected(String),
 }
@@ -224,6 +283,14 @@ struct ActiveSession {
 struct CaptureInner {
     active: Option<ActiveSession>,
     config_requested: CaptureConfig,
+    /// Último estado operacional REPORTADO pelo Resource Management
+    /// Engine. Este valor SÓ é confiável quando a telemetria está
+    /// confirmada (`telemetry == Available`): antes da primeira
+    /// confirmação, o valor inicial `Normal` é uma ausência de dados,
+    /// nunca normalidade confirmada — a política central aplica os
+    /// limites conservadores até a confirmação (Fase 08.4, item 8).
+    /// `last_confirmed_pressure` é a fonte da verdade sobre o que foi
+    /// confirmado.
     resource_state: ResourcePressure,
     /// Última pressão CONFIRMADA pelo Resource Management Engine
     /// (Fase 08.3, item 5): `None` até a primeira telemetria válida.
@@ -236,22 +303,30 @@ struct CaptureInner {
     /// (Fase 08.3, item 5): durante a janela de recuperação, a
     /// configuração efetiva é limitada (FPS ≤ 15) — recuperação gradual.
     telemetry_recovered_at: Option<Instant>,
-    /// Telemetria de recursos indisponível (v0.8.2, modo degradado): o
-    /// frontend avisou que o backend Python não envia telemetria fresca
-    /// (ou que o status de recursos nunca foi carregado). NÃO bloqueia
-    /// novas capturas nem suspende a sessão ativa — o espelhamento
-    /// continua com aviso visível na interface. O bloqueio continua
-    /// valendo apenas para pressão crítica confirmada
-    /// (`resource_state.suspends_capture()`).
-    telemetry_unavailable: bool,
+    /// Disponibilidade da telemetria de recursos (Fase 08.4, item 8):
+    /// nasce `Unknown` — DESCONHECIDA até a primeira confirmação do
+    /// frontend/backend. A ausência de dados nunca é tratada como
+    /// disponível: enquanto desconhecida, a política conservadora vale
+    /// (como indisponível). `Available` só após confirmação explícita
+    /// (`report_backend_unavailable(false)`); `Unavailable` quando o
+    /// backend avisa que está sem telemetria fresca.
+    telemetry: TelemetryAvailability,
     /// Orçamento CONCEDIDO pelo Resource Management Engine (Fase 08.3,
-    /// item 10): limites dinâmicos de RAM/VRAM para a admissão. Sem
-    /// concessão conhecida (`ResourceBudget::unknown`), só o teto global
-    /// de segurança limita — VRAM desconhecida nunca é tratada como zero.
+    /// item 10; identidade Fase 08.4, item 7.2): limites dinâmicos de
+    /// RAM/VRAM para a admissão, com identidade da sessão beneficiada e
+    /// revisão. Sem concessão conhecida (`ResourceBudget::unknown`), só
+    /// o teto global de segurança limita — VRAM desconhecida nunca é
+    /// tratada como zero.
     granted_budget: ResourceBudget,
-    /// Reserva da sessão ativa (Fase 08.3, item 10): custo estimado
-    /// admitido no `start()` (ou na última reconfiguração). Liberada
-    /// (`None`) em todo encerramento da sessão.
+    /// Última revisão de orçamento APLICADA à sessão ativa
+    /// (Fase 08.4, item 7.2): concessões com revisão menor ou igual a
+    /// esta são obsoletas e descartadas. Zerada a cada nova sessão —
+    /// a revisão é ordenada POR SESSÃO, nunca entre sessões.
+    last_budget_revision: u64,
+    /// Reserva da sessão ativa (Fase 08.3, item 10; Fase 08.4,
+    /// item 7.2): custo estimado admitido — atualizado SEMPRE que a
+    /// configuração efetiva ou as dimensões nativas mudam (não só na
+    /// inicialização). Liberada (`None`) em todo encerramento da sessão.
     active_reservation: Option<SessionCostEstimate>,
     transitions: VecDeque<CaptureTransition>,
     recent_errors: VecDeque<String>,
@@ -270,6 +345,9 @@ pub struct CaptureManager {
     /// é mantido em `background_thread` mesmo após timeout — nunca
     /// descartado sem acompanhamento.
     shutdown_state: Mutex<ShutdownState>,
+    /// Diagnóstico de encerramento sem bloqueio (Fase 08.4, item 11):
+    /// registra timeouts sem depender do bloqueio interno.
+    shutdown_diagnostics: ShutdownDiagnostics,
     session_generation: AtomicU64,
     frame_id_counter: AtomicU64,
 }
@@ -379,8 +457,9 @@ impl CaptureManager {
                 resource_state: ResourcePressure::Normal,
                 last_confirmed_pressure: None,
                 telemetry_recovered_at: None,
-                telemetry_unavailable: false,
+                telemetry: TelemetryAvailability::Unknown,
                 granted_budget: ResourceBudget::unknown(),
+                last_budget_revision: 0,
                 active_reservation: None,
                 transitions: VecDeque::new(),
                 recent_errors: VecDeque::new(),
@@ -391,6 +470,7 @@ impl CaptureManager {
             stopping: AtomicBool::new(false),
             background_thread: Mutex::new(None),
             shutdown_state: Mutex::new(ShutdownState::Running),
+            shutdown_diagnostics: ShutdownDiagnostics::default(),
             session_generation: AtomicU64::new(0),
             frame_id_counter: AtomicU64::new(0),
         }
@@ -446,28 +526,158 @@ impl CaptureManager {
         self.inner.lock().map(|g| g.active_reservation).unwrap_or(None)
     }
 
-    /// Configuração efetiva resolvida (Fase 08.3, item 5): aplica o
-    /// orçamento efetivo quando a telemetria está disponível, os limites
-    /// conservadores quando indisponível, e a recuperação gradual
-    /// (FPS ≤ 15) na janela após o retorno da telemetria.
+    /// Quantas vezes o encerramento atingiu o timeout (Fase 08.4,
+    /// item 11): contador atômico, legível sem nenhum bloqueio.
+    pub fn shutdown_timeout_count(&self) -> u64 {
+        self.shutdown_diagnostics.timeout_count()
+    }
+
+    /// Configuração efetiva resolvida pela POLÍTICA CENTRAL
+    /// (Fase 08.4, item 6): solicitada + pressão + telemetria +
+    /// orçamento concedido + dimensões nativas — a MESMA política usada
+    /// por `start`, `set_granted_budget`, `tick`, `apply_resource_state`
+    /// e `report_backend_unavailable`. Nenhum caminho recalcula a
+    /// configuração por conta própria.
     ///
-    /// A pressão registrada (`resource_state`) SÓ é confiável quando
-    /// veio de telemetria: sem telemetria, um `Normal` defasado nunca
-    /// sustenta um perfil alto — os limites conservadores valem qualquer
-    /// que seja o estado registrado.
-    fn resolved_effective_config(&self, inner: &CaptureInner, requested: &CaptureConfig) -> CaptureConfig {
-        let telemetry_available = !inner.telemetry_unavailable;
-        let recovering = telemetry_available
+    /// A pressão registrada (`resource_state`) SÓ é confiável quando a
+    /// telemetria está confirmada; sem confirmação, os limites
+    /// conservadores valem qualquer que seja o estado registrado.
+    fn resolve_effective(
+        &self,
+        inner: &CaptureInner,
+        requested: &CaptureConfig,
+        native_width: u32,
+        native_height: u32,
+    ) -> EffectiveConfigDecision {
+        let recovering = inner.telemetry == TelemetryAvailability::Available
             && inner
                 .telemetry_recovered_at
                 .is_some_and(|at| at.elapsed() < Duration::from_millis(TELEMETRY_RECOVERY_WINDOW_MS));
-        effective_config_with_telemetry(requested, inner.resource_state, telemetry_available, recovering)
+        resolve_effective_config(
+            requested,
+            inner.resource_state,
+            inner.telemetry,
+            recovering,
+            &inner.granted_budget,
+            native_width,
+            native_height,
+        )
+    }
+
+    /// Configuração efetiva para exibição (sem sessão ativa): a política
+    /// central com as dimensões solicitadas como aproximação das
+    /// dimensões nativas (não há origem para medir). Um orçamento que
+    /// nem a reduzida admite devolve a reduzida para exibição.
+    fn effective_for_display(&self, inner: &CaptureInner, requested: &CaptureConfig) -> CaptureConfig {
+        match self.resolve_effective(inner, requested, requested.max_width, requested.max_height) {
+            EffectiveConfigDecision::Authorized(config) | EffectiveConfigDecision::OverBudget(config) => config,
+        }
+    }
+
+    /// Reserva de recursos de uma sessão ativa (Fase 08.4, item 7.2):
+    /// custo estimado da configuração efetiva ATUAL com as dimensões
+    /// NATIVAS ATUAIS (`expected_width/height`, a superfície real do
+    /// provedor — não a geometria externa da janela) — recalculada
+    /// sempre que a configuração ou as dimensões mudam, nunca só na
+    /// inicialização.
+    fn reservation_for(active: &ActiveSession) -> Option<SessionCostEstimate> {
+        estimate_session_cost(
+            active.expected_width,
+            active.expected_height,
+            &active.session.config_effective,
+        )
+    }
+
+    /// Aplica a decisão da política central a uma sessão ativa
+    /// (Fase 08.4, item 6) — sem decidir transições de estado (o
+    /// chamador suspende/retoma conforme o contexto):
+    /// - `Authorized`: limpa o motivo `BudgetExceeded` (orçamento
+    ///   recuperado — NUNCA anula outros motivos de suspensão) e aplica
+    ///   a configuração autorizada (que pode ser MAIOR que a anterior,
+    ///   quando o orçamento se recuperou).
+    /// - `OverBudget`: aplica a configuração reduzida (para operar
+    ///   dentro do orçamento enquanto suspensa) e adiciona o motivo
+    ///   `BudgetExceeded`.
+    fn apply_budget_decision(active: &mut ActiveSession, decision: EffectiveConfigDecision) {
+        match decision {
+            EffectiveConfigDecision::Authorized(config) => {
+                active.session.clear_suspension(SuspensionReason::BudgetExceeded);
+                Self::apply_effective_config(active, config);
+            }
+            EffectiveConfigDecision::OverBudget(reduced) => {
+                Self::apply_effective_config(active, reduced);
+                active.session.add_suspension(SuspensionReason::BudgetExceeded);
+            }
+        }
+    }
+
+    /// Valida a identidade de uma concessão de orçamento contra a sessão
+    /// ativa (Fase 08.4, item 7.2). Sem sessão ativa, a concessão fica
+    /// armazenada e é validada no `start()` contra a sessão nova.
+    fn check_grant_identity(&self, inner: &CaptureInner, budget: &ResourceBudget) -> GrantDecision {
+        let Some(active) = inner.active.as_ref() else {
+            return GrantDecision::Apply;
+        };
+        if let Some(session_id) = &budget.session_id {
+            if session_id != &active.session.session_id {
+                return GrantDecision::Discard(format!(
+                    "concessão da sessão {session_id} (sessão ativa: {}).",
+                    active.session.session_id
+                ));
+            }
+            if let Some(generation) = budget.session_generation {
+                if generation != active.session.generation {
+                    return GrantDecision::Discard(format!(
+                        "concessão da geração {generation} (geração ativa: {}).",
+                        active.session.generation
+                    ));
+                }
+            }
+        } else {
+            // Chamada legada, sem identidade: só aplica se NÃO houver
+            // conflito com uma concessão identificada já aplicada a esta
+            // sessão — uma concessão sem identidade nunca sobrescreve
+            // uma concessão identificada (pode ser uma resposta antiga
+            // de outra sessão).
+            if let Some(stored) = &inner.granted_budget.session_id {
+                if stored == &active.session.session_id {
+                    return GrantDecision::Discard(
+                        "concessão sem identidade não substitui a concessão identificada da sessão ativa.".to_string(),
+                    );
+                }
+            }
+        }
+        if let Some(revision) = budget.budget_revision {
+            if revision <= inner.last_budget_revision {
+                return GrantDecision::Discard(format!(
+                    "revisão {revision} obsoleta (última revisão aplicada: {}).",
+                    inner.last_budget_revision
+                ));
+            }
+        }
+        GrantDecision::Apply
     }
 
     /// Aplica uma configuração efetiva a uma sessão ativa (Fase 08.3,
-    /// item 5): só toca no scheduler/buffer quando a configuração
-    /// REALMENTE mudou — `set_target_fps` reinicia a fase do scheduler,
-    /// e reiniciá-la a cada tick quebraria a taxa de FPS.
+    /// item 5; Fase 08.4, itens 8 e 12): só toca no scheduler/buffer
+    /// quando a configuração REALMENTE mudou — `set_target_fps` reinicia
+    /// a fase do scheduler, e reiniciá-la a cada tick quebraria a taxa
+    /// de FPS.
+    ///
+    /// Fase 08.4 (item 8): além do teto de bytes, a CAPACIDADE efetiva
+    /// do `FrameBuffer` (número de posições) também é atualizada —
+    /// limitar só em bytes não garante no máximo 2 quadros quando as
+    /// imagens são menores que a resolução máxima.
+    ///
+    /// Fase 08.4 (item 12): a mudança efetiva da configuração processada
+    /// invalida os quadros anteriores — buffer e prévia publicada são
+    /// descartados, mesmo com o frame pool nativo inalterado (buffers
+    /// antigos, de outras dimensões processadas, nunca são reutilizados).
+    /// A geração de configuração (`config_generation`) NÃO é incrementada
+    /// aqui: ela acompanha a geração do frame pool, carimbada pelo
+    /// provedor em cada quadro — incrementá-la sem reconfigurar o pool
+    /// faria TODOS os quadros seguintes serem descartados como de
+    /// geração anterior.
     fn apply_effective_config(active: &mut ActiveSession, effective: CaptureConfig) {
         if effective == active.session.config_effective {
             return;
@@ -477,6 +687,34 @@ impl CaptureManager {
         active.buffer.set_max_bytes(
             effective.max_buffers as u64 * frame_buffer_bytes(effective.max_width, effective.max_height),
         );
+        let _ = active.buffer.resize(effective.max_buffers);
+        active.buffer.clear();
+        active.transport.clear();
+    }
+
+    /// Portão CENTRAL de autorização para TODOS os consumidores de
+    /// quadros (Fase 08.4, item 9): identidade · sessão · geração ·
+    /// estado · revogação. `get_preview_frame` e
+    /// `latest_frame_for_consumer` passam por ele — nenhum consumidor
+    /// tem caminho alternativo que contorne as verificações.
+    fn authorize_frame_delivery(&self, active: &ActiveSession) -> CaptureResult<()> {
+        if active.session.state != CaptureState::Capturing {
+            return Err(CaptureError::invalid_state(format!(
+                "entrega de quadros exige captura em andamento (estado atual: {:?}).",
+                active.session.state
+            )));
+        }
+        if active.session.has_suspension(SuspensionReason::AuthorizationRevoked) {
+            return Err(CaptureError::unauthorized(
+                "autorização revogada — entrega de quadros bloqueada.",
+            ));
+        }
+        if self.authorization_revoked(&active.source) {
+            return Err(CaptureError::unauthorized(
+                "autorização revogada — seleção alterada; entrega de quadros bloqueada.",
+            ));
+        }
+        Ok(())
     }
 
     /// Revalidação COMPLETA da autorização contra um snapshot atômico
@@ -548,7 +786,7 @@ impl CaptureManager {
                 inner.resource_state
             )));
         }
-        if inner.telemetry_unavailable {
+        if inner.telemetry != TelemetryAvailability::Available {
             if let Some(last) = inner.last_confirmed_pressure {
                 if last.suspends_capture() {
                     return Err(CaptureError::invalid_state(
@@ -561,22 +799,33 @@ impl CaptureManager {
     }
 
     /// Valida a admissão de uma configuração contra o teto global e
-    /// contra o orçamento CONCEDIDO (Fase 08.3, item 10).
+    /// contra o orçamento CONCEDIDO (Fase 08.3, item 10; Fase 08.4,
+    /// item 6: a admissão usa a POLÍTICA CENTRAL — a configuração
+    /// efetiva já nasce validada contra o orçamento, e a redução por
+    /// orçamento acontece dentro da política, não aqui).
     ///
-    /// Ordem: teto global de segurança (256 MiB) → orçamento concedido
-    /// (RAM e VRAM separadas; concessão desconhecida não limita) →
-    /// tentativa com a configuração reduzida (limites conservadores) →
-    /// rejeição. O custo inclui frame pool, staging, buffers processados
-    /// e prévia, com matemática com checagem de overflow.
+    /// Ordem: política central (perfil + pressão + telemetria +
+    /// orçamento concedido + dimensões nativas) → teto global de
+    /// segurança (256 MiB) sobre a configuração autorizada → admissão.
+    /// O custo inclui frame pool, staging, buffers processados e prévia,
+    /// com matemática com checagem de overflow.
     fn admission_for(
         &self,
         inner: &CaptureInner,
         width: u32,
         height: u32,
         requested: &CaptureConfig,
-        effective: &CaptureConfig,
     ) -> Admission {
-        if estimate_session_bytes(width, height, effective).is_none() {
+        let effective = match self.resolve_effective(inner, requested, width, height) {
+            EffectiveConfigDecision::Authorized(config) => config,
+            EffectiveConfigDecision::OverBudget(_) => {
+                return Admission::Rejected(
+                    "orçamento concedido insuficiente para a sessão (nem a configuração reduzida cabe no orçamento)."
+                        .to_string(),
+                );
+            }
+        };
+        if estimate_session_bytes(width, height, &effective).is_none() {
             return Admission::Rejected(format!(
                 "custo estimado da captura ({}x{} + buffers) excede o orçamento de {} MiB.",
                 width,
@@ -584,37 +833,12 @@ impl CaptureManager {
                 super::capture_types::MAX_CAPTURE_BYTES / (1024 * 1024)
             ));
         }
-        let Some(cost) = estimate_session_cost(width, height, effective) else {
+        let Some(cost) = estimate_session_cost(width, height, &effective) else {
             return Admission::Rejected(
                 "custo estimado da captura com overflow — admissão recusada.".to_string(),
             );
         };
-        if check_budget(&cost, &inner.granted_budget).is_ok() {
-            return Admission::Admitted(cost);
-        }
-        let budget_error = check_budget(&cost, &inner.granted_budget).unwrap_err();
-        // Orçamento concedido insuficiente: tenta a configuração
-        // reduzida (limites conservadores) antes de rejeitar.
-        let reduced = effective_config_with_telemetry(requested, inner.resource_state, false, false);
-        if reduced == *effective {
-            return Admission::Rejected(format!("orçamento concedido insuficiente: {budget_error}"));
-        }
-        if estimate_session_bytes(width, height, &reduced).is_none() {
-            return Admission::Rejected(format!(
-                "orçamento concedido insuficiente ({budget_error}); a configuração reduzida também excede o teto global."
-            ));
-        }
-        let Some(reduced_cost) = estimate_session_cost(width, height, &reduced) else {
-            return Admission::Rejected(
-                "orçamento concedido insuficiente; custo reduzido com overflow.".to_string(),
-            );
-        };
-        if check_budget(&reduced_cost, &inner.granted_budget).is_ok() {
-            return Admission::Reduced(reduced, reduced_cost);
-        }
-        Admission::Rejected(format!(
-            "orçamento concedido insuficiente mesmo com configuração reduzida: {budget_error}"
-        ))
+        Admission::Admitted(effective, cost)
     }
 
     /// Encerra uma sessão ativa com erro controlado, sem abandoná-la
@@ -928,11 +1152,12 @@ impl CaptureManager {
                 ),
             ));
         }
-        // Fase 08.3 (item 5): telemetria indisponível NÃO bloqueia o
-        // início (modo degradado), MAS uma pressão crítica previamente
-        // confirmada permanece bloqueada até recuperação confiável — a
-        // falta de telemetria nunca apaga uma suspensão confirmada.
-        if inner.telemetry_unavailable {
+        // Fase 08.3 (item 5): telemetria indisponível OU DESCONHECIDA
+        // NÃO bloqueia o início (modo degradado), MAS uma pressão
+        // crítica previamente confirmada permanece bloqueada até
+        // recuperação confiável — a falta de telemetria nunca apaga uma
+        // suspensão confirmada.
+        if inner.telemetry != TelemetryAvailability::Available {
             if let Some(last) = inner.last_confirmed_pressure {
                 if last.suspends_capture() {
                     return Err(CaptureError::new(
@@ -945,28 +1170,38 @@ impl CaptureManager {
                 }
             }
         }
-        // v0.8.2 (modo degradado): a falta de telemetria
-        // (`telemetry_unavailable`) NÃO bloqueia o início — o espelhamento
-        // é nativo (WGC) e funciona sem o backend Python; a interface
-        // exibe o aviso. O bloqueio acima continua valendo para pressão
-        // crítica confirmada.
+        // v0.8.2 (modo degradado): a falta de telemetria NÃO bloqueia o
+        // início — o espelhamento é nativo (WGC) e funciona sem o
+        // backend Python; a interface exibe o aviso. O bloqueio acima
+        // continua valendo para pressão crítica confirmada.
         if let Some(active) = inner.active.as_ref() {
             if !active.session.is_terminal() {
                 return Err(CaptureError::already_active(&active.session.session_id));
             }
         }
+        // Fase 08.4 (item 7.2): uma concessão IDENTIFICADA armazenada
+        // pertence SEMPRE a uma sessão anterior — o id de uma sessão nova
+        // é único e nunca coincide com ela. O orçamento antigo NÃO é
+        // reutilizado: é descartado antes da admissão (a revisão
+        // aplicada também zera — a ordenação é por sessão). Concessões
+        // legadas (sem identidade) seguem valendo para a sessão nova.
+        if inner.granted_budget.is_identified() {
+            self.record_error(
+                &mut inner,
+                "concessão de orçamento de sessão anterior descartada: o orçamento antigo não é reutilizado pela nova sessão.".to_string(),
+            );
+            inner.granted_budget = ResourceBudget::unknown();
+        }
+        inner.last_budget_revision = 0;
         let generation = self.session_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        // Fase 08.3 (item 5): a configuração efetiva aplica os limites
-        // conservadores quando a telemetria está indisponível.
-        let requested_effective = self.resolved_effective_config(&inner, &requested);
-        // Fase 08.3 (item 10): o custo da captura nativa é validado
-        // ANTES de criar a sessão — contra o teto global de segurança E
-        // contra o orçamento CONCEDIDO (RAM/VRAM separadas). Orçamento
-        // insuficiente → configuração reduzida, ou rejeição.
+        // Fase 08.3 (item 10) + Fase 08.4 (item 6): o custo da captura
+        // nativa é validado ANTES de criar a sessão — contra o teto
+        // global de segurança E contra o orçamento CONCEDIDO (RAM/VRAM
+        // separadas), pela POLÍTICA CENTRAL. Orçamento insuficiente →
+        // configuração reduzida, ou rejeição.
         let (effective, admitted_cost) =
-            match self.admission_for(&inner, source.width, source.height, &requested, &requested_effective) {
-                Admission::Admitted(cost) => (requested_effective, cost),
-                Admission::Reduced(config, cost) => (config, cost),
+            match self.admission_for(&inner, source.width, source.height, &requested) {
+                Admission::Admitted(config, cost) => (config, cost),
                 Admission::Rejected(reason) => {
                     return Err(CaptureError::new(CaptureErrorKind::ResourceExhausted, reason));
                 }
@@ -1260,7 +1495,7 @@ impl CaptureManager {
             None => (
                 CaptureState::Idle,
                 None,
-                self.resolved_effective_config(&inner, &inner.config_requested),
+                self.effective_for_display(&inner, &inner.config_requested),
                 false,
             ),
         };
@@ -1272,7 +1507,9 @@ impl CaptureManager {
             config_effective: effective,
             resource_state: inner.resource_state,
             manual_paused,
-            telemetry_unavailable: inner.telemetry_unavailable,
+            // Fase 08.4 (item 8): `true` = telemetria NÃO confirmada
+            // como disponível (desconhecida ou indisponível).
+            telemetry_unavailable: inner.telemetry != TelemetryAvailability::Available,
             revision: self.revision(),
         }
     }
@@ -1301,38 +1538,39 @@ impl CaptureManager {
         };
         let effective = match inner.active.as_ref() {
             Some(active) => active.session.config_effective.clone(),
-            None => self.resolved_effective_config(&inner, &inner.config_requested),
+            None => self.effective_for_display(&inner, &inner.config_requested),
         };
         (inner.config_requested.clone(), effective)
     }
 
     /// Atualiza parâmetros permitidos (item 19).
     ///
-    /// A configuração efetiva é recalculada com a pressão atual; FPS e
-    /// buffers passam a valer imediatamente. As dimensões efetivas valem
-    /// para a saída processada — o frame pool do provedor só é
-    /// reconfigurado quando a GEOMETRIA da origem muda (item 17).
+    /// A configuração efetiva é recalculada pela POLÍTICA CENTRAL
+    /// (Fase 08.4, item 6) com a pressão atual, a telemetria e o
+    /// orçamento concedido; FPS e buffers passam a valer imediatamente.
+    /// As dimensões efetivas valem para a saída processada — o frame
+    /// pool do provedor só é reconfigurado quando a GEOMETRIA da origem
+    /// muda (item 17).
     pub fn update_config(&self, config: CaptureConfig) -> CaptureResult<CaptureConfig> {
         config.validate().map_err(CaptureError::invalid_argument)?;
         let mut inner = self.inner.lock().map_err(|_| {
             CaptureError::initialization_failed("estado do Capture Manager indisponível.")
         })?;
         let requested = config.clone();
-        let resolved = self.resolved_effective_config(&inner, &config);
-        // Fase 08.3 (item 10): a nova configuração também é validada
-        // contra o orçamento concedido (com redução ou rejeição).
+        // Fase 08.3 (item 10) + Fase 08.4 (item 6): a nova configuração
+        // também é validada contra o orçamento concedido (com redução
+        // ou rejeição) pela política central.
         let effective = match inner.active.as_ref() {
             Some(active) => {
-                match self.admission_for(&inner, active.source.width, active.source.height, &requested, &resolved)
+                match self.admission_for(&inner, active.expected_width, active.expected_height, &requested)
                 {
-                    Admission::Admitted(_) => resolved,
-                    Admission::Reduced(config, _) => config,
+                    Admission::Admitted(config, _) => config,
                     Admission::Rejected(reason) => {
                         return Err(CaptureError::new(CaptureErrorKind::ResourceExhausted, reason));
                     }
                 }
             }
-            None => resolved,
+            None => self.effective_for_display(&inner, &requested),
         };
         inner.config_requested = config;
         if let Some(active) = inner.active.as_mut() {
@@ -1340,6 +1578,10 @@ impl CaptureManager {
             // Fase 08.1 (item 12): o teto de bytes acompanha a nova
             // configuração efetiva (aplicado em `apply_effective_config`).
             active.buffer.resize(effective.max_buffers)?;
+            // Fase 08.4 (item 7.2): a reserva acompanha a nova
+            // configuração efetiva.
+            let reservation = Self::reservation_for(active);
+            inner.active_reservation = reservation;
             let allocated = self.allocated_bytes(&active);
             active.stats.set_buffer(active.buffer.usage().0, active.buffer.usage().1, allocated);
         }
@@ -1375,14 +1617,36 @@ impl CaptureManager {
                 };
             }
         };
+        // Fase 08.4 (item 11): as notas de encerramento registradas sem
+        // bloqueio (timeouts) aparecem no diagnóstico junto com os erros
+        // recentes — o timeout de encerramento é verificável sem depender
+        // do bloqueio interno.
+        let mut recent_errors: Vec<String> = inner.recent_errors.iter().cloned().collect();
+        recent_errors.extend(self.shutdown_diagnostics.notes());
         CaptureDiagnostics {
             contract_version: super::capture_types::CAPTURE_CONTRACT_VERSION.to_string(),
             status,
             statistics,
             event_history: inner.transitions.iter().cloned().collect(),
-            recent_errors: inner.recent_errors.iter().cloned().collect(),
+            recent_errors,
             resource_state: inner.resource_state,
         }
+    }
+
+    /// Quadro mais recente para um consumidor (prévia visual, Vision
+    /// Manager, futuros consumidores).
+    ///
+    /// Fase 08.4 (item 9): passa pelo PORTÃO CENTRAL de autorização —
+    /// os MESMOS critérios da prévia visual (estado CAPTURING,
+    /// revogação, identidade). Verificar só CAPTURING não basta: um
+    /// consumidor com autorização revogada não recebe quadros por
+    /// nenhum caminho.
+    pub fn latest_frame_for_consumer(&self) -> Option<(u64, super::frame_buffer::FrameSlot)> {
+        let inner = self.inner.lock().ok()?;
+        let active = inner.active.as_ref()?;
+        self.authorize_frame_delivery(active).ok()?;
+        let slot = active.buffer.latest()?.clone();
+        Some((active.config_generation, slot))
     }
 
     /// Prévia visual do transporte binário limitado (item 19).
@@ -1390,16 +1654,10 @@ impl CaptureManager {
     /// `None` quando não há sessão ou não há quadro novo (o frontend não
     /// redesenha à toa). Limitada a `PREVIEW_MAX_FPS` e às dimensões de
     /// prévia — nunca um fluxo contínuo de quadros completos.
-    pub fn latest_frame_for_consumer(&self) -> Option<(u64, super::frame_buffer::FrameSlot)> {
-        let inner = self.inner.lock().ok()?;
-        let active = inner.active.as_ref()?;
-        if active.session.state != CaptureState::Capturing {
-            return None;
-        }
-        let slot = active.buffer.latest()?.clone();
-        Some((active.config_generation, slot))
-    }
-
+    ///
+    /// Fase 08.4 (item 9): a entrega passa pelo PORTÃO CENTRAL de
+    /// autorização (o mesmo de `latest_frame_for_consumer`) — estado,
+    /// revogação e identidade são verificados juntos antes de servir.
     pub fn get_preview_frame(&self) -> CaptureResult<Option<PreviewFrame>> {
         let mut inner = self.inner.lock().map_err(|_| {
             CaptureError::initialization_failed("estado do Capture Manager indisponível.")
@@ -1407,14 +1665,7 @@ impl CaptureManager {
         let Some(active) = inner.active.as_mut() else {
             return Ok(None);
         };
-        // Pausa manual ou suspensão: entrega suspensa (item 25) — a
-        // prévia só é servida durante a captura.
-        if active.session.state != CaptureState::Capturing {
-            return Ok(None);
-        }
-        // Fase 08.3 (item 8): a entrega de quadros é impedida assim que
-        // a autorização deixa de ser válida — sem esperar o próximo tick.
-        if self.authorization_revoked(&active.source) {
+        if self.authorize_frame_delivery(active).is_err() {
             return Ok(None);
         }
         let now = Instant::now();
@@ -1470,13 +1721,33 @@ impl CaptureManager {
                     active.session.clear_suspension(SuspensionReason::CriticalPressure);
                 }
             }
+            // Fase 08.4 (item 6): a configuração efetiva é resolvida
+            // pela POLÍTICA CENTRAL (a mesma de `tick` e
+            // `set_granted_budget`) — a pressão nova nunca desfaz uma
+            // redução por orçamento, e um orçamento insuficiente
+            // suspende com `BudgetExceeded` mesmo sem pressão crítica.
+            let requested = inner.config_requested.clone();
+            let decision = inner.active.as_ref().map(|active| {
+                self.resolve_effective(&inner, &requested, active.expected_width, active.expected_height)
+            });
+            let over_budget = matches!(decision, Some(EffectiveConfigDecision::OverBudget(_)));
+            if let Some(decision) = decision {
+                if let Some(active) = inner.active.as_mut() {
+                    Self::apply_budget_decision(active, decision);
+                }
+                let reservation = inner.active.as_ref().and_then(Self::reservation_for);
+                inner.active_reservation = reservation;
+            }
+            if transition_reason.is_none() && over_budget {
+                let suspends = inner.active.as_ref().is_some_and(|a| {
+                    matches!(a.session.state, CaptureState::Capturing | CaptureState::Reconfiguring)
+                });
+                if suspends {
+                    transition_reason = Some("orçamento concedido insuficiente para a sessão ativa.");
+                }
+            }
             if let Some(reason) = transition_reason {
                 self.apply_active_transition(&mut inner, CaptureState::Suspended, reason, &mut events);
-            }
-            let requested = inner.config_requested.clone();
-            let effective = self.resolved_effective_config(&inner, &requested);
-            if let Some(active) = inner.active.as_mut() {
-                Self::apply_effective_config(active, effective);
             }
         }
         let try_resume = state == ResourcePressure::Recovering;
@@ -1490,7 +1761,7 @@ impl CaptureManager {
 
     /// Informa que o backend Python está sem telemetria fresca (ou que a
     /// telemetria voltou) (Fase 08.1, item 11; v0.8.2, modo degradado;
-    /// Fase 08.3, item 5).
+    /// Fase 08.3, item 5; Fase 08.4, item 8).
     ///
     /// A ausência de telemetria NUNCA é convertida em NORMAL — o estado
     /// real continua visível no `CaptureStatus.telemetry_unavailable`
@@ -1505,12 +1776,22 @@ impl CaptureManager {
     /// (nunca liberada por falta de dados). Quando a telemetria volta,
     /// a recuperação é GRADUAL (FPS ≤ 15 por 1 s) e uma retomada
     /// pendente pode ocorrer (`resume_if_recovered`).
+    ///
+    /// Fase 08.4 (item 8): a telemetria nasce DESCONHECIDA — a primeira
+    /// confirmação (`unavailable: false`) NÃO abre janela de recuperação
+    /// gradual (não há estado anterior a recuperar, só a confirmação
+    /// inicial); a janela só vale para o retorno APÓS indisponibilidade
+    /// confirmada.
     pub fn report_backend_unavailable(&self, unavailable: bool) -> CaptureResult<CaptureStatus> {
         let mut inner = self.inner.lock().map_err(|_| {
             CaptureError::initialization_failed("estado do Capture Manager indisponível.")
         })?;
-        let was_unavailable = inner.telemetry_unavailable;
-        inner.telemetry_unavailable = unavailable;
+        let previous = inner.telemetry;
+        inner.telemetry = if unavailable {
+            TelemetryAvailability::Unavailable
+        } else {
+            TelemetryAvailability::Available
+        };
         if unavailable {
             inner.telemetry_recovered_at = None;
             // Telemetria perdida: reduz a configuração efetiva da sessão
@@ -1520,86 +1801,30 @@ impl CaptureManager {
                     active.session.add_suspension(SuspensionReason::CriticalPressure);
                 }
             }
-            let requested = inner.config_requested.clone();
-            let effective = self.resolved_effective_config(&inner, &requested);
-            if let Some(active) = inner.active.as_mut() {
-                Self::apply_effective_config(active, effective);
-            }
-        } else if was_unavailable {
-            // Telemetria de volta: inicia a janela de recuperação gradual.
+        } else if previous == TelemetryAvailability::Unavailable {
+            // Telemetria de volta após indisponibilidade CONFIRMADA:
+            // inicia a janela de recuperação gradual.
             inner.telemetry_recovered_at = Some(Instant::now());
-            let requested = inner.config_requested.clone();
-            let effective = self.resolved_effective_config(&inner, &requested);
-            if let Some(active) = inner.active.as_mut() {
-                Self::apply_effective_config(active, effective);
-            }
         }
-        let try_resume = !unavailable;
-        drop(inner);
-        if try_resume {
-            self.resume_if_recovered();
-        }
-        Ok(self.get_status())
-    }
-
-    /// Define o orçamento de recursos CONCEDIDO pelo Resource Management
-    /// Engine (Fase 08.3, item 10).
-    ///
-    /// Recebido via IPC (`capture_set_resource_budget`) quando o engine
-    /// avalia e concede RAM/VRAM ao consumidor `visual_capture`.
-    /// `None` = concessão desconhecida (nunca zero). Se uma sessão ativa
-    /// passar a exceder o novo orçamento, tenta a configuração reduzida;
-    /// se nem ela couber, a sessão é suspensa com `BudgetExceeded`.
-    pub fn set_granted_budget(&self, budget: ResourceBudget) -> CaptureResult<CaptureStatus> {
-        let mut inner = self.inner.lock().map_err(|_| {
-            CaptureError::initialization_failed("estado do Capture Manager indisponível.")
-        })?;
-        inner.granted_budget = budget;
-        let requested = inner.config_requested.clone();
-        let pressure = inner.resource_state;
-        // Decide com a sessão apenas emprestada; age depois, sem o
-        // empréstimo (sem conflito de bloqueios).
-        enum BudgetAction {
-            None,
-            Reduce(CaptureConfig),
-            Suspend,
-        }
-        let action = match inner.active.as_ref() {
-            Some(active) => {
-                let cost = estimate_session_cost(
-                    active.source.width,
-                    active.source.height,
-                    &active.session.config_effective,
-                );
-                let over_budget = cost.map_or(true, |c| check_budget(&c, &budget).is_err());
-                if !over_budget {
-                    BudgetAction::None
-                } else {
-                    let reduced =
-                        effective_config_with_telemetry(&requested, pressure, false, false);
-                    let reduced_cost =
-                        estimate_session_cost(active.source.width, active.source.height, &reduced);
-                    if reduced_cost.map_or(false, |c| check_budget(&c, &budget).is_ok()) {
-                        BudgetAction::Reduce(reduced)
-                    } else {
-                        BudgetAction::Suspend
-                    }
-                }
-            }
-            None => BudgetAction::None,
-        };
+        // Fase 08.4 (item 6): a configuração efetiva é resolvida pela
+        // POLÍTICA CENTRAL — a perda ou o retorno da telemetria nunca
+        // desfaz uma redução por orçamento, e um orçamento insuficiente
+        // suspende com `BudgetExceeded`.
         let mut events = Vec::new();
-        match action {
-            BudgetAction::None => {}
-            BudgetAction::Reduce(config) => {
+        if inner.active.is_some() {
+            let requested = inner.config_requested.clone();
+            let decision = inner.active.as_ref().map(|active| {
+                self.resolve_effective(&inner, &requested, active.expected_width, active.expected_height)
+            });
+            let over_budget = matches!(decision, Some(EffectiveConfigDecision::OverBudget(_)));
+            if let Some(decision) = decision {
                 if let Some(active) = inner.active.as_mut() {
-                    Self::apply_effective_config(active, config);
+                    Self::apply_budget_decision(active, decision);
                 }
+                let reservation = inner.active.as_ref().and_then(Self::reservation_for);
+                inner.active_reservation = reservation;
             }
-            BudgetAction::Suspend => {
-                if let Some(active) = inner.active.as_mut() {
-                    active.session.add_suspension(SuspensionReason::BudgetExceeded);
-                }
+            if over_budget {
                 let suspends = inner.active.as_ref().is_some_and(|a| {
                     matches!(a.session.state, CaptureState::Capturing | CaptureState::Reconfiguring)
                 });
@@ -1613,20 +1838,114 @@ impl CaptureManager {
                 }
             }
         }
+        let try_resume = !unavailable;
         drop(inner);
         self.emit_all(events);
+        if try_resume {
+            self.resume_if_recovered();
+        }
+        Ok(self.get_status())
+    }
+
+    /// Define o orçamento de recursos CONCEDIDO pelo Resource Management
+    /// Engine (Fase 08.3, item 10; Fase 08.4, itens 6 e 7.2).
+    ///
+    /// Recebido via IPC (`capture_set_resource_budget`) quando o engine
+    /// avalia e concede RAM/VRAM ao consumidor `visual_capture`.
+    /// `None` = concessão desconhecida (nunca zero). A concessão carrega
+    /// identidade (sessão, geração, revisão, sessão do backend):
+    /// concessões de sessão antiga ou com revisão obsoleta são
+    /// DESCARTADAS (diagnóstico registrado, orçamento anterior mantido);
+    /// concessões legadas (sem identidade) só aplicam quando não há
+    /// conflito com uma concessão identificada da sessão ativa.
+    ///
+    /// Efeitos sobre a sessão ativa, pela POLÍTICA CENTRAL (item 6):
+    /// - Orçamento suficiente → mantém a configuração autorizada.
+    /// - Orçamento reduzido → reduz a configuração.
+    /// - Orçamento insuficiente → suspende com `BudgetExceeded` (e
+    ///   libera recursos quando necessário — a configuração reduzida é
+    ///   aplicada enquanto suspensa).
+    /// - Orçamento recuperado → reavalia a suspensão (limpa APENAS
+    ///   `BudgetExceeded` — nunca outros motivos) e tenta a retomada
+    ///   (`resume_if_recovered`); a pressão crítica e a pausa manual
+    ///   continuam preservadas.
+    pub fn set_granted_budget(&self, budget: ResourceBudget) -> CaptureResult<CaptureStatus> {
+        let mut inner = self.inner.lock().map_err(|_| {
+            CaptureError::initialization_failed("estado do Capture Manager indisponível.")
+        })?;
+        // Fase 08.4 (item 7.2): identidade e revisão antes de qualquer
+        // aplicação — resposta de sessão antiga ou obsoleta é descartada.
+        if let GrantDecision::Discard(reason) = self.check_grant_identity(&inner, &budget) {
+            self.record_error(
+                &mut inner,
+                format!("concessão de orçamento descartada: {reason}"),
+            );
+            drop(inner);
+            return Ok(self.get_status());
+        }
+        if let Some(revision) = budget.budget_revision {
+            inner.last_budget_revision = revision;
+        }
+        inner.granted_budget = budget;
+        // Decide com a sessão apenas emprestada; age depois, sem o
+        // empréstimo (sem conflito de bloqueios).
+        let requested = inner.config_requested.clone();
+        let decision = inner.active.as_ref().map(|active| {
+            self.resolve_effective(&inner, &requested, active.expected_width, active.expected_height)
+        });
+        let over_budget = matches!(decision, Some(EffectiveConfigDecision::OverBudget(_)));
+        let had_budget_suspension = inner
+            .active
+            .as_ref()
+            .is_some_and(|a| a.session.has_suspension(SuspensionReason::BudgetExceeded));
+        let mut events = Vec::new();
+        if let Some(decision) = decision {
+            if let Some(active) = inner.active.as_mut() {
+                Self::apply_budget_decision(active, decision);
+            }
+            let reservation = inner.active.as_ref().and_then(Self::reservation_for);
+            inner.active_reservation = reservation;
+        }
+        if over_budget {
+            let suspends = inner.active.as_ref().is_some_and(|a| {
+                matches!(a.session.state, CaptureState::Capturing | CaptureState::Reconfiguring)
+            });
+            if suspends {
+                self.apply_active_transition(
+                    &mut inner,
+                    CaptureState::Suspended,
+                    "orçamento concedido insuficiente para a sessão ativa.",
+                    &mut events,
+                );
+            }
+        }
+        // Orçamento recuperado (tinha `BudgetExceeded` e não tem mais):
+        // reavalia a suspensão — a retomada só ocorre quando NENHUM
+        // motivo permanece (portão central em `resume_if_recovered`).
+        let budget_recovered = had_budget_suspension
+            && inner
+                .active
+                .as_ref()
+                .is_some_and(|a| !a.session.has_suspension(SuspensionReason::BudgetExceeded));
+        drop(inner);
+        self.emit_all(events);
+        if budget_recovered {
+            self.resume_if_recovered();
+        }
         Ok(self.get_status())
     }
 
     /// Confirma a apresentação de uma prévia no canvas (T4, item 13).
     ///
-    /// Fase 08.3 (item 13): a confirmação é identificada por sessão,
-    /// gerações e sequência — só é contabilizada quando corresponde a um
-    /// quadro EFETIVAMENTE SERVIDO na sessão ativa e ainda não
-    /// contabilizado. Confirmação repetida, de sessão anterior, de
-    /// geração de configuração anterior ou de quadro nunca servido é
-    /// DESCARTADA silenciosamente (`Ok`, sem contar) — não é erro do
-    /// chamador (o frontend confirma de forma fire-and-forget).
+    /// Fase 08.3 (item 13) + Fase 08.4 (item 13): a confirmação é
+    /// identificada por sessão, gerações e sequência — só é contabilizada
+    /// quando corresponde a um quadro EFETIVAMENTE SERVIDO na sessão
+    /// ativa e ainda não contabilizado. A identidade é OBRIGATÓRIA (o
+    /// tipo `PreviewConfirmation` não admite confirmação parcial):
+    /// confirmação com sessão, geração ou configuração divergente, de
+    /// quadro nunca servido ou repetida é DESCARTADA silenciosamente
+    /// (`Ok`, sem contar) — não é erro do chamador (o frontend confirma
+    /// de forma fire-and-forget).
     ///
     /// A contagem mede o DESENHO confirmado no canvas, não a
     /// apresentação física pelo compositor do Windows (não mensurável).
@@ -1638,21 +1957,13 @@ impl CaptureManager {
             return Err(CaptureError::session_not_found());
         };
         // Identidade da confirmação: sessão e gerações devem ser as da
-        // sessão ativa — confirmação de sessão anterior é descartada.
-        if let Some(session_id) = &confirmation.session_id {
-            if *session_id != active.session.session_id {
-                return Ok(());
-            }
-        }
-        if let Some(generation) = confirmation.session_generation {
-            if generation != active.session.generation {
-                return Ok(());
-            }
-        }
-        if let Some(config_generation) = confirmation.config_generation {
-            if config_generation != active.config_generation {
-                return Ok(());
-            }
+        // sessão ativa — confirmação de sessão anterior, de geração
+        // anterior ou com identidade divergente é descartada.
+        if confirmation.session_id != active.session.session_id
+            || confirmation.session_generation != active.session.generation
+            || confirmation.config_generation != active.config_generation
+        {
+            return Ok(());
         }
         // Deduplicação por sequência (item 13): repetida, de quadro
         // nunca servido ou já contabilizada → descartada, sem contar.
@@ -1788,7 +2099,36 @@ impl CaptureManager {
                     self.reconfigure_for_provider_size(&mut inner, &mut active, width, height, &mut events);
                 }
             }
-            // 2. Retomada automática SOMENTE quando o portão central
+            // 2. Configuração efetiva pela POLÍTICA CENTRAL
+            // (Fase 08.4, item 6): solicitada + pressão + telemetria +
+            // orçamento concedido + dimensões nativas — a MESMA política
+            // de `start`/`set_granted_budget`. Roda ANTES da retomada
+            // automática: um orçamento recuperado limpa `BudgetExceeded`
+            // (sem tocar nos demais motivos) e a sessão pode retomar
+            // NESTE tick; um orçamento insuficiente adiciona o motivo e
+            // suspende a sessão. A recuperação do orçamento NUNCA anula
+            // outros motivos de suspensão. A reserva é atualizada junto
+            // (Fase 08.4, item 7.2).
+            {
+                let requested = inner.config_requested.clone();
+                let decision =
+                    self.resolve_effective(&inner, &requested, active.expected_width, active.expected_height);
+                let over_budget = matches!(decision, EffectiveConfigDecision::OverBudget(_));
+                Self::apply_budget_decision(&mut active, decision);
+                inner.active_reservation = Self::reservation_for(&active);
+                if over_budget
+                    && matches!(active.session.state, CaptureState::Capturing | CaptureState::Reconfiguring)
+                {
+                    self.apply_transition(
+                        &mut inner,
+                        &mut active.session,
+                        CaptureState::Suspended,
+                        "orçamento concedido insuficiente para a sessão ativa.",
+                        &mut events,
+                    );
+                }
+            }
+            // 2b. Retomada automática SOMENTE quando o portão central
             // autoriza (Fase 08.3, item 9): nenhum motivo de suspensão,
             // pressão operacional sem suspensão e autorização válida —
             // os MESMOS critérios de `resume` e `resume_if_recovered`.
@@ -1808,14 +2148,6 @@ impl CaptureManager {
                     "origem revalidada — nenhum motivo de suspensão restante.",
                     &mut events,
                 );
-            }
-            // 2b. Configuração efetiva atualizada (Fase 08.3, item 5):
-            // a recuperação gradual após o retorno da telemetria e a
-            // redução por perda de telemetria progridem a cada tick.
-            {
-                let requested = inner.config_requested.clone();
-                let effective = self.resolved_effective_config(&inner, &requested);
-                Self::apply_effective_config(&mut active, effective);
             }
             // 3. Poll de um quadro (só em CAPTURING, no ritmo do scheduler).
             if active.session.state == CaptureState::Capturing {
@@ -1905,6 +2237,12 @@ impl CaptureManager {
     /// `ReconfigureFailed` e nova tentativa após 1 s; PAUSED/SUSPENDED
     /// preservam o estado (a pausa manual nunca é anulada). Retorna
     /// `true` quando a reconfiguração teve sucesso.
+    ///
+    /// Fase 08.4 (item 12): ESTE é o único caminho que atualiza as
+    /// dimensões EXTERNAS (`source.width/height`, do Window Manager) —
+    /// uma mudança real da janela. As dimensões NATIVAS
+    /// (`expected_width/height`) são atualizadas no núcleo
+    /// (`reconfigure_to`) para ambos os caminhos.
     fn reconfigure_for_geometry(
         &self,
         inner: &mut CaptureInner,
@@ -1916,6 +2254,10 @@ impl CaptureManager {
     ) -> bool {
         let ok = self.reconfigure_to(inner, active, width, height, revision, events);
         if ok {
+            // A geometria externa mudou de fato: atualiza o registro
+            // externo (o núcleo só atualizou as dimensões nativas).
+            active.source.width = width;
+            active.source.height = height;
             // A geometria externa venceu: o ContentSize do provedor já
             // foi alcançado — sem graça pendente.
             active.provider_reconfigured_at = None;
@@ -1930,6 +2272,18 @@ impl CaptureManager {
     /// reconfigura, com validação de custo, na mesma geração de
     /// configuração nova. A revisão da origem não muda (a geometria
     /// externa é a mesma; o que mudou foi o conteúdo nativo).
+    ///
+    /// Fase 08.4 (item 12): as dimensões EXTERNAS (`source`) NÃO são
+    /// tocadas aqui — a janela externa continua com o tamanho informado
+    /// pelo Window Manager. É esta separação PERMANENTE entre geometria
+    /// externa e superfície nativa que elimina a alternância: o tick
+    /// compara a geometria do Window Manager com `source` (externa) —
+    /// e, após uma reconfiguração guiada pelo provedor, elas continuam
+    /// iguais, então o tick nunca reconfigura de volta para o tamanho
+    /// anterior só porque o Window Manager diverge do ContentSize. A
+    /// divergência persistente é um sinal (diagnóstico), não um
+    /// ping-pong. A graça de 500 ms permanece como proteção adicional,
+    /// não como o mecanismo que evita a alternância.
     fn reconfigure_for_provider_size(
         &self,
         inner: &mut CaptureInner,
@@ -1958,6 +2312,16 @@ impl CaptureManager {
     /// acima do orçamento → reconfiguração IMPEDIDA (estado seguro com
     /// `ReconfigureFailed` e nova tentativa após o backoff), nunca
     /// superfícies recriadas sem cobertura.
+    ///
+    /// Fase 08.4 (item 12): este núcleo atualiza SÓ as dimensões
+    /// NATIVAS (`expected_width/height`) — as dimensões externas
+    /// (`source`) são atualizadas apenas por `reconfigure_for_geometry`.
+    /// A geração de configuração (`config_generation`) incrementa a cada
+    /// reconfiguração bem-sucedida: quadros anteriores (de outra
+    /// geração) são invalidados, e buffers antigos nunca são reutilizados
+    /// só porque o frame pool nativo permaneceu com o mesmo tamanho
+    /// (buffer e prévia são limpos aqui). A reserva é atualizada com as
+    /// novas dimensões nativas (item 7.2).
     fn reconfigure_to(
         &self,
         inner: &mut CaptureInner,
@@ -2049,14 +2413,19 @@ impl CaptureManager {
                 // (a prévia anterior não pertence à nova configuração).
                 active.buffer.clear();
                 active.transport.clear();
-                active.source.width = width;
-                active.source.height = height;
+                // Fase 08.4 (item 12): só as dimensões NATIVAS mudam
+                // aqui — as dimensões externas (`source`) são atualizadas
+                // apenas pelo caminho da geometria externa
+                // (`reconfigure_for_geometry`).
                 active.source.revision = revision;
                 active.session.source_revision = revision;
                 active.expected_width = width;
                 active.expected_height = height;
                 active.config_generation += 1;
                 active.stats.record_reconfiguration();
+                // Fase 08.4 (item 7.2): a reserva acompanha as novas
+                // dimensões nativas.
+                inner.active_reservation = Self::reservation_for(active);
                 let next_state = if previous_state == CaptureState::Suspended && active.session.can_resume() {
                     CaptureState::Capturing
                 } else {
@@ -2159,9 +2528,13 @@ impl CaptureManager {
         if elapsed >= Duration::from_millis(POOL_ERROR_RECOVERY_AFTER_MS) && cooldown_ok {
             active.pool_recovery_cooldown_until =
                 Some(now + Duration::from_millis(POOL_RECOVERY_COOLDOWN_MS));
+            // Fase 08.4 (item 12): a recuperação recria o pool nas
+            // dimensões NATIVAS atuais (`expected_*`) — pelo caminho do
+            // PROVEDOR, não pelo da geometria externa: recriar pelo
+            // caminho externo marcaria a geometria externa com o tamanho
+            // nativo e o tick reconfiguraria de volta (ping-pong).
             let (width, height) = (active.expected_width, active.expected_height);
-            let revision = active.source.revision;
-            if self.reconfigure_for_geometry(inner, active, width, height, revision, events) {
+            if self.reconfigure_for_provider_size(inner, active, width, height, events) {
                 active.pool_error_since = None;
                 active.pool_error_diagnosed = false;
             } else {
@@ -2419,7 +2792,8 @@ impl CaptureManager {
         self.shutdown_with_timeout(Duration::from_secs(SHUTDOWN_JOIN_TIMEOUT_SECS));
     }
 
-    /// Encerramento com limite explícito (Fase 08.3, item 12).
+    /// Encerramento com limite explícito (Fase 08.3, item 12;
+    /// Fase 08.4, item 11).
     ///
     /// Ordem CORRIGIDA: primeiro avisa a thread (`stopping`) e aguarda
     /// seu fim SEM segurar o bloqueio interno — `stop()` NÃO é chamado
@@ -2431,18 +2805,22 @@ impl CaptureManager {
     /// da thread PERMANECE acompanhado (`background_thread` não é
     /// esvaziado): um novo `shutdown()` retoma o join, e o diagnóstico
     /// registra os recursos ainda acompanhados até a finalização.
+    ///
+    /// Fase 08.4 (item 11): o registro de diagnóstico após o timeout
+    /// NÃO depende do bloqueio interno — usa o canal sem bloqueio
+    /// (`ShutdownDiagnostics`: contador atômico + notas com bloqueio
+    /// próprio, acessado com `try_lock`). Se a thread travou mantendo o
+    /// bloqueio interno, o encerramento NÃO aguarda por ele: o timeout
+    /// continua protegendo o encerramento.
     fn shutdown_with_timeout(&self, timeout: Duration) {
         self.stopping.store(true, Ordering::SeqCst);
         self.set_shutdown_state(ShutdownState::StopRequested);
         let thread_done = self.wait_background_thread(timeout);
         if !thread_done {
             self.set_shutdown_state(ShutdownState::StopTimeout);
-            if let Ok(mut inner) = self.inner.lock() {
-                self.record_error(
-                    &mut inner,
-                    "encerramento do Capture Manager: a thread de fundo não finalizou no prazo — handle mantido para nova tentativa de encerramento (recursos acompanhados até a finalização).".to_string(),
-                );
-            }
+            self.shutdown_diagnostics.record_timeout(
+                "encerramento do Capture Manager: a thread de fundo não finalizou no prazo — handle mantido para nova tentativa de encerramento (recursos acompanhados até a finalização).".to_string(),
+            );
             return;
         }
         self.set_shutdown_state(ShutdownState::Stopping);
@@ -2523,7 +2901,23 @@ mod tests {
             .window_id
     }
 
+    /// Manager com a telemetria CONFIRMADA (simula a sincronização do
+    /// frontend com o backend — Fase 08.4, item 8: sem confirmação, o
+    /// manager nasce em modo conservador e os testes de perfil cheio
+    /// precisam desta sincronização explícita).
     fn started_manager() -> (Arc<WindowManager>, Arc<CaptureManager>, String) {
+        let wm = window_manager_with(vec![RawWindow::test_window(100, 111, "App")]);
+        let id = selected_window_id(&wm);
+        wm.select(&id).expect("select");
+        let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
+        mgr.report_backend_unavailable(false).expect("sincronização da telemetria");
+        (wm, mgr, id)
+    }
+
+    /// Manager SEM sincronização de telemetria (Fase 08.4, item 8): a
+    /// telemetria nasce DESCONHECIDA — o estado inicial antes de o
+    /// frontend sincronizar com o backend.
+    fn unsynced_manager() -> (Arc<WindowManager>, Arc<CaptureManager>, String) {
         let wm = window_manager_with(vec![RawWindow::test_window(100, 111, "App")]);
         let id = selected_window_id(&wm);
         wm.select(&id).expect("select");
@@ -3123,9 +3517,9 @@ mod tests {
         // Fase 08.3 (item 13): a confirmação carrega sessão, gerações e
         // sequência — validada contra o quadro servido.
         let confirmation = PreviewConfirmation {
-            session_id: Some(preview.metadata.session_id.clone()),
-            session_generation: Some(preview.metadata.session_generation),
-            config_generation: Some(preview.metadata.config_generation),
+            session_id: preview.metadata.session_id.clone(),
+            session_generation: preview.metadata.session_generation,
+            config_generation: preview.metadata.config_generation,
             sequence: preview.metadata.sequence,
         };
         mgr.note_preview_presented(confirmation).expect("note");
@@ -3391,14 +3785,14 @@ mod tests {
         // REJEITADA (quando nem a reduzida cabe) ou REDUZIDA.
         let (_wm, mgr, id) = started_manager();
         // RAM concedida de 1 MiB: nem a configuração reduzida cabe.
-        mgr.set_granted_budget(ResourceBudget { ram_bytes: Some(1024 * 1024), vram_bytes: None })
+        mgr.set_granted_budget(ResourceBudget { ram_bytes: Some(1024 * 1024), vram_bytes: None, ..Default::default() })
             .expect("budget");
         let err = mgr.start(&id, None, true).expect_err("start sem orçamento");
         assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::ResourceExhausted);
         assert_eq!(mgr.get_status().state, CaptureState::Idle);
         // RAM concedida de 3 MiB: a pedida (4,6 MiB) não cabe, mas a
         // reduzida (~2,3 MiB) cabe → início com configuração reduzida.
-        mgr.set_granted_budget(ResourceBudget { ram_bytes: Some(3 * 1024 * 1024), vram_bytes: None })
+        mgr.set_granted_budget(ResourceBudget { ram_bytes: Some(3 * 1024 * 1024), vram_bytes: None, ..Default::default() })
             .expect("budget");
         mgr.start(&id, None, true).expect("start com redução");
         let (_r, effective) = mgr.get_config();
@@ -3414,13 +3808,13 @@ mod tests {
         // não é bloqueada por falta de medição; só o teto global e os
         // limites conhecidos valem.
         let (_wm, mgr, id) = started_manager();
-        mgr.set_granted_budget(ResourceBudget { ram_bytes: None, vram_bytes: None })
+        mgr.set_granted_budget(ResourceBudget { ram_bytes: None, vram_bytes: None, ..Default::default() })
             .expect("budget");
         mgr.start(&id, None, true).expect("start com VRAM desconhecida");
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
         mgr.stop().expect("stop");
         // VRAM concedida ZERO é um limite real (diferente de desconhecida).
-        mgr.set_granted_budget(ResourceBudget { ram_bytes: None, vram_bytes: Some(0) })
+        mgr.set_granted_budget(ResourceBudget { ram_bytes: None, vram_bytes: Some(0), ..Default::default() })
             .expect("budget");
         let err = mgr.start(&id, None, true).expect_err("start com VRAM zero");
         assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::ResourceExhausted);
@@ -3441,7 +3835,7 @@ mod tests {
         let id = selected_window_id(&wm);
         wm.select(&id).expect("select");
         let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
-        mgr.set_granted_budget(ResourceBudget { ram_bytes: None, vram_bytes: Some(6 * 1024 * 1024) })
+        mgr.set_granted_budget(ResourceBudget { ram_bytes: None, vram_bytes: Some(6 * 1024 * 1024), ..Default::default() })
             .expect("budget");
         mgr.start(&id, None, true).expect("start");
         assert_eq!(mgr.get_statistics().reconfigurations, 0);
@@ -3564,9 +3958,9 @@ mod tests {
         mgr.tick();
         let preview = mgr.get_preview_frame().expect("prévia").expect("quadro");
         let confirmation = PreviewConfirmation {
-            session_id: Some(preview.metadata.session_id.clone()),
-            session_generation: Some(preview.metadata.session_generation),
-            config_generation: Some(preview.metadata.config_generation),
+            session_id: preview.metadata.session_id.clone(),
+            session_generation: preview.metadata.session_generation,
+            config_generation: preview.metadata.config_generation,
             sequence: preview.metadata.sequence,
         };
         mgr.note_preview_presented(confirmation.clone()).expect("note 1");
@@ -3576,12 +3970,12 @@ mod tests {
         assert_eq!(mgr.get_statistics().presented_frames, 1);
         // Sessão anterior: descartada.
         let mut wrong = confirmation.clone();
-        wrong.session_id = Some("cap-anterior".to_string());
+        wrong.session_id = "cap-anterior".to_string();
         mgr.note_preview_presented(wrong).expect("note sessão anterior");
         assert_eq!(mgr.get_statistics().presented_frames, 1);
         // Geração de configuração anterior: descartada.
         let mut wrong = confirmation.clone();
-        wrong.config_generation = Some(confirmation.config_generation.unwrap_or(0).saturating_sub(1));
+        wrong.config_generation = confirmation.config_generation.saturating_sub(1);
         mgr.note_preview_presented(wrong).expect("note geração anterior");
         assert_eq!(mgr.get_statistics().presented_frames, 1);
         // Quadro nunca servido: descartado.
@@ -3605,9 +3999,9 @@ mod tests {
         mgr.stop().expect("stop A");
         mgr.start(&id, None, true).expect("start B");
         let confirmation = PreviewConfirmation {
-            session_id: Some(session_a),
-            session_generation: Some(generation_a),
-            config_generation: Some(preview.metadata.config_generation),
+            session_id: session_a,
+            session_generation: generation_a,
+            config_generation: preview.metadata.config_generation,
             sequence: preview.metadata.sequence,
         };
         mgr.note_preview_presented(confirmation).expect("note sessão anterior");
@@ -3656,5 +4050,513 @@ mod tests {
         assert_eq!(mgr.shutdown_state(), ShutdownState::Stopped);
         assert_eq!(mgr.get_status().state, CaptureState::Idle);
         assert!(mgr.reserved_cost().is_none());
+    }
+
+    // -- Fase 08.4 (item 14): testes adicionais obrigatórios -------------
+
+    #[test]
+    fn initialization_before_frontend_sync_uses_conservative_mode() {
+        // Item 8/14: inicialização ANTES da sincronização do frontend →
+        // modo CONSERVADOR (telemetria desconhecida = limites
+        // conservadores, nunca perfil cheio sem confirmação). A captura
+        // NÃO é bloqueada — continua CAPTURING, em modo degradado.
+        let (_wm, mgr, id) = unsynced_manager();
+        assert!(mgr.get_status().telemetry_unavailable);
+        mgr.start(&id, None, true).expect("start sem telemetria");
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        let (_requested, effective) = mgr.get_config();
+        assert_eq!(effective.target_fps, 10);
+        assert_eq!((effective.max_width, effective.max_height), (416, 416));
+        assert_eq!(effective.max_buffers, 2);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn reduced_budget_during_capture_reduces_config() {
+        // Item 6/14: orçamento reduzido durante a captura → configuração
+        // reduzida (a sessão continua capturando, com limites menores).
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        assert_eq!(mgr.get_config().1.target_fps, 30);
+        // RAM de 3 MiB: a pedida (4,6 MiB) não cabe, mas a reduzida
+        // (~1,9 MiB) cabe → redução, sem suspensão.
+        mgr.set_granted_budget(ResourceBudget {
+            ram_bytes: Some(3 * 1024 * 1024),
+            vram_bytes: None,
+            ..Default::default()
+        })
+        .expect("budget");
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        let (_r, effective) = mgr.get_config();
+        assert_eq!(effective.target_fps, 10);
+        assert_eq!((effective.max_width, effective.max_height), (416, 416));
+        assert_eq!(effective.max_buffers, 2);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn budget_reduction_survives_many_ticks() {
+        // Item 6/14 (o bug central da Fase 08.4): vários ticks após a
+        // redução por orçamento → a redução é PRESERVADA (o tick usa a
+        // mesma política central e não restaura o perfil elevado).
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        mgr.set_granted_budget(ResourceBudget {
+            ram_bytes: Some(3 * 1024 * 1024),
+            vram_bytes: None,
+            ..Default::default()
+        })
+        .expect("budget");
+        assert_eq!(mgr.get_config().1.target_fps, 10);
+        for _ in 0..5 {
+            mgr.tick();
+            let (_r, effective) = mgr.get_config();
+            assert_eq!(effective.target_fps, 10);
+            assert_eq!(effective.max_buffers, 2);
+            assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        }
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn recovered_budget_re_evaluates_suspension() {
+        // Item 6/14: orçamento insuficiente → suspensão com
+        // `BudgetExceeded`; orçamento recuperado → reavaliação da
+        // suspensão (retomada) — sem anular outros motivos.
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        // RAM de 1 MiB: nem a reduzida cabe → suspensão.
+        mgr.set_granted_budget(ResourceBudget {
+            ram_bytes: Some(1024 * 1024),
+            vram_bytes: None,
+            ..Default::default()
+        })
+        .expect("budget");
+        assert_eq!(mgr.get_status().state, CaptureState::Suspended);
+        // Orçamento recuperado (sem concessão = só o teto global) →
+        // retomada e perfil cheio de volta.
+        mgr.set_granted_budget(ResourceBudget::unknown()).expect("budget");
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        assert_eq!(mgr.get_config().1.target_fps, 30);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn recovered_budget_does_not_clear_manual_pause() {
+        // Item 6/14: a recuperação do orçamento NUNCA anula outros
+        // motivos de suspensão — a pausa manual é preservada.
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        mgr.pause().expect("pause");
+        mgr.set_granted_budget(ResourceBudget {
+            ram_bytes: Some(1024 * 1024),
+            vram_bytes: None,
+            ..Default::default()
+        })
+        .expect("budget");
+        // Pausada, com o motivo de orçamento registrado (sem transição
+        // para Suspended — a pausa manual já bloqueia a captura).
+        assert_eq!(mgr.get_status().state, CaptureState::Paused);
+        mgr.set_granted_budget(ResourceBudget::unknown()).expect("budget");
+        assert_eq!(mgr.get_status().state, CaptureState::Paused);
+        assert!(mgr.get_status().manual_paused);
+        mgr.resume().expect("resume");
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn elevated_profile_with_insufficient_grant_is_limited_or_rejected() {
+        // Item 6/14: perfil elevado (Extreme) com concessão insuficiente
+        // → limitado (quando a reduzida cabe) ou rejeitado (quando nem
+        // ela cabe).
+        let (_wm, mgr, id) = started_manager();
+        let config = CaptureConfig {
+            profile: super::super::capture_types::CaptureProfile::Extreme,
+            target_fps: 60,
+            max_width: 960,
+            max_height: 960,
+            max_buffers: 3,
+            preserve_aspect_ratio: true,
+        };
+        // RAM de 3 MiB: a pedida não cabe, a reduzida cabe → início
+        // LIMITADO (não rejeitado).
+        mgr.set_granted_budget(ResourceBudget {
+            ram_bytes: Some(3 * 1024 * 1024),
+            vram_bytes: None,
+            ..Default::default()
+        })
+        .expect("budget");
+        mgr.start(&id, Some(config.clone()), true).expect("start limitado");
+        let (_r, effective) = mgr.get_config();
+        assert_eq!(effective.target_fps, 10);
+        assert_eq!(effective.max_buffers, 2);
+        mgr.stop().expect("stop");
+        // RAM de 1 MiB: nem a reduzida cabe → início REJEITADO.
+        mgr.set_granted_budget(ResourceBudget {
+            ram_bytes: Some(1024 * 1024),
+            vram_bytes: None,
+            ..Default::default()
+        })
+        .expect("budget");
+        let err = mgr.start(&id, Some(config), true).expect_err("start sem orçamento");
+        assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::ResourceExhausted);
+        assert_eq!(mgr.get_status().state, CaptureState::Idle);
+    }
+
+    #[test]
+    fn stale_session_budget_response_is_discarded() {
+        // Item 7.2/14: resposta de orçamento de sessão antiga →
+        // DESCARTADA (o orçamento anterior é mantido e a configuração
+        // não muda). Vale para id de sessão, geração e revisão obsoleta.
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        let session_id = mgr.get_status().session.expect("sessão").session_id;
+        let generation = mgr.get_status().session.expect("sessão").generation;
+        let effective_before = mgr.get_config().1;
+        // Concessão de OUTRA sessão: descartada.
+        mgr.set_granted_budget(ResourceBudget {
+            ram_bytes: Some(1024),
+            vram_bytes: None,
+            session_id: Some("cap-antiga".to_string()),
+            session_generation: Some(generation),
+            budget_revision: Some(1),
+            backend_session_id: Some("backend-1".to_string()),
+            ..Default::default()
+        })
+        .expect("budget");
+        assert_eq!(mgr.get_config().1, effective_before);
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        // Concessão da sessão certa, geração errada: descartada.
+        mgr.set_granted_budget(ResourceBudget {
+            ram_bytes: Some(1024),
+            vram_bytes: None,
+            session_id: Some(session_id.clone()),
+            session_generation: Some(generation + 1),
+            budget_revision: Some(1),
+            ..Default::default()
+        })
+        .expect("budget");
+        assert_eq!(mgr.get_config().1, effective_before);
+        // Concessão válida (revisão 5): aplicada — reduz a configuração.
+        mgr.set_granted_budget(ResourceBudget {
+            ram_bytes: Some(3 * 1024 * 1024),
+            vram_bytes: None,
+            session_id: Some(session_id.clone()),
+            session_generation: Some(generation),
+            budget_revision: Some(5),
+            backend_session_id: Some("backend-1".to_string()),
+            ..Default::default()
+        })
+        .expect("budget");
+        assert_eq!(mgr.get_config().1.target_fps, 10);
+        // Revisão OBSOLETA (3 <= 5): descartada — a redução permanece
+        // (o orçamento anterior, de 3 MiB, continua valendo).
+        mgr.set_granted_budget(ResourceBudget {
+            ram_bytes: Some(1024 * 1024 * 1024),
+            vram_bytes: None,
+            session_id: Some(session_id.clone()),
+            session_generation: Some(generation),
+            budget_revision: Some(3),
+            ..Default::default()
+        })
+        .expect("budget");
+        assert_eq!(mgr.get_config().1.target_fps, 10);
+        assert!(mgr
+            .get_diagnostics()
+            .recent_errors
+            .iter()
+            .any(|e| e.contains("descartada")));
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn legacy_budget_does_not_overwrite_identified_grant() {
+        // Item 7.2/14: concessão legada (sem identidade) NÃO sobrescreve
+        // uma concessão identificada já aplicada à sessão ativa.
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        let session_id = mgr.get_status().session.expect("sessão").session_id;
+        let generation = mgr.get_status().session.expect("sessão").generation;
+        mgr.set_granted_budget(ResourceBudget {
+            ram_bytes: Some(3 * 1024 * 1024),
+            vram_bytes: None,
+            session_id: Some(session_id),
+            session_generation: Some(generation),
+            budget_revision: Some(1),
+            ..Default::default()
+        })
+        .expect("budget");
+        assert_eq!(mgr.get_config().1.target_fps, 10);
+        // Legada, generosa: seria o bastante para o perfil cheio — mas
+        // é descartada por conflito com a concessão identificada.
+        mgr.set_granted_budget(ResourceBudget::unknown()).expect("budget");
+        assert_eq!(mgr.get_config().1.target_fps, 10);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn new_session_does_not_reuse_previous_grant() {
+        // Item 7.2/14: nova sessão após concessão anterior → o orçamento
+        // antigo NÃO é reutilizado (a concessão identificada da sessão
+        // anterior é descartada no `start`).
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start A");
+        let session_a = mgr.get_status().session.expect("sessão").session_id;
+        let generation_a = mgr.get_status().session.expect("sessão").generation;
+        // Concessão identificada para A, que força a configuração reduzida.
+        mgr.set_granted_budget(ResourceBudget {
+            ram_bytes: Some(3 * 1024 * 1024),
+            vram_bytes: None,
+            session_id: Some(session_a),
+            session_generation: Some(generation_a),
+            budget_revision: Some(1),
+            ..Default::default()
+        })
+        .expect("budget");
+        assert_eq!(mgr.get_config().1.target_fps, 10);
+        mgr.stop().expect("stop A");
+        // Sessão B: sem a concessão de A, o perfil cheio volta.
+        mgr.start(&id, None, true).expect("start B");
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        let (_r, effective) = mgr.get_config();
+        assert_eq!(effective.target_fps, 30);
+        assert_eq!((effective.max_width, effective.max_height), (640, 640));
+        assert_eq!(effective.max_buffers, 3);
+        mgr.stop().expect("stop B");
+    }
+
+    #[test]
+    fn native_resize_updates_reservation() {
+        // Item 7.2/14: redimensionamento nativo → reserva ATUALIZADA
+        // (não só na inicialização).
+        let provider = Arc::new(MockWindowProvider::new(vec![RawWindow::test_window(100, 111, "App")]));
+        let wm = Arc::new(WindowManager::with_providers(
+            provider.clone(),
+            Box::new(MockMonitorProvider::dual_different_dpi()),
+            Box::new(NoopHook),
+        ));
+        let id = selected_window_id(&wm);
+        wm.select(&id).expect("select");
+        let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
+        mgr.report_backend_unavailable(false).expect("sincronização");
+        mgr.start(&id, None, true).expect("start");
+        let before = mgr.reserved_cost().expect("reserva inicial");
+        // 800×600: VRAM = 3 × 800×600×4; RAM = 3 × 640×480×4 + prévia.
+        assert_eq!(before.vram_bytes, 3 * 800 * 600 * 4);
+        assert_eq!(before.ram_bytes, 3 * 640 * 480 * 4 + 640 * 360 * 4);
+        // Janela maior (1200×750): a reserva acompanha as novas
+        // dimensões nativas — VRAM sobe, RAM processada cai (a saída
+        // processada continua limitada a 640, com outra proporção).
+        let mut resized = RawWindow::test_window(100, 111, "App");
+        resized.outer_right = 1300;
+        resized.outer_bottom = 850;
+        resized.client_right = 1300;
+        resized.client_bottom = 850;
+        provider.set_windows(vec![resized]);
+        wm.tick();
+        mgr.tick();
+        assert!(mgr.get_statistics().reconfigurations >= 1);
+        let after = mgr.reserved_cost().expect("reserva atualizada");
+        assert!(after.vram_bytes > before.vram_bytes);
+        assert_ne!(after.ram_bytes, before.ram_bytes);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn degraded_mode_with_small_frames_caps_at_two_buffers() {
+        // Item 8/14: modo degradado com quadros pequenos → MÁXIMO de
+        // dois buffers (a capacidade em posições cai junto com o teto
+        // de bytes — o teto de bytes sozinho não limitaria a contagem).
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        // Enche o buffer (3 posições no perfil cheio).
+        for _ in 0..3 {
+            mgr.tick();
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert_eq!(mgr.get_statistics().buffer_capacity, 3);
+        assert_eq!(mgr.get_statistics().buffer_usage, 3);
+        mgr.report_backend_unavailable(true).expect("backend off");
+        let stats = mgr.get_statistics();
+        assert_eq!(stats.buffer_capacity, 2);
+        assert!(stats.buffer_usage <= 2);
+        let (_r, effective) = mgr.get_config();
+        assert_eq!(effective.max_buffers, 2);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn revoked_authorization_delivers_no_frame_to_consumer() {
+        // Item 9/14: revogação antes da entrega ao consumidor → quadro
+        // INDISPONÍVEL também pelo `latest_frame_for_consumer` (o
+        // portão central vale para todos os consumidores, não só para a
+        // prévia visual).
+        let (wm, mgr, id) = {
+            let provider = Arc::new(MockWindowProvider::new(vec![
+                RawWindow::test_window(100, 111, "App A"),
+                RawWindow::test_window(200, 222, "App B"),
+            ]));
+            let wm = Arc::new(WindowManager::with_providers(
+                provider,
+                Box::new(MockMonitorProvider::dual_different_dpi()),
+                Box::new(NoopHook),
+            ));
+            let ids: Vec<String> = wm
+                .list_windows(Default::default())
+                .expect("list")
+                .windows
+                .into_iter()
+                .map(|w| w.window_id)
+                .collect();
+            wm.select(&ids[0]).expect("select A");
+            let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
+            mgr.report_backend_unavailable(false).expect("sincronização");
+            (wm, mgr, ids[0].clone())
+        };
+        mgr.start(&id, None, true).expect("start");
+        mgr.tick();
+        assert!(mgr.latest_frame_for_consumer().is_some());
+        let ids: Vec<String> = wm
+            .list_windows(Default::default())
+            .expect("list")
+            .windows
+            .into_iter()
+            .map(|w| w.window_id)
+            .collect();
+        let id_b = ids.into_iter().find(|x| *x != id).expect("id B");
+        wm.select(&id_b).expect("select B");
+        // Sem tick: o portão central já impede a entrega ao consumidor.
+        assert!(mgr.latest_frame_for_consumer().is_none());
+        assert!(mgr.get_preview_frame().expect("prévia").is_none());
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn partial_preview_confirmation_is_rejected() {
+        // Item 13/14: confirmação parcial de prévia → REJEITADA. No
+        // Rust, a identidade é obrigatória no tipo (`PreviewConfirmation`
+        // sem `Option`) e o comando IPC exige os três campos — uma
+        // confirmação com identidade divergente (ou de quadro nunca
+        // servido) não conta.
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        mgr.tick();
+        let preview = mgr.get_preview_frame().expect("prévia").expect("quadro");
+        let base = PreviewConfirmation {
+            session_id: preview.metadata.session_id.clone(),
+            session_generation: preview.metadata.session_generation,
+            config_generation: preview.metadata.config_generation,
+            sequence: preview.metadata.sequence,
+        };
+        // Identidade vazia/divergente: rejeitada.
+        let mut wrong = base.clone();
+        wrong.session_id = String::new();
+        mgr.note_preview_presented(wrong).expect("note id vazio");
+        assert_eq!(mgr.get_statistics().presented_frames, 0);
+        let mut wrong = base.clone();
+        wrong.session_generation += 1;
+        mgr.note_preview_presented(wrong).expect("note geração errada");
+        assert_eq!(mgr.get_statistics().presented_frames, 0);
+        let mut wrong = base.clone();
+        wrong.config_generation += 1;
+        mgr.note_preview_presented(wrong).expect("note config errada");
+        assert_eq!(mgr.get_statistics().presented_frames, 0);
+        // Quadro nunca servido: rejeitado.
+        let mut wrong = base.clone();
+        wrong.sequence += 100;
+        mgr.note_preview_presented(wrong).expect("note nunca servido");
+        assert_eq!(mgr.get_statistics().presented_frames, 0);
+        // A confirmação completa e correta conta exatamente uma vez.
+        mgr.note_preview_presented(base).expect("note correta");
+        assert_eq!(mgr.get_statistics().presented_frames, 1);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn shutdown_timeout_with_held_mutex_does_not_block() {
+        // Item 11/14: timeout com o bloqueio interno ocupado → o
+        // encerramento NÃO bloqueia indefinidamente. A thread de fundo
+        // está dentro de uma operação gráfica longa (2 s) segurando o
+        // bloqueio interno; o encerramento com timeout de 50 ms deve
+        // retornar rápido (sem aguardar o bloqueio) com `StopTimeout`,
+        // e o diagnóstico do timeout é registrado sem o bloqueio.
+        let (_wm, mgr, id) = {
+            let wm = window_manager_with(vec![RawWindow::test_window(100, 111, "App")]);
+            let window_id = selected_window_id(&wm);
+            wm.select(&window_id).expect("select");
+            let mgr = manager_with_provider(
+                wm.clone(),
+                MockCaptureConfig { poll_delay_ms: 2000, ..Default::default() },
+            );
+            mgr.report_backend_unavailable(false).expect("sincronização");
+            (wm, mgr, window_id)
+        };
+        mgr.start(&id, None, true).expect("start");
+        mgr.start_background_tasks();
+        // Deixa a thread de fundo entrar na operação gráfica (que segura
+        // o bloqueio interno durante o `poll_delay_ms`).
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let started = Instant::now();
+        mgr.shutdown_with_timeout(Duration::from_millis(50));
+        let elapsed = started.elapsed();
+        assert_eq!(mgr.shutdown_state(), ShutdownState::StopTimeout);
+        assert_eq!(mgr.shutdown_timeout_count(), 1);
+        // Retornou sem aguardar a operação gráfica (2 s): folga ampla.
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "encerramento bloqueou no bloqueio interno: {elapsed:?}"
+        );
+        // A thread finaliza sozinha; o segundo encerramento retoma o
+        // join e para a sessão (recursos acompanhados até o fim).
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        mgr.shutdown();
+        assert_eq!(mgr.shutdown_state(), ShutdownState::Stopped);
+        assert_eq!(mgr.get_status().state, CaptureState::Idle);
+        assert!(mgr
+            .get_diagnostics()
+            .recent_errors
+            .iter()
+            .any(|e| e.contains("não finalizou")));
+    }
+
+    #[test]
+    fn divergent_content_size_beyond_500ms_does_not_ping_pong() {
+        // Item 12/14: ContentSize divergente por mais de 500 ms → SEM
+        // alternância repetitiva. O provedor confirma 1280×720 enquanto
+        // o Window Manager continua informando 800×600: o tamanho do
+        // provedor, uma vez confirmado, não volta ao anterior só porque
+        // o WM diverge — a divergência persistente é um sinal, não um
+        // ping-pong entre duas configurações.
+        let (_wm, mgr, id) = {
+            let wm = window_manager_with(vec![RawWindow::test_window(100, 111, "App")]);
+            let window_id = selected_window_id(&wm);
+            wm.select(&window_id).expect("select");
+            let provider = Arc::new(MockCaptureProvider::new(MockCaptureConfig {
+                content_size: Some((1280, 720)),
+                ..Default::default()
+            }));
+            let mgr = Arc::new(CaptureManager::with_provider(wm.clone(), provider.clone()));
+            mgr.report_backend_unavailable(false).expect("sincronização");
+            (wm, mgr, window_id)
+        };
+        mgr.start(&id, None, true).expect("start");
+        mgr.tick();
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        assert_eq!(mgr.get_statistics().reconfigurations, 1);
+        assert_eq!(mgr.get_statistics().invalid_frames, 1);
+        // Bem além da janela de tolerância de 500 ms, com o WM ainda
+        // divergente: nenhuma reconfiguração de volta — uma única
+        // reconfiguração no total, quadros válidos na geometria nativa.
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        for _ in 0..3 {
+            mgr.tick();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        assert_eq!(mgr.get_statistics().reconfigurations, 1);
+        assert_eq!(mgr.get_statistics().invalid_frames, 1);
+        assert!(mgr.get_statistics().buffer_usage >= 1);
+        mgr.stop().expect("stop");
     }
 }

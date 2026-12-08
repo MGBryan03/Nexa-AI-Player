@@ -334,6 +334,10 @@ fn window_get_diagnostics(
 // Fase 08.3: +1 comando (`capture_set_resource_budget`, item 10) e
 // `capture_note_preview_presented` com identificação completa da
 // confirmação (item 13) — 15 comandos de captura.
+// Fase 08.4: +1 comando (`capture_estimate_session_cost`, item 7.1),
+// `capture_note_preview_presented` com identificação OBRIGATÓRIA
+// (item 13) e `capture_set_resource_budget` com identidade da sessão
+// (item 7.2) — 16 comandos de captura.
 // ---------------------------------------------------------------------------
 
 /// Converte um erro controlado do Capture Manager em `NativeError`.
@@ -512,18 +516,20 @@ fn capture_note_preview_presented(
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::capture::CaptureManager>>,
     sequence: u64,
-    session_id: Option<String>,
-    session_generation: Option<u64>,
-    config_generation: Option<u64>,
+    session_id: String,
+    session_generation: u64,
+    config_generation: u64,
 ) -> NativeResult<Ack> {
     check_main(&window)?;
     ready(&runtime)?;
-    // Fase 08.3 (item 13): a confirmação é identificada por sessão,
-    // gerações e sequência. Os três campos de identidade são opcionais
-    // por compatibilidade com o frontend atual (que envia só `sequence`):
-    // sem eles, a validação usa só a sequência dentro da sessão ativa.
-    // O frontend deve passar os quatro campos (vindos do cabeçalho
-    // binário da prévia) para a validação completa.
+    // Fase 08.4 (item 13): a confirmação é identificada por sessão,
+    // gerações e sequência — os três campos de identidade são
+    // OBRIGATÓRIOS no caminho de produção. Uma chamada sem eles é
+    // rejeitada pelo Tauri antes de chegar ao manager (confirmação
+    // parcial não existe mais); uma confirmação com identidade
+    // divergente, de quadro nunca servido ou repetida é descartada
+    // silenciosamente pelo manager, sem contar. O frontend passa os
+    // quatro campos vindos do cabeçalho binário da prévia.
     let confirmation = crate::capture::capture_manager::PreviewConfirmation {
         session_id,
         session_generation,
@@ -541,6 +547,10 @@ fn capture_set_resource_budget(
     manager: State<'_, Arc<crate::capture::CaptureManager>>,
     ram_bytes: Option<u64>,
     vram_bytes: Option<u64>,
+    session_id: Option<String>,
+    session_generation: Option<u64>,
+    budget_revision: Option<u64>,
+    backend_session_id: Option<String>,
 ) -> NativeResult<Ack> {
     check_main(&window)?;
     ready(&runtime)?;
@@ -548,9 +558,65 @@ fn capture_set_resource_budget(
     // Engine ao consumidor `visual_capture`. `None` = concessão
     // desconhecida (nunca zero — o frontend informa VRAM zero porque não
     // a mede; sem concessão conhecida, só o teto global limita).
-    let budget = crate::capture::ResourceBudget { ram_bytes, vram_bytes };
+    // Fase 08.4 (item 7.2): a concessão carrega identidade (opcional,
+    // por compatibilidade com chamadas legadas): a sessão beneficiada,
+    // sua geração, a revisão monotônica da concessão e a sessão do
+    // backend que concedeu. Concessões de sessão antiga ou com revisão
+    // obsoleta são descartadas pelo manager; concessões sem identidade
+    // só aplicam quando não há conflito com uma concessão identificada
+    // da sessão ativa.
+    let budget = crate::capture::ResourceBudget {
+        ram_bytes,
+        vram_bytes,
+        session_id,
+        session_generation,
+        budget_revision,
+        backend_session_id,
+    };
     manager.set_granted_budget(budget).map_err(capture_error)?;
     Ok(Ack { ok: true })
+}
+
+/// Estima o custo de uma sessão de captura ANTES de criá-la
+/// (Fase 08.4, item 7.1): a estimativa principal de custo é produzida
+/// pelo Rust, que conhece as dimensões nativas, o frame pool e os
+/// recursos efetivos — o frontend chama este comando antes de
+/// `capture_start` para negociar o orçamento, em vez de manter um
+/// modelo próprio de VRAM.
+///
+/// - `width`/`height`: dimensões NATIVAS da origem (a janela a
+///   capturar) — a VRAM é calculada sobre elas (frame pool: 2 buffers
+///   nativos + staging: 1 quadro nativo).
+/// - `max_width`/`max_height`/`max_buffers`: limites da saída
+///   processada — a RAM é calculada sobre eles (buffers processados +
+///   prévia).
+/// - Retorna `{ ram_bytes, vram_bytes }` (bytes). Dimensões inválidas
+///   ou custo com overflow → erro (nunca saturação silenciosa).
+#[tauri::command]
+fn capture_estimate_session_cost(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    width: u32,
+    height: u32,
+    max_width: u32,
+    max_height: u32,
+    max_buffers: u32,
+) -> NativeResult<Value> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    if max_buffers == 0 || max_buffers as usize > crate::capture::capture_types::MAX_BUFFER_SLOTS {
+        return Err(NativeError::invalid(&format!(
+            "max_buffers fora do intervalo 1..={}.",
+            crate::capture::capture_types::MAX_BUFFER_SLOTS
+        )));
+    }
+    let cost = crate::capture::capture_types::estimate_session_cost_for_dimensions(
+        width, height, max_width, max_height, max_buffers,
+    )
+    .ok_or_else(|| {
+        NativeError::invalid("Dimensões inválidas ou custo estimado com overflow — estimativa recusada.")
+    })?;
+    Ok(json!({ "ram_bytes": cost.ram_bytes, "vram_bytes": cost.vram_bytes }))
 }
 
 #[tauri::command]
@@ -617,7 +683,7 @@ fn main() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_post, backend_refresh_hardware, backend_logs, window_list, window_select, window_deselect, window_get_selected, window_refresh, window_get_geometry, window_get_monitors, window_get_status, window_get_diagnostics, capture_get_capabilities, capture_start, capture_stop, capture_pause, capture_resume, capture_get_status, capture_get_statistics, capture_get_config, capture_update_config, capture_get_diagnostics, capture_get_preview_frame, capture_note_preview_presented, capture_report_backend_unavailable, capture_apply_resource_state, capture_set_resource_budget,
+        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_post, backend_refresh_hardware, backend_logs, window_list, window_select, window_deselect, window_get_selected, window_refresh, window_get_geometry, window_get_monitors, window_get_status, window_get_diagnostics, capture_get_capabilities, capture_start, capture_stop, capture_pause, capture_resume, capture_get_status, capture_get_statistics, capture_get_config, capture_update_config, capture_get_diagnostics, capture_get_preview_frame, capture_note_preview_presented, capture_report_backend_unavailable, capture_apply_resource_state, capture_set_resource_budget, capture_estimate_session_cost,
             vision_commands::vision_get_status,
             vision_commands::vision_start,
             vision_commands::vision_stop,
@@ -655,6 +721,25 @@ fn main() {
                         }
                         if let Some(capture) = app.try_state::<Arc<crate::capture::CaptureManager>>() {
                                 capture.shutdown();
+                                // Fase 08.4 (item 11): se o encerramento
+                                // da captura atingiu o timeout
+                                // (`STOP_TIMEOUT`), UMA nova tentativa
+                                // COORDENADA acontece antes da finalização
+                                // dos demais serviços — sem bloquear
+                                // indefinidamente: aguarda um intervalo
+                                // limitado (500 ms) e tenta novamente. Se
+                                // persistir o timeout, o encerramento
+                                // segue (os recursos continuam
+                                // acompanhados pelo Capture Manager, que
+                                // mantém o handle da thread até a
+                                // finalização efetiva).
+                                if matches!(
+                                    capture.shutdown_state(),
+                                    crate::capture::capture_manager::ShutdownState::StopTimeout
+                                ) {
+                                    std::thread::sleep(std::time::Duration::from_millis(500));
+                                    capture.shutdown();
+                                }
                             }
                             // Fase 07 — libera hooks nativos e tarefas do
                             // Window Manager antes de encerrar o backend.

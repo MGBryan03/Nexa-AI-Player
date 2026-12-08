@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { z } from "zod";
 import { isTauriRuntime } from "@/shared/backendBridge";
 import {
+  CaptureBudgetIdentitySchema,
   CaptureCapabilitiesSchema,
   CaptureConfigPairSchema,
   CaptureConfigSchema,
@@ -11,8 +12,15 @@ import {
   CaptureSessionInfoSchema,
   CaptureStatisticsSchema,
   CaptureStatusSchema,
+  PreviewConfirmationSchema,
   PreviewFrameHeaderSchema,
   PreviewFrameSchema,
+  SessionCostEstimateSchema,
+} from "@/shared/captureContracts";
+import type {
+  CaptureBudgetIdentity,
+  PreviewConfirmation,
+  SessionCostEstimate,
 } from "@/shared/captureContracts";
 import type {
   CaptureCapabilities,
@@ -30,12 +38,13 @@ import type {
 /**
  * Fase 08.1 — sem fallback HTTP e sem comando genérico.
  *
- * Os quinze comandos IPC (`capture_get_capabilities`, `capture_start`,
+ * Os dezesseis comandos IPC (`capture_get_capabilities`, `capture_start`,
  * `capture_stop`, `capture_pause`, `capture_resume`, `capture_get_status`,
  * `capture_get_statistics`, `capture_get_config`, `capture_update_config`,
  * `capture_get_diagnostics`, `capture_get_preview_frame`,
  * `capture_apply_resource_state`, `capture_note_preview_presented`,
- * `capture_report_backend_unavailable`, `capture_set_resource_budget`) são os únicos pontos de entrada do
+ * `capture_report_backend_unavailable`, `capture_set_resource_budget`,
+ * `capture_estimate_session_cost`) são os únicos pontos de entrada do
  * Capture Manager. No ambiente web o backend nativo não existe: as
  * chamadas falham explicitamente com `CaptureUnavailableError` em vez de
  * tentar um HTTP sem autenticação. Todas as respostas passam por
@@ -297,26 +306,80 @@ export const captureService = {
    * contabilizados — confirmação repetida, de sessão anterior ou de
    * quadro nunca servido é descartada. Retorna `NativeResult<null>`.
    *
-   * O comando Rust aceita chamada parcial (os três campos de identidade
-   * são opcionais por compatibilidade), mas este frontend sempre envia
-   * os quatro campos.
+   * Fase 08.4 (item 13) — a identificação completa é OBRIGATÓRIA no
+   * caminho de produção: uma confirmação parcial (qualquer campo
+   * ausente ou inválido) é rejeitada aqui, antes do IPC, com
+   * `CaptureContractError` — nenhum IPC é disparado. O comando Rust
+   * também exige os quatro campos desde a v0.8.4.
    */
-  notePreviewPresented: (confirmation: {
-    sequence: number;
-    session_id: string;
-    session_generation: number;
-    config_generation: number;
-  }): Promise<void> =>
-    invokeCaptureCommand(
+  notePreviewPresented: (confirmation: PreviewConfirmation): Promise<void> => {
+    const checked = PreviewConfirmationSchema.safeParse(confirmation);
+    if (!checked.success) {
+      return Promise.reject(
+        new CaptureContractError(
+          "capture_note_preview_presented",
+          `confirmação parcial de prévia rejeitada: ${checked.error.issues.map((i) => i.message).join("; ")}`,
+        ),
+      );
+    }
+    return invokeCaptureCommand(
       "capture_note_preview_presented",
       {
-        sequence: confirmation.sequence,
-        session_id: confirmation.session_id,
-        session_generation: confirmation.session_generation,
-        config_generation: confirmation.config_generation,
+        sequence: checked.data.sequence,
+        session_id: checked.data.session_id,
+        session_generation: checked.data.session_generation,
+        config_generation: checked.data.config_generation,
       },
       NativeAckSchema,
-    ),
+    );
+  },
+
+  /**
+   * Fase 08.4 (item 7) — estimativa de custo de uma sessão, produzida
+   * pelo Rust (`capture_estimate_session_cost`), que conhece as dimensões
+   * nativas da origem, o frame pool e os recursos efetivamente utilizados.
+   * É a estimativa PRINCIPAL da negociação de recursos antes da captura
+   * (item 7.1): o cálculo TS independente (`estimateCaptureVramMb`, na
+   * store) NÃO é usado no caminho de negociação — só como fallback
+   * claramente marcado quando este IPC não está disponível. Os parâmetros
+   * usam as chaves snake_case exatas do comando; a resposta é
+   * `{ ram_bytes, vram_bytes }` em bytes.
+   */
+  estimateSessionCost: (
+    width: number,
+    height: number,
+    maxWidth: number,
+    maxHeight: number,
+    maxBuffers: number,
+  ): Promise<SessionCostEstimate> => {
+    for (const [name, value] of [
+      ["width", width],
+      ["height", height],
+      ["max_width", maxWidth],
+      ["max_height", maxHeight],
+      ["max_buffers", maxBuffers],
+    ] as const) {
+      if (!Number.isInteger(value) || value < 0) {
+        return Promise.reject(
+          new CaptureContractError(
+            "capture_estimate_session_cost",
+            `${name} deve ser um inteiro maior ou igual a zero`,
+          ),
+        );
+      }
+    }
+    return invokeCaptureCommand(
+      "capture_estimate_session_cost",
+      {
+        width,
+        height,
+        max_width: maxWidth,
+        max_height: maxHeight,
+        max_buffers: maxBuffers,
+      },
+      SessionCostEstimateSchema,
+    );
+  },
 
   /**
    * Fase 08.3 (item 10) — informa ao Capture Manager o orçamento
@@ -325,13 +388,43 @@ export const captureService = {
    * desconhecida para aquele recurso (nunca zero — sem concessão
    * conhecida, só o teto global de 256 MiB limita a admissão).
    * Retorna o `CaptureStatus` atualizado.
+   *
+   * Fase 08.4 (item 7.2) — aceita a identidade opcional da concessão
+   * (`session_id`, `session_generation`, `budget_revision`,
+   * `backend_session_id`): ela é enviada ao comando Rust com as chaves
+   * snake_case exatas, e só as chaves definidas são enviadas. O Rust
+   * descarta concessões com identidade divergente da sessão ativa ou
+   * revisão obsoleta. Na concessão pré-sessão (negociada antes de
+   * `capture_start`) não há sessão ainda: `session_id` e
+   * `session_generation` são omitidos e a concessão é identificada por
+   * `budget_revision` + `backend_session_id`.
    */
-  setResourceBudget: (ramBytes: number | null, vramBytes: number | null): Promise<CaptureStatus> =>
-    invokeCaptureCommand(
-      "capture_set_resource_budget",
-      { ram_bytes: ramBytes, vram_bytes: vramBytes },
-      CaptureStatusSchema,
-    ),
+  setResourceBudget: (
+    ramBytes: number | null,
+    vramBytes: number | null,
+    identity?: CaptureBudgetIdentity,
+  ): Promise<CaptureStatus> => {
+    const params: Record<string, unknown> = { ram_bytes: ramBytes, vram_bytes: vramBytes };
+    if (identity !== undefined) {
+      const checked = CaptureBudgetIdentitySchema.safeParse(identity);
+      if (!checked.success) {
+        return Promise.reject(
+          new CaptureContractError(
+            "capture_set_resource_budget",
+            `identidade da concessão inválida: ${checked.error.issues.map((i) => i.message).join("; ")}`,
+          ),
+        );
+      }
+      if (checked.data.session_id !== undefined) params["session_id"] = checked.data.session_id;
+      if (checked.data.session_generation !== undefined)
+        params["session_generation"] = checked.data.session_generation;
+      if (checked.data.budget_revision !== undefined)
+        params["budget_revision"] = checked.data.budget_revision;
+      if (checked.data.backend_session_id !== undefined && checked.data.backend_session_id !== null)
+        params["backend_session_id"] = checked.data.backend_session_id;
+    }
+    return invokeCaptureCommand("capture_set_resource_budget", params, CaptureStatusSchema);
+  },
 
   /**
    * Fase 08.1 — avisa o Capture Manager que o backend Python está

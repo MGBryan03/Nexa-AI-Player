@@ -18,8 +18,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Versão do contrato de captura (padronizada com a versão do app, 0.8.3).
-pub const CAPTURE_CONTRACT_VERSION: &str = "0.8.3";
+/// Versão do contrato de captura (padronizada com a versão do app, 0.8.4).
+pub const CAPTURE_CONTRACT_VERSION: &str = "0.8.4";
 
 /// Buffers de aplicação por padrão (item 24: até 3 por padrão).
 pub const DEFAULT_BUFFER_SLOTS: usize = 3;
@@ -196,6 +196,24 @@ impl ResourcePressure {
     }
 }
 
+/// Disponibilidade da telemetria de recursos (Fase 08.4, item 8).
+///
+/// Tri-state — a ausência de dados NUNCA é tratada como disponibilidade
+/// confirmada nem como normalidade confirmada:
+/// - `Unknown`: nenhuma telemetria foi confirmada ainda (estado inicial
+///   do manager — a política conservadora vale até a primeira
+///   confirmação do frontend/backend).
+/// - `Available`: telemetria fresca confirmada (o estado operacional
+///   registrado é confiável).
+/// - `Unavailable`: o backend avisou que está sem telemetria fresca
+///   (modo degradado — limites conservadores, sem bloqueio).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelemetryAvailability {
+    Unknown,
+    Available,
+    Unavailable,
+}
+
 /// Motivo de suspensão de uma sessão (Fase 08.1, item 6).
 ///
 /// Uma sessão pode ter VÁRIOS motivos simultâneos; a retomada só ocorre
@@ -248,7 +266,7 @@ impl SuspensionReason {
 }
 
 /// Orçamento de recursos CONCEDIDO pelo Resource Management Engine
-/// (Fase 08.3, item 10).
+/// (Fase 08.3, item 10; identidade Fase 08.4, item 7.2).
 ///
 /// É o limite DINÂMICO que o Capture Manager deve respeitar na admissão
 /// — diferente do teto global de segurança `MAX_CAPTURE_BYTES`, que
@@ -257,18 +275,69 @@ impl SuspensionReason {
 /// zero (o frontend hoje informa VRAM zero porque não a mede) — sem
 /// concessão conhecida, só o teto global limita a admissão, e a
 /// validação daquele recurso fica registrada como não realizada.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+///
+/// Fase 08.4 (item 7.2): a concessão carrega a IDENTIDADE da sessão
+/// beneficiada e uma revisão monotônica, para que respostas antigas não
+/// sejam aplicadas à sessão errada:
+/// - `session_id` / `session_generation`: a sessão de captura
+///   beneficiada (a concessão só vale para ela).
+/// - `budget_revision`: ordena concessões da mesma sessão — uma revisão
+///   menor ou igual à última aplicada é obsoleta e descartada.
+/// - `backend_session_id`: o motor (sessão do backend) que concedeu os
+///   recursos — registrado para diagnóstico; a ordenação e o descarte
+///   usam sessão + revisão, não o motor.
+/// - Identidade AUSENTE = chamada legada: aplica-se apenas quando não
+///   há conflito com uma concessão identificada já aplicada à sessão
+///   ativa (nunca sobrescreve uma concessão identificada).
+///
+/// A struct não é mais `Copy` (carrega `String`s de identidade).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResourceBudget {
     /// RAM concedida em bytes (`None` = desconhecida).
     pub ram_bytes: Option<u64>,
     /// VRAM concedida em bytes (`None` = desconhecida, nunca zero).
     pub vram_bytes: Option<u64>,
+    /// Sessão de captura beneficiada (`None` = concessão legada, sem
+    /// identidade).
+    pub session_id: Option<String>,
+    /// Geração da sessão beneficiada (`None` = não informada).
+    pub session_generation: Option<u64>,
+    /// Revisão monotônica da concessão (`None` = não informada; sem
+    /// ordenação por revisão).
+    pub budget_revision: Option<u64>,
+    /// Sessão do backend que concedeu os recursos (`None` = não
+    /// informada).
+    pub backend_session_id: Option<String>,
 }
 
 impl ResourceBudget {
     /// Sem concessão conhecida: só o teto global de segurança limita.
     pub fn unknown() -> Self {
-        Self { ram_bytes: None, vram_bytes: None }
+        Self { ram_bytes: None, vram_bytes: None, session_id: None, session_generation: None, budget_revision: None, backend_session_id: None }
+    }
+
+    /// `true` quando a concessão carrega identidade de sessão.
+    pub fn is_identified(&self) -> bool {
+        self.session_id.is_some()
+    }
+
+    /// `true` quando a concessão NÃO tem identidade (legada) ou quando
+    /// a identidade corresponde à sessão informada (Fase 08.4,
+    /// item 7.2). `false` = concessão de outra sessão (ou de outra
+    /// geração da mesma sessão) — deve ser descartada.
+    pub fn matches_session(&self, session_id: &str, session_generation: u64) -> bool {
+        match &self.session_id {
+            None => true,
+            Some(id) => {
+                if id != session_id {
+                    return false;
+                }
+                match self.session_generation {
+                    None => true,
+                    Some(generation) => generation == session_generation,
+                }
+            }
+        }
     }
 }
 
@@ -567,6 +636,42 @@ pub fn estimate_session_cost(
     })
 }
 
+/// Estima o custo de uma sessão a partir de dimensões explícitas
+/// (Fase 08.4, item 7.1): a estimativa PRINCIPAL de custo é produzida
+/// pelo Rust, que conhece as dimensões nativas, o frame pool e os
+/// recursos efetivos — o frontend chama este cálculo (via
+/// `capture_estimate_session_cost`) ANTES de criar a sessão, em vez de
+/// manter um modelo próprio de VRAM.
+///
+/// - VRAM sobre as DIMENSÕES NATIVAS: frame pool (2 buffers nativos) +
+///   staging (1 quadro nativo).
+/// - RAM sobre as dimensões PROCESSADAS (`max_width`/`max_height`) +
+///   prévia.
+/// - Matemática com checagem de overflow: `None` em overflow (o
+///   comando IPC devolve erro) — nunca saturação silenciosa.
+/// - O teto global (`MAX_CAPTURE_BYTES`) NÃO é aplicado aqui — a
+///   admissão continua verificando-o separadamente.
+pub fn estimate_session_cost_for_dimensions(
+    native_width: u32,
+    native_height: u32,
+    max_width: u32,
+    max_height: u32,
+    max_buffers: u32,
+) -> Option<SessionCostEstimate> {
+    if native_width == 0 || native_height == 0 || max_width == 0 || max_height == 0 || max_buffers == 0 {
+        return None;
+    }
+    let effective = CaptureConfig {
+        profile: CaptureProfile::Custom,
+        target_fps: 30,
+        max_width,
+        max_height,
+        max_buffers: max_buffers as usize,
+        preserve_aspect_ratio: true,
+    };
+    estimate_session_cost(native_width, native_height, &effective)
+}
+
 /// Verifica um custo estimado contra o orçamento concedido (Fase 08.3,
 /// item 10).
 ///
@@ -693,13 +798,16 @@ pub struct CaptureStatus {
     pub resource_state: ResourcePressure,
     /// Pausa manual ativa (item 16): nunca é anulada automaticamente.
     pub manual_paused: bool,
-    /// Telemetria de recursos indisponível (v0.8.2, modo degradado): o
-    /// backend Python não envia telemetria fresca (ou a página nunca
-    /// carregou o status de recursos). A captura NÃO é bloqueada por
-    /// isso — o espelhamento continua, mas sem monitoramento de pressão
-    /// de recursos; a interface deve exibir o aviso. O bloqueio de novas
-    /// capturas continua valendo apenas para pressão crítica confirmada
-    /// (`resource_state`) e autorização inválida.
+    /// Telemetria de recursos indisponível (v0.8.2, modo degradado;
+    /// Fase 08.4, item 8): `true` quando a telemetria NÃO está
+    /// confirmada como disponível — isto é, desconhecida (nenhuma
+    /// confirmação recebida desde a inicialização) OU confirmada como
+    /// indisponível. A captura NÃO é bloqueada por isso — o espelhamento
+    /// continua, mas sem monitoramento de pressão de recursos; a
+    /// interface deve exibir o aviso. O bloqueio de novas capturas
+    /// continua valendo apenas para pressão crítica confirmada
+    /// (`resource_state`) e autorização inválida. A ausência de dados
+    /// nunca é apresentada como disponibilidade confirmada.
     pub telemetry_unavailable: bool,
     pub revision: u64,
 }
@@ -1009,15 +1117,63 @@ mod tests {
         // Sem concessão conhecida: passa.
         assert!(check_budget(&cost, &ResourceBudget::unknown()).is_ok());
         // Só RAM concedida (VRAM desconhecida): a RAM decide.
-        let ram_only = ResourceBudget { ram_bytes: Some(cost.ram_bytes), vram_bytes: None };
+        let ram_only = ResourceBudget { ram_bytes: Some(cost.ram_bytes), vram_bytes: None, ..Default::default() };
         assert!(check_budget(&cost, &ram_only).is_ok());
-        let ram_short = ResourceBudget { ram_bytes: Some(cost.ram_bytes - 1), vram_bytes: None };
+        let ram_short = ResourceBudget { ram_bytes: Some(cost.ram_bytes - 1), vram_bytes: None, ..Default::default() };
         assert!(check_budget(&cost, &ram_short).is_err());
         // VRAM concedida abaixo do custo: rejeitada (zero concedido
         // também rejeita — zero É um limite, diferente de desconhecido).
-        let vram_zero = ResourceBudget { ram_bytes: None, vram_bytes: Some(0) };
+        let vram_zero = ResourceBudget { ram_bytes: None, vram_bytes: Some(0), ..Default::default() };
         assert!(check_budget(&cost, &vram_zero).is_err());
-        let vram_ok = ResourceBudget { ram_bytes: None, vram_bytes: Some(cost.vram_bytes) };
+        let vram_ok = ResourceBudget { ram_bytes: None, vram_bytes: Some(cost.vram_bytes), ..Default::default() };
         assert!(check_budget(&cost, &vram_ok).is_ok());
+    }
+
+    #[test]
+    fn session_cost_for_dimensions_uses_native_vram() {
+        // Fase 08.4 (item 7.1): exemplo do PDF — janela nativa
+        // 1920×1080, saída processada 640×360, 3 buffers.
+        // VRAM = frame pool (2 × 1920×1080×4) + staging (1920×1080×4)
+        //      = 3 × 8.294.400 = 24.883.200 bytes (sobre as dimensões
+        //      NATIVAS, não as processadas).
+        // RAM = 3 × 640×360×4 + prévia 640×360×4 = 3.686.400.
+        let cost = estimate_session_cost_for_dimensions(1920, 1080, 640, 360, 3).expect("custo");
+        assert_eq!(cost.vram_bytes, 3 * 1920 * 1080 * 4);
+        assert_eq!(cost.frame_pool_bytes, 2 * 1920 * 1080 * 4);
+        assert_eq!(cost.staging_bytes, 1920 * 1080 * 4);
+        assert_eq!(cost.ram_bytes, 3 * 640 * 360 * 4 + 640 * 360 * 4);
+        assert_eq!(cost.processed_buffers_bytes, 3 * 640 * 360 * 4);
+        // Dimensões zero ou overflow → None (erro no comando IPC, nunca
+        // saturação silenciosa).
+        assert!(estimate_session_cost_for_dimensions(0, 1080, 640, 360, 3).is_none());
+        assert!(estimate_session_cost_for_dimensions(1920, 1080, 640, 360, 0).is_none());
+        assert!(estimate_session_cost_for_dimensions(u32::MAX, u32::MAX, 640, 360, 3).is_none());
+    }
+
+    #[test]
+    fn identified_budget_matches_only_its_session() {
+        // Fase 08.4 (item 7.2): concessão identificada só vale para a
+        // sessão (e geração) que nomeia; concessão legada (sem
+        // identidade) não carrega restrição de sessão.
+        let identified = ResourceBudget {
+            session_id: Some("cap-1".to_string()),
+            session_generation: Some(2),
+            budget_revision: Some(5),
+            ..Default::default()
+        };
+        assert!(identified.is_identified());
+        assert!(identified.matches_session("cap-1", 2));
+        assert!(!identified.matches_session("cap-2", 2));
+        assert!(!identified.matches_session("cap-1", 3));
+        let legacy = ResourceBudget::unknown();
+        assert!(!legacy.is_identified());
+        assert!(legacy.matches_session("cap-qualquer", 99));
+        // Sem geração informada, só o id da sessão restringe.
+        let no_generation = ResourceBudget {
+            session_id: Some("cap-1".to_string()),
+            ..Default::default()
+        };
+        assert!(no_generation.matches_session("cap-1", 99));
+        assert!(!no_generation.matches_session("cap-2", 1));
     }
 }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   CAPTURE_CONTRACT_VERSION,
+  CaptureBudgetIdentitySchema,
   CaptureCapabilitiesSchema,
   CaptureConfigSchema,
   CaptureDiagnosticsSchema,
@@ -9,13 +10,15 @@ import {
   CaptureSessionInfoSchema,
   CaptureStatisticsSchema,
   CaptureStatusSchema,
+  PreviewConfirmationSchema,
   PreviewFrameHeaderSchema,
   PreviewFrameMetadataSchema,
   PreviewFrameSchema,
+  SessionCostEstimateSchema,
 } from "@/shared/captureContracts";
 
 const status = {
-  contract_version: "0.8.3",
+  contract_version: "0.8.4",
   state: "CAPTURING",
   session: {
     session_id: "cap-1",
@@ -66,8 +69,8 @@ const statistics = {
 };
 
 describe("captureContracts (Fase 08)", () => {
-  it("usa a versão do contrato 0.8.3", () => {
-    expect(CAPTURE_CONTRACT_VERSION).toBe("0.8.3");
+  it("usa a versão do contrato 0.8.4", () => {
+    expect(CAPTURE_CONTRACT_VERSION).toBe("0.8.4");
   });
 
   it("aceita status válido", () => {
@@ -149,7 +152,7 @@ describe("captureContracts (Fase 08)", () => {
     ).toBe(true);
     expect(
       CaptureDiagnosticsSchema.safeParse({
-        contract_version: "0.8.3",
+        contract_version: "0.8.4",
         status,
         statistics,
         event_history: [],
@@ -218,5 +221,58 @@ describe("captureContracts (Fase 08)", () => {
     };
     expect(PreviewFrameSchema.safeParse(preview).success).toBe(true);
     expect(PreviewFrameSchema.safeParse({ ...preview, bytes: [0, 0, 0, 255] }).success).toBe(false);
+  });
+});
+
+describe("contratos da Fase 08.4 (itens 7, 7.2, 13)", () => {
+  it("PreviewConfirmationSchema exige a identidade completa (item 13)", () => {
+    const full = {
+      sequence: 7,
+      session_id: "cap-1",
+      session_generation: 1,
+      config_generation: 2,
+    };
+    expect(PreviewConfirmationSchema.safeParse(full).success).toBe(true);
+    // Confirmação parcial: qualquer campo ausente ou inválido é rejeitado.
+    expect(PreviewConfirmationSchema.safeParse({ ...full, session_id: undefined }).success).toBe(
+      false,
+    );
+    expect(
+      PreviewConfirmationSchema.safeParse({ ...full, session_generation: undefined }).success,
+    ).toBe(false);
+    expect(
+      PreviewConfirmationSchema.safeParse({ ...full, config_generation: undefined }).success,
+    ).toBe(false);
+    expect(PreviewConfirmationSchema.safeParse({ ...full, sequence: -1 }).success).toBe(false);
+    expect(PreviewConfirmationSchema.safeParse({ ...full, session_id: "" }).success).toBe(false);
+  });
+
+  it("SessionCostEstimateSchema valida a estimativa do Rust (item 7)", () => {
+    expect(
+      SessionCostEstimateSchema.safeParse({ ram_bytes: 6_000_000, vram_bytes: 30_000_000 }).success,
+    ).toBe(true);
+    expect(SessionCostEstimateSchema.safeParse({ ram_bytes: 6_000_000 }).success).toBe(false);
+    expect(SessionCostEstimateSchema.safeParse({ ram_bytes: -1, vram_bytes: 0 }).success).toBe(
+      false,
+    );
+    expect(SessionCostEstimateSchema.safeParse({ ram_bytes: 1.5, vram_bytes: 0 }).success).toBe(
+      false,
+    );
+  });
+
+  it("CaptureBudgetIdentitySchema aceita identidade vazia, parcial e completa (item 7.2)", () => {
+    expect(CaptureBudgetIdentitySchema.safeParse({}).success).toBe(true);
+    expect(CaptureBudgetIdentitySchema.safeParse({ budget_revision: 3 }).success).toBe(true);
+    expect(
+      CaptureBudgetIdentitySchema.safeParse({
+        session_id: "cap-1",
+        session_generation: 2,
+        budget_revision: 7,
+        backend_session_id: "backend-inst-1",
+      }).success,
+    ).toBe(true);
+    expect(CaptureBudgetIdentitySchema.safeParse({ budget_revision: -1 }).success).toBe(false);
+    expect(CaptureBudgetIdentitySchema.safeParse({ session_id: "" }).success).toBe(false);
+    expect(CaptureBudgetIdentitySchema.safeParse({ backend_session_id: "" }).success).toBe(false);
   });
 });

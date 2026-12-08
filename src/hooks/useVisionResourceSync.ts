@@ -4,6 +4,11 @@ import { useBackendStore } from "@/stores/useBackendStore";
 import { useVisionStore } from "@/stores/useVisionStore";
 import type { ResourcePressure } from "@/types/capture";
 
+// Fase 08.4, item 10: esta sincronização apenas informa o estado de
+// recursos/telemetria ao Vision Manager — nunca ativa o processamento.
+// A ativação é exclusiva de `vision_start` (ação do usuário na página
+// de visão); com o manager desabilitado, estas chamadas são inertes no
+// backend (não mudam o estado nem consomem quadros).
 export function useVisionResourceSync(): void {
   const resourcesStatus = useBackendStore((state) => state.resourcesStatus);
   const backendStale = useBackendStore((state) => state.isResourcesStale());

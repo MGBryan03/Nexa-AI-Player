@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { captureService } from "@/services/captureService";
 import { useBackendStore } from "@/stores/useBackendStore";
 import { useCaptureStore } from "@/stores/useCaptureStore";
@@ -50,10 +50,17 @@ import type { ResourcePressure } from "@/types/capture";
  * (backoff, no máximo 3) são agendadas enquanto o estado desejado não
  * mudar.
  *
- * v0.8.3 (item 7): enquanto a telemetria está defasada, o hook tenta a
- * recuperação automática (re-solicitar o status) em intervalo fixo, com
- * cooldown na store — independente da página aberta, pois o hook é
- * montado no AppShell.
+ * v0.8.4 (item 8) — a disponibilidade da telemetria começa como
+ * DESCONHECIDA até confirmação (`lastReportedUnavailable` nasce `null`,
+ * nunca "disponível") e o estado de pressão começa DESCONHECIDO/não
+ * confirmado (`lastApplied` nasce `null`, nunca Normal por ausência de
+ * dados): enquanto desconhecido, aplica-se a política conservadora. O
+ * informe `capture_report_backend_unavailable` só é marcado como
+ * reportado APÓS sucesso confirmado do IPC, com a mesma estratégia de
+ * confirmação + novas tentativas da sincronização de estados
+ * operacionais (inicial + 3, backoff 250/500/1000 ms); uma falha deixa
+ * a política conservadora como NÃO confirmada (nunca presumida) e as
+ * tentativas continuam até a confirmação ou a mudança do valor desejado.
  */
 
 /** Tentativas de sincronização por estado desejado (além da primeira). */
@@ -84,6 +91,11 @@ export function useCaptureResourceSync(): void {
   const backendStale = useBackendStore((state) => state.isResourcesStale());
   const applyResourceState = useCaptureStore((state) => state.applyResourceState);
   const lastApplied = useRef<ResourcePressure | null>(null);
+  /**
+   * Fase 08.4 (item 8) — disponibilidade da telemetria como informada ao
+   * Rust: `null` = DESCONHECIDA (nunca presumida como disponível nem como
+   * indisponível); só vira `true`/`false` após sucesso CONFIRMADO do IPC.
+   */
   const lastReportedUnavailable = useRef<boolean | null>(null);
   const lastRefreshForSession = useRef<string | null>(null);
   /** Sequência das tentativas de sincronização (descarta resposta atrasada). */
@@ -91,15 +103,81 @@ export function useCaptureResourceSync(): void {
   const retryTimer = useRef<number | null>(null);
   /** Cadeia que serializa as chamadas IPC deste hook na ordem de emissão. */
   const ipcChain = useRef(Promise.resolve());
+  /** Sequência dos ciclos de confirmação do informe de indisponibilidade. */
+  const reportSeq = useRef(0);
+  const reportTimer = useRef<number | null>(null);
+  /** Valor do ciclo de confirmação em voo (`null` = nenhum). */
+  const reportInFlightValue = useRef<boolean | null>(null);
 
-  const enqueueIpc = <T>(fn: () => Promise<T>): Promise<T> => {
+  const enqueueIpc = useCallback(<T>(fn: () => Promise<T>): Promise<T> => {
     const p = ipcChain.current.then(fn, fn);
     ipcChain.current = p.then(
       () => undefined,
       () => undefined,
     );
     return p;
-  };
+  }, []);
+
+  /**
+   * Fase 08.4 (item 8) — cancela o ciclo de confirmação do informe de
+   * indisponibilidade em voo (valor desejado mudou, efeito refeito ou
+   * desmontagem). O incremento da sequência invalida as tentativas
+   * pendentes; o temporizador é limpo.
+   */
+  const cancelReportCycle = useCallback((): void => {
+    reportSeq.current += 1;
+    reportInFlightValue.current = null;
+    if (reportTimer.current !== null) {
+      window.clearTimeout(reportTimer.current);
+      reportTimer.current = null;
+    }
+  }, []);
+
+  /**
+   * Fase 08.4 (item 8) — informa ao Capture Manager a disponibilidade da
+   * telemetria (`capture_report_backend_unavailable`) com confirmação e
+   * novas tentativas controladas (inicial + 3, backoff 250/500/1000 ms),
+   * a mesma estratégia da sincronização de estados operacionais.
+   * `lastReportedUnavailable` só é atualizado APÓS o sucesso confirmado
+   * do IPC — nunca antes, e os erros nunca são ignorados: enquanto a
+   * confirmação não chega, a política conservadora segue NÃO confirmada
+   * (nunca presumida) e o próximo efeito tenta de novo. Um ciclo em voo
+   * para o mesmo valor não é duplicado; um ciclo para outro valor
+   * cancela o anterior.
+   */
+  const reportUnavailableConfirmed = useCallback(
+    (value: boolean): void => {
+      if (reportInFlightValue.current === value) return;
+      cancelReportCycle();
+      const seq = reportSeq.current;
+      reportInFlightValue.current = value;
+      const run = (attempt: number) => {
+        void enqueueIpc(() => captureService.reportBackendUnavailable(value)).then(
+          () => {
+            // Resposta atrasada (ciclo cancelado/trocado): ignora — nunca
+            // marca como reportado um informe que não é o corrente.
+            if (seq !== reportSeq.current) return;
+            reportInFlightValue.current = null;
+            lastReportedUnavailable.current = value;
+          },
+          () => {
+            if (seq !== reportSeq.current) return;
+            if (attempt >= MAX_SYNC_RETRIES) {
+              // Tentativas esgotadas: segue NÃO confirmado — o próximo
+              // efeito (novo status) tenta de novo. Nunca presumido.
+              reportInFlightValue.current = null;
+              return;
+            }
+            const delay =
+              SYNC_RETRY_DELAYS_MS[Math.min(attempt, SYNC_RETRY_DELAYS_MS.length - 1)] ?? 1000;
+            reportTimer.current = window.setTimeout(() => run(attempt + 1), delay);
+          },
+        );
+      };
+      run(0);
+    },
+    [cancelReportCycle, enqueueIpc],
+  );
 
   // v0.8.2: com o backend conectado e sem status de recursos, carrega o
   // status via HTTP (uma vez por sessão de backend). Sem isso, a Central
@@ -141,19 +219,25 @@ export function useCaptureResourceSync(): void {
         retryTimer.current = null;
       }
       if (lastReportedUnavailable.current !== true) {
-        lastReportedUnavailable.current = true;
         // Sem telemetria não há estado para reaplicar quando ela voltar.
         lastApplied.current = null;
-        void enqueueIpc(() => captureService.reportBackendUnavailable(true)).catch(() => {});
+        // O informe só é marcado como reportado após sucesso confirmado
+        // (item 8): falha aqui não presume a política conservadora.
+        reportUnavailableConfirmed(true);
       }
-      return;
+      return () => {
+        cancelReportCycle();
+      };
     }
     if (lastReportedUnavailable.current !== false) {
-      lastReportedUnavailable.current = false;
-      void enqueueIpc(() => captureService.reportBackendUnavailable(false)).catch(() => {});
+      reportUnavailableConfirmed(false);
     }
     const desired = mapOperationalStateToPressure(resourcesStatus.operational_state);
-    if (desired === lastApplied.current) return;
+    if (desired === lastApplied.current) {
+      return () => {
+        cancelReportCycle();
+      };
+    }
     const seq = ++syncSeq.current;
     let cancelled = false;
     const scheduleRetry = (attempt: number) => {
@@ -191,6 +275,14 @@ export function useCaptureResourceSync(): void {
         window.clearTimeout(retryTimer.current);
         retryTimer.current = null;
       }
+      cancelReportCycle();
     };
-  }, [resourcesStatus, backendStale, applyResourceState]);
+  }, [
+    resourcesStatus,
+    backendStale,
+    applyResourceState,
+    reportUnavailableConfirmed,
+    cancelReportCycle,
+    enqueueIpc,
+  ]);
 }

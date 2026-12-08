@@ -22,7 +22,7 @@ import type {
   PreviewFrameMetadata,
 } from "@/types/capture";
 
-export const CAPTURE_CONTRACT_VERSION = "0.8.3" as const;
+export const CAPTURE_CONTRACT_VERSION = "0.8.4" as const;
 
 export const CaptureContractVersionSchema = z.literal(CAPTURE_CONTRACT_VERSION);
 
@@ -241,6 +241,67 @@ export const CaptureConfigPairSchema = z.object({
   requested: CaptureConfigSchema,
   effective: CaptureConfigSchema,
 });
+
+/**
+ * Fase 08.4 (item 7) — estimativa de custo de uma sessão, produzida pelo
+ * Rust (`capture_estimate_session_cost`), que conhece as dimensões nativas
+ * da origem, o frame pool e os recursos efetivamente utilizados. O comando
+ * devolve SÓ estes dois campos; chaves extras do Rust são ignoradas (o
+ * comportamento padrão do Zod), mas RAM e VRAM são obrigatórias: sem elas
+ * não há negociação de orçamento.
+ */
+export const SessionCostEstimateSchema = z.object({
+  ram_bytes: z.number().int().nonnegative(),
+  vram_bytes: z.number().int().nonnegative(),
+});
+
+export type SessionCostEstimate = z.infer<typeof SessionCostEstimateSchema>;
+
+/**
+ * Fase 08.4 (item 13) — confirmação de prévia apresentada. Os quatro
+ * campos são OBRIGATÓRIOS no caminho de produção: uma confirmação parcial
+ * (sem identidade completa) é rejeitada no frontend antes do IPC — o
+ * comando Rust (`capture_note_preview_presented`) também os exige.
+ * A identidade vem do cabeçalho binário da prévia, nunca de estado local.
+ */
+export const PreviewConfirmationSchema = z.object({
+  sequence: z.number().int().nonnegative(),
+  session_id: z.string().min(1),
+  session_generation: z.number().int().nonnegative(),
+  config_generation: z.number().int().nonnegative(),
+});
+
+export type PreviewConfirmation = z.infer<typeof PreviewConfirmationSchema>;
+
+/**
+ * Fase 08.4 (item 7.2) — identidade de uma concessão de orçamento ao
+ * aplicar `capture_set_resource_budget`. Todos os campos são opcionais no
+ * comando Rust, mas quando presentes o Rust descarta concessões com
+ * identidade divergente da sessão ativa ou revisão obsoleta:
+ * - `session_id` / `session_generation`: a sessão beneficiada (ausentes
+ *   na concessão pré-sessão, negociada antes de `capture_start`);
+ * - `budget_revision`: revisão da concessão, cunhada pelo Resource
+ *   Management Engine e devolvida na entrada do consumidor;
+ * - `backend_session_id`: o motor que concedeu (instância do backend
+ *   Python, `snapshot.instanceId`).
+ */
+export const CaptureBudgetIdentitySchema = z.object({
+  session_id: z
+    .string()
+    .min(1)
+    .refine((s) => s.trim().length > 0, "session_id não pode estar em branco")
+    .optional(),
+  session_generation: z.number().int().nonnegative().optional(),
+  budget_revision: z.number().int().nonnegative().optional(),
+  backend_session_id: z
+    .string()
+    .min(1)
+    .refine((s) => s.trim().length > 0, "backend_session_id não pode estar em branco")
+    .nullable()
+    .optional(),
+});
+
+export type CaptureBudgetIdentity = z.infer<typeof CaptureBudgetIdentitySchema>;
 
 export type CaptureFrameMetadataValidated = z.infer<typeof CaptureFrameMetadataSchema>;
 export type CaptureConfigValidated = z.infer<typeof CaptureConfigSchema>;

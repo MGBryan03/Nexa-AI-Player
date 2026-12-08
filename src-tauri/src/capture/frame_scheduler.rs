@@ -7,7 +7,10 @@
 //! de captura nativa nessas dimensões — e a proporção original é sempre
 //! preservada (`scale_to_limit`).
 
-use super::capture_types::{profile_limits, scale_to_limit, CaptureConfig, CaptureProfile, ResourcePressure};
+use super::capture_types::{
+    check_budget, estimate_session_cost, profile_limits, scale_to_limit, CaptureConfig, CaptureProfile,
+    ResourceBudget, ResourcePressure, TelemetryAvailability,
+};
 use std::time::{Duration, Instant};
 
 /// Limites CONSERVADORES do modo degradado (Fase 08.3, item 5 — PDF,
@@ -176,6 +179,74 @@ pub fn effective_config_with_telemetry(
         effective.target_fps = effective.target_fps.min(15);
     }
     effective
+}
+
+/// Decisão da política central de configuração efetiva (Fase 08.4,
+/// item 6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectiveConfigDecision {
+    /// Configuração autorizada: cabe no orçamento concedido (ou não há
+    /// concessão conhecida).
+    Authorized(CaptureConfig),
+    /// Nem a configuração reduzida cabe no orçamento concedido: o
+    /// chamador suspende a sessão ativa (motivo `BudgetExceeded`) ou
+    /// rejeita a admissão. A configuração reduzida acompanha a decisão
+    /// para que a sessão suspensa opere dentro do orçamento enquanto
+    /// aguarda a recuperação.
+    OverBudget(CaptureConfig),
+}
+
+/// Política CENTRAL de resolução da configuração efetiva (Fase 08.4,
+/// item 6) — o ÚNICO ponto que decide a configuração efetiva.
+///
+/// Considera SIMULTANEAMENTE: configuração solicitada, pressão
+/// operacional, disponibilidade da telemetria (desconhecida = limites
+/// conservadores, nunca perfil cheio sem confirmação), orçamento RAM
+/// concedido, orçamento VRAM concedido e dimensões nativas da captura
+/// (o custo é calculado sobre elas). TODOS os caminhos que alteram a
+/// configuração (`tick`, `set_granted_budget`, `apply_effective_config`,
+/// `start`, `resume`) passam por esta política — nenhum deles recalcula
+/// a configuração por conta própria, para que uma redução por orçamento
+/// nunca seja desfeita pelo tick seguinte.
+///
+/// Ordem: configuração base (perfil + pressão + telemetria) → cabe no
+/// orçamento? → sim: autorizada; não: tenta a reduzida (limites
+/// conservadores, telemetria indisponível) → cabe: autorizada reduzida;
+/// não: `OverBudget` (suspender/rejeitar).
+pub fn resolve_effective_config(
+    requested: &CaptureConfig,
+    pressure: ResourcePressure,
+    telemetry: TelemetryAvailability,
+    recovering: bool,
+    budget: &ResourceBudget,
+    native_width: u32,
+    native_height: u32,
+) -> EffectiveConfigDecision {
+    let telemetry_available = telemetry == TelemetryAvailability::Available;
+    let base = effective_config_with_telemetry(requested, pressure, telemetry_available, recovering);
+    if session_cost_fits(native_width, native_height, &base, budget) {
+        return EffectiveConfigDecision::Authorized(base);
+    }
+    let reduced = effective_config_with_telemetry(requested, pressure, false, false);
+    if reduced != base && session_cost_fits(native_width, native_height, &reduced, budget) {
+        return EffectiveConfigDecision::Authorized(reduced);
+    }
+    EffectiveConfigDecision::OverBudget(reduced)
+}
+
+/// `true` quando o custo estimado da configuração cabe no orçamento
+/// concedido. Custo com overflow (`None`) NUNCA cabe — a admissão é
+/// recusada em vez de admitir um custo desconhecido.
+fn session_cost_fits(
+    native_width: u32,
+    native_height: u32,
+    effective: &CaptureConfig,
+    budget: &ResourceBudget,
+) -> bool {
+    match estimate_session_cost(native_width, native_height, effective) {
+        Some(cost) => check_budget(&cost, budget).is_ok(),
+        None => false,
+    }
 }
 
 #[cfg(test)]
@@ -356,5 +427,124 @@ mod tests {
             effective_config_with_telemetry(&requested, ResourcePressure::Normal, true, true);
         assert_eq!(recovering.target_fps, 15);
         assert_eq!((recovering.max_width, recovering.max_height), (640, 640));
+    }
+
+    // -- Fase 08.4 (item 6): política central de configuração efetiva --
+
+    fn extreme_requested() -> CaptureConfig {
+        CaptureConfig {
+            profile: CaptureProfile::Extreme,
+            target_fps: 60,
+            max_width: 960,
+            max_height: 960,
+            max_buffers: 3,
+            preserve_aspect_ratio: true,
+        }
+    }
+
+    #[test]
+    fn central_policy_unknown_telemetry_is_conservative() {
+        // Item 6/8: telemetria DESCONHECIDA (inicialização antes da
+        // sincronização) → limites conservadores, mesmo com pressão
+        // Normal registrada e perfil Extreme solicitado.
+        let decision = resolve_effective_config(
+            &extreme_requested(),
+            ResourcePressure::Normal,
+            TelemetryAvailability::Unknown,
+            false,
+            &ResourceBudget::unknown(),
+            800,
+            600,
+        );
+        match decision {
+            EffectiveConfigDecision::Authorized(config) => {
+                assert_eq!(config.target_fps, 10);
+                assert_eq!((config.max_width, config.max_height), (416, 416));
+                assert_eq!(config.max_buffers, 2);
+            }
+            EffectiveConfigDecision::OverBudget(_) => panic!("sem concessão, o orçamento não limita"),
+        }
+    }
+
+    #[test]
+    fn central_policy_confirmed_telemetry_keeps_profile_when_budget_fits() {
+        // Item 6: telemetria confirmada + orçamento suficiente → perfil
+        // cheio autorizado.
+        let decision = resolve_effective_config(
+            &extreme_requested(),
+            ResourcePressure::Normal,
+            TelemetryAvailability::Available,
+            false,
+            &ResourceBudget::unknown(),
+            800,
+            600,
+        );
+        match decision {
+            EffectiveConfigDecision::Authorized(config) => {
+                assert_eq!(config.target_fps, 60);
+                assert_eq!((config.max_width, config.max_height), (960, 960));
+                assert_eq!(config.max_buffers, 3);
+            }
+            EffectiveConfigDecision::OverBudget(_) => panic!("sem concessão, o orçamento não limita"),
+        }
+    }
+
+    #[test]
+    fn central_policy_reduced_budget_reduces_config() {
+        // Item 6: orçamento reduzido durante a captura → configuração
+        // reduzida (não rejeição, quando a reduzida cabe).
+        // Extreme 800×600: RAM cheia = 3×800×600×4 + prévia 921.600 =
+        // 6.681.600; reduzida (416×312, 2 buffers) = 2×416×312×4 +
+        // 921.600 = 1.959.936. RAM concedida de 3 MiB só admite a reduzida.
+        let budget = ResourceBudget { ram_bytes: Some(3 * 1024 * 1024), vram_bytes: None, ..Default::default() };
+        let decision = resolve_effective_config(
+            &extreme_requested(),
+            ResourcePressure::Normal,
+            TelemetryAvailability::Available,
+            false,
+            &budget,
+            800,
+            600,
+        );
+        match decision {
+            EffectiveConfigDecision::Authorized(config) => {
+                assert_eq!(config.target_fps, 10);
+                assert_eq!(config.max_buffers, 2);
+            }
+            EffectiveConfigDecision::OverBudget(_) => panic!("a reduzida cabe em 3 MiB"),
+        }
+    }
+
+    #[test]
+    fn central_policy_insufficient_budget_is_over_budget() {
+        // Item 6: orçamento insuficiente nem para a reduzida →
+        // `OverBudget` (o chamador suspende/rejeita).
+        let budget = ResourceBudget { ram_bytes: Some(1024 * 1024), vram_bytes: None, ..Default::default() };
+        let decision = resolve_effective_config(
+            &extreme_requested(),
+            ResourcePressure::Normal,
+            TelemetryAvailability::Available,
+            false,
+            &budget,
+            800,
+            600,
+        );
+        assert!(matches!(decision, EffectiveConfigDecision::OverBudget(_)));
+    }
+
+    #[test]
+    fn central_policy_overflow_cost_never_fits() {
+        // Item 6/7.1: custo com overflow nunca é admitido como se
+        // coubesse — nem com orçamento desconhecido.
+        let decision = resolve_effective_config(
+            &extreme_requested(),
+            ResourcePressure::Normal,
+            TelemetryAvailability::Available,
+            false,
+            &ResourceBudget::unknown(),
+            u32::MAX,
+            u32::MAX,
+        );
+        assert!(matches!(decision, EffectiveConfigDecision::OverBudget(_)));
     }
 }

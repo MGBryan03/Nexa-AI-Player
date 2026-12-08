@@ -1,3 +1,11 @@
+//! Comandos IPC do Vision Manager experimental (Fase 08.4, item 10).
+//!
+//! Contrato de ativação: `vision_start` (ação explícita do usuário na
+//! interface) é o ÚNICO caminho que ativa o processamento visual. Os
+//! demais comandos apenas operam sobre um manager já ativado (ou
+//! devolvem erro/estado inativo) — nunca iniciam o consumo de quadros
+//! por si sós. O manager nasce desabilitado e o worker de fundo
+//! permanece inerte até a ativação (ver `VisionManager`).
 use crate::storage::{ErrorCode, NativeError, NativeResult};
 use crate::vision::{
     VisionConfig, VisionDiagnostics, VisionError, VisionFrameResult, VisionManager,

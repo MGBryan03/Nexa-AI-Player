@@ -65,6 +65,13 @@ pub struct VisionManager {
     app: Mutex<Option<AppHandle>>,
     worker_stop: Arc<AtomicBool>,
     worker_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Fase 08.4, item 10 — trava de ativação explícita do módulo
+    /// experimental. O manager nasce DESABILITADO (`false`) e só
+    /// `start()` (via `vision_start`, ação do usuário) a liga; `stop()`
+    /// a desliga. Nenhum outro comando (`resume`,
+    /// `apply_resource_state`, `set_granted_budget`, `update_config`,
+    /// `report_backend_unavailable`) ativa o processamento por si só.
+    enabled: AtomicBool,
 }
 
 fn now_rfc3339() -> String {
@@ -102,7 +109,18 @@ impl VisionManager {
             app: Mutex::new(None),
             worker_stop: Arc::new(AtomicBool::new(false)),
             worker_handle: Mutex::new(None),
+            // Fase 08.4, item 10: o manager nasce desabilitado — nenhum
+            // processamento, consumo de quadros ou recurso gráfico até
+            // ativação explícita via `vision_start`.
+            enabled: AtomicBool::new(false),
         }
+    }
+
+    /// Ativação explícita do módulo experimental. `true` somente após
+    /// `start()` (comando `vision_start`); `false` na criação e após
+    /// `stop()`/`shutdown()`.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
     }
 
     pub fn set_app_handle(&self, app: AppHandle) {
@@ -111,6 +129,15 @@ impl VisionManager {
         }
     }
 
+    /// Inicia a infraestrutura de tarefas em segundo plano.
+    ///
+    /// Fase 08.4, item 10: `main.rs` chama este método na inicialização
+    /// do app e ele NÃO pode ser alterado — por isso o isolamento
+    /// acontece aqui dentro. O worker nasce INERTE: enquanto o manager
+    /// não for ativado explicitamente via `vision_start`, o loop apenas
+    /// dorme e NUNCA chama `tick()`, ou seja, nenhum quadro é consumido
+    /// e nenhum recurso gráfico é usado. A ativação liga o loop, que
+    /// passa a processar no ritmo do perfil efetivo.
     pub fn start_background_tasks(self: &Arc<Self>) {
         let mut guard = match self.worker_handle.lock() {
             Ok(g) => g,
@@ -127,8 +154,14 @@ impl VisionManager {
             .spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     let Some(mgr) = weak.upgrade() else { break; };
-                    mgr.tick();
-                    thread::sleep(Duration::from_millis(mgr.recommended_poll_ms()));
+                    if mgr.is_enabled() {
+                        mgr.tick();
+                        thread::sleep(Duration::from_millis(mgr.recommended_poll_ms()));
+                    } else {
+                        // Módulo desabilitado: inerte — sem acesso ao
+                        // Frame Buffer, sem análise, sem recursos.
+                        thread::sleep(Duration::from_millis(500));
+                    }
                 }
             })
         {
@@ -266,6 +299,10 @@ impl VisionManager {
         }
         let seq = self.session_counter.fetch_add(1, Ordering::SeqCst) + 1;
         inner.session_id = Some(format!("vis-{seq}"));
+        // Fase 08.4, item 10: `start()` (comando `vision_start`, ação
+        // explícita do usuário) é o ÚNICO caminho de ativação. Todas as
+        // validações acima já passaram — só aqui o manager é ligado.
+        self.enabled.store(true, Ordering::SeqCst);
         inner.state = VisionState::Running;
         inner.state_reason = "Pipeline de visao computacional ativo.".to_string();
         inner.config_requested = requested;
@@ -290,6 +327,10 @@ impl VisionManager {
         let mut inner = self.inner.lock().map_err(|_| VisionError::invalid_state("Estado interno indisponivel."))?;
         inner.state = VisionState::Idle;
         inner.session_id = None;
+        // Fase 08.4, item 10: o encerramento desliga o manager — o
+        // worker volta a ficar inerte e nenhum outro comando pode
+        // reativar o processamento sem um novo `vision_start`.
+        self.enabled.store(false, Ordering::SeqCst);
         inner.state_reason = "Pipeline de visao encerrado.".to_string();
         inner.analyzer.reset();
         inner.latest_result = None;
@@ -316,6 +357,11 @@ impl VisionManager {
 
     pub fn resume(&self) -> VisionResult<VisionStatus> {
         let mut inner = self.inner.lock().map_err(|_| VisionError::invalid_state("Estado interno indisponivel."))?;
+        // Fase 08.4, item 10: retomada exige manager ATIVADO — após
+        // `stop()`, só um novo `vision_start` reativa o processamento.
+        if !self.enabled.load(Ordering::SeqCst) {
+            return Err(VisionError::invalid_state("Retomada exige visao ativada por vision_start."));
+        }
         if inner.state != VisionState::Paused {
             return Err(VisionError::invalid_state("Retomada exige visao pausada."));
         }
@@ -351,7 +397,11 @@ impl VisionManager {
                 inner.state = VisionState::Suspended;
                 inner.state_reason = "Visao suspensa por pressao critica de recursos.".to_string();
             }
-        } else if inner.state == VisionState::Suspended {
+        } else if inner.state == VisionState::Suspended && self.enabled.load(Ordering::SeqCst) {
+            // Fase 08.4, item 10: a retomada automática por normalização
+            // de recursos só vale para um manager JÁ ATIVADO. Após
+            // `stop()` o estado é Idle (não Suspended) e `enabled` é
+            // false — a normalização nunca reativa o processamento.
             inner.state = VisionState::Running;
             inner.state_reason = "Visao retomada apos normalizacao de recursos.".to_string();
         }
@@ -452,13 +502,24 @@ impl VisionManager {
             },
         }
     }
+    /// Um ciclo de processamento visual. Retorna `true` somente quando um
+    /// quadro foi analisado e o resultado publicado.
+    ///
+    /// Fase 08.4, itens 9 e 10 — ordem e revalidação:
+    /// 1. O estado PRÓPRIO (`Running`) é verificado ANTES de qualquer
+    ///    acesso ao Frame Buffer. Um manager desabilitado não consome
+    ///    quadros nem recursos gráficos.
+    /// 2. `latest_frame_for_consumer` indisponível (revogação, sessão
+    ///    encerrada, sem quadro) é tratado como "sem quadro" — sem
+    ///    caminho alternativo.
+    /// 3. A identidade da sessão é revalidada antes da análise e de
+    ///    novo antes da publicação: resultados de sessão revogada,
+    ///    encerrada ou de geração antiga são descartados em
+    ///    `publish_result` e nunca chegam à store nem aos eventos.
     pub fn tick(&self) -> bool {
-        let Some((generation, slot)) = self.capture_manager.latest_frame_for_consumer() else {
-            return false;
-        };
-
+        // 1. Portão próprio — antes de tocar no Frame Buffer.
         let (vision_session_id, config) = {
-            let mut inner = match self.inner.lock() {
+            let inner = match self.inner.lock() {
                 Ok(g) => g,
                 Err(_) => return false,
             };
@@ -468,6 +529,27 @@ impl VisionManager {
             let Some(sid) = inner.session_id.clone() else {
                 return false;
             };
+            (sid, inner.config_effective.clone())
+        };
+
+        // 2. Só agora o quadro é consultado. Revogação → `None` → "sem
+        // quadro", sem fallback.
+        let Some((generation, slot)) = self.capture_manager.latest_frame_for_consumer() else {
+            return false;
+        };
+
+        // 3. Fluxo/sequência — revalida estado + sessão (a sessão pode
+        // ter sido encerrada entre o passo 1 e este).
+        {
+            let mut inner = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return false,
+            };
+            if inner.state != VisionState::Running
+                || inner.session_id.as_deref() != Some(&vision_session_id)
+            {
+                return false;
+            }
             let same_stream = inner.last_capture_session_id.as_deref() == Some(&slot.metadata.session_id)
                 && inner.last_capture_generation == generation;
             if same_stream && slot.metadata.sequence <= inner.last_processed_sequence {
@@ -479,8 +561,7 @@ impl VisionManager {
                 inner.last_capture_generation = generation;
                 inner.last_processed_sequence = 0;
             }
-            (sid, inner.config_effective.clone())
-        };
+        }
 
         let started = Instant::now();
         let (scene, detections) = {
@@ -488,7 +569,9 @@ impl VisionManager {
                 Ok(g) => g,
                 Err(_) => return false,
             };
-            if inner.state != VisionState::Running {
+            if inner.state != VisionState::Running
+                || inner.session_id.as_deref() != Some(&vision_session_id)
+            {
                 return false;
             }
             inner.analyzer.analyze(
@@ -502,63 +585,82 @@ impl VisionManager {
         };
         let elapsed_ms = (started.elapsed().as_secs_f64() * 1000.0).max(0.01);
 
-        let result = {
-            let mut inner = match self.inner.lock() {
-                Ok(g) => g,
-                Err(_) => return false,
-            };
-            if inner.state != VisionState::Running {
-                return false;
-            }
-            let now = Instant::now();
-            let fps = match inner.last_analysis_at {
-                Some(prev) => {
-                    let dt = now.duration_since(prev).as_secs_f64();
-                    if dt > 0.001 { (1.0 / dt).min(config.target_fps as f64) } else { config.target_fps as f64 }
-                }
-                None => config.target_fps as f64,
-            };
-            inner.last_analysis_at = Some(now);
-            inner.last_processed_sequence = slot.metadata.sequence;
-            inner.frames_analyzed += 1;
-            if inner.latency_samples_ms.len() >= 30 {
-                inner.latency_samples_ms.pop_front();
-            }
-            inner.latency_samples_ms.push_back(elapsed_ms);
-
-            let model_label = match config.mode {
-                VisionEngineMode::NativeSpatialAnalyzer => "Analisador Espacial Nativo (CPU)".to_string(),
-                VisionEngineMode::LocalModelPipeline => config.model_label.clone().unwrap_or_else(|| "Modelo Local".to_string()),
-            };
-
-            let res = VisionFrameResult {
-                vision_session_id,
-                capture_session_id: slot.metadata.session_id.clone(),
-                capture_generation: generation,
-                frame_sequence: slot.metadata.sequence,
-                source_width: slot.metadata.width,
-                source_height: slot.metadata.height,
-                mode: config.mode,
-                model_label,
-                latency_ms: (elapsed_ms * 100.0).round() / 100.0,
-                inference_fps: (fps * 10.0).round() / 10.0,
-                scene,
-                detections,
-                analyzed_at: now_rfc3339(),
-            };
-            inner.latest_result = Some(res.clone());
-            self.bump_revision();
-            res
+        let model_label = match config.mode {
+            VisionEngineMode::NativeSpatialAnalyzer => "Analisador Espacial Nativo (CPU)".to_string(),
+            VisionEngineMode::LocalModelPipeline => config.model_label.clone().unwrap_or_else(|| "Modelo Local".to_string()),
         };
 
-        self.emit_detections(&result);
+        let result = VisionFrameResult {
+            vision_session_id: vision_session_id.clone(),
+            capture_session_id: slot.metadata.session_id.clone(),
+            capture_generation: generation,
+            frame_sequence: slot.metadata.sequence,
+            source_width: slot.metadata.width,
+            source_height: slot.metadata.height,
+            mode: config.mode,
+            model_label,
+            latency_ms: (elapsed_ms * 100.0).round() / 100.0,
+            // Calculado na publicação, com o relógio da sessão vigente.
+            inference_fps: 0.0,
+            scene,
+            detections,
+            analyzed_at: now_rfc3339(),
+        };
+
+        let Some(published) = self.publish_result(&vision_session_id, result) else {
+            return false;
+        };
+        self.emit_detections(&published);
         true
+    }
+
+    /// Publica um resultado analisado após revalidar a identidade da
+    /// sessão (Fase 08.4, item 9). Retorna `Some(resultado)` quando o
+    /// resultado pertence à sessão vigente e foi armazenado, ou `None`
+    /// quando a sessão foi revogada/encerrada (ou substituída por uma
+    /// geração mais recente) durante a análise — nesse caso o resultado
+    /// é descartado e nada é emitido.
+    fn publish_result(
+        &self,
+        expected_session_id: &str,
+        mut result: VisionFrameResult,
+    ) -> Option<VisionFrameResult> {
+        let mut inner = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return None,
+        };
+        if inner.state != VisionState::Running
+            || inner.session_id.as_deref() != Some(expected_session_id)
+        {
+            return None;
+        }
+        let target_fps = inner.config_effective.target_fps;
+        let now = Instant::now();
+        let fps = match inner.last_analysis_at {
+            Some(prev) => {
+                let dt = now.duration_since(prev).as_secs_f64();
+                if dt > 0.001 { (1.0 / dt).min(target_fps as f64) } else { target_fps as f64 }
+            }
+            None => target_fps as f64,
+        };
+        inner.last_analysis_at = Some(now);
+        inner.last_processed_sequence = result.frame_sequence;
+        inner.frames_analyzed += 1;
+        if inner.latency_samples_ms.len() >= 30 {
+            inner.latency_samples_ms.pop_front();
+        }
+        inner.latency_samples_ms.push_back(result.latency_ms);
+        result.inference_fps = (fps * 10.0).round() / 10.0;
+        inner.latest_result = Some(result.clone());
+        self.bump_revision();
+        Some(result)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::vision_types::SceneMetrics;
     use crate::capture::capture_engine::{MockCaptureConfig, MockCaptureProvider};
     use crate::windows::monitor_manager::MockMonitorProvider;
     use crate::windows::window_discovery::{MockWindowProvider, RawWindow};
@@ -678,5 +780,196 @@ mod tests {
         assert!(cfg.validate().is_err());
         cfg.model_id = Some("yolov8n-local".to_string());
         assert!(cfg.validate().is_ok());
+    }
+
+    fn setup_capture_two_windows() -> (Arc<WindowManager>, Arc<CaptureManager>, String, String) {
+        let provider = Arc::new(MockWindowProvider::new(vec![
+            RawWindow::test_window(100, 111, "App A"),
+            RawWindow::test_window(200, 222, "App B"),
+        ]));
+        let wm = Arc::new(WindowManager::with_providers(
+            provider,
+            Box::new(MockMonitorProvider::dual_different_dpi()),
+            Box::new(NoopHook),
+        ));
+        let ids: Vec<String> = wm
+            .list_windows(Default::default())
+            .expect("list")
+            .windows
+            .into_iter()
+            .map(|w| w.window_id)
+            .collect();
+        wm.select(&ids[0]).expect("select A");
+        let cap_provider = Arc::new(MockCaptureProvider::new(MockCaptureConfig::default()));
+        let cm = Arc::new(CaptureManager::with_provider(wm.clone(), cap_provider));
+        cm.start(&ids[0], None, true).expect("start capture");
+        cm.tick();
+        (wm, cm, ids[0].clone(), ids[1].clone())
+    }
+
+    fn stale_frame_result(session_id: &str) -> VisionFrameResult {
+        VisionFrameResult {
+            vision_session_id: session_id.to_string(),
+            capture_session_id: "cap-1".to_string(),
+            capture_generation: 1,
+            frame_sequence: 1,
+            source_width: 640,
+            source_height: 360,
+            mode: VisionEngineMode::NativeSpatialAnalyzer,
+            model_label: "Analisador Espacial Nativo (CPU)".to_string(),
+            latency_ms: 1.0,
+            inference_fps: 0.0,
+            scene: SceneMetrics::default(),
+            detections: Vec::new(),
+            analyzed_at: "1970-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn disabled_manager_consumes_no_frames() {
+        // Fase 08.4, itens 10 e 14: o Vision Manager nasce desabilitado —
+        // sem `vision_start`, nenhum quadro é consumido mesmo com uma
+        // captura ativa produzindo quadros.
+        let (_wm, cm, _id) = setup_capture_with_content(1);
+        let vm = VisionManager::new(cm.clone());
+        assert!(!vm.is_enabled(), "manager nasce desabilitado");
+        assert_eq!(vm.get_status().state, VisionState::Idle);
+        for _ in 0..3 {
+            cm.tick();
+            assert!(!vm.tick(), "manager desabilitado nao deve analisar quadros");
+        }
+        assert_eq!(vm.get_status().frames_analyzed, 0);
+        assert!(vm.get_latest_detections().is_none());
+        assert_eq!(vm.get_status().state, VisionState::Idle);
+    }
+
+    #[test]
+    fn revocation_before_delivery_yields_no_frame() {
+        // Fase 08.4, itens 9 e 14: revogação antes da entrega ao
+        // consumidor → quadro indisponível. O Vision Manager trata o
+        // `None` de `latest_frame_for_consumer` como "sem quadro", sem
+        // caminho alternativo — o resultado anterior é preservado e
+        // nenhum quadro novo é analisado.
+        let (wm, cm, _id_a, id_b) = setup_capture_two_windows();
+        let vm = VisionManager::new(cm.clone());
+        vm.start(None).expect("start vision");
+        assert!(vm.tick(), "primeiro quadro deve ser analisado");
+        assert_eq!(vm.get_status().frames_analyzed, 1);
+        let first_seq = vm.get_latest_detections().expect("resultado").frame_sequence;
+        // Revogação: a seleção muda para outra janela e o poll do
+        // Capture Manager encerra a sessão (comportamento existente).
+        wm.select(&id_b).expect("select B");
+        cm.poll_cycle();
+        assert_eq!(cm.get_status().state, crate::capture::CaptureState::Idle);
+        assert!(!vm.tick(), "quadro revogado nao deve ser entregue ao consumidor");
+        assert_eq!(vm.get_status().frames_analyzed, 1);
+        assert_eq!(
+            vm.get_latest_detections().expect("resultado anterior").frame_sequence,
+            first_seq,
+            "nenhum resultado novo apos a revogacao"
+        );
+    }
+
+    #[test]
+    fn stale_session_result_is_discarded() {
+        // Fase 08.4, itens 9 e 14: revogação durante o processamento
+        // visual → o resultado da sessão encerrada é descartado na
+        // publicação; o resultado da sessão vigente é aceito.
+        let (_wm, cm, _id) = setup_capture_with_content(1);
+        let vm = VisionManager::new(cm.clone());
+        let first = vm.start(None).expect("start 1");
+        let first_sid = first.session_id.clone().expect("sessao 1");
+        assert!(vm.tick(), "quadro da sessao 1 analisado");
+        assert_eq!(vm.get_status().frames_analyzed, 1);
+        // A sessão 1 é encerrada e uma nova começa antes da publicação
+        // do resultado tardio.
+        vm.stop().expect("stop 1");
+        let second = vm.start(None).expect("start 2");
+        let second_sid = second.session_id.clone().expect("sessao 2");
+        assert_ne!(first_sid, second_sid);
+        assert_eq!(vm.get_status().frames_analyzed, 0);
+
+        let stale = stale_frame_result(&first_sid);
+        assert!(
+            vm.publish_result(&first_sid, stale).is_none(),
+            "resultado de sessao revogada deve ser descartado"
+        );
+        assert_eq!(vm.get_status().frames_analyzed, 0);
+        assert!(vm.get_latest_detections().is_none());
+
+        let current = stale_frame_result(&second_sid);
+        assert!(
+            vm.publish_result(&second_sid, current).is_some(),
+            "resultado da sessao vigente deve ser publicado"
+        );
+        assert_eq!(vm.get_status().frames_analyzed, 1);
+        assert_eq!(
+            vm.get_latest_detections().expect("resultado").vision_session_id,
+            second_sid
+        );
+    }
+
+    #[test]
+    fn vision_start_is_the_only_activation_path() {
+        // Fase 08.4, itens 10 e 14: nenhum comando além de `vision_start`
+        // ativa o processamento — recurso/config só operam sobre um
+        // manager já ativado, ou retornam erro/estado inativo.
+        let (_wm, cm, _id) = setup_capture_with_content(1);
+        let vm = VisionManager::new(cm.clone());
+        assert!(!vm.is_enabled());
+        assert!(vm.resume().is_err(), "resume sem ativacao nao ativa");
+        assert_eq!(vm.get_status().state, VisionState::Idle);
+        vm.apply_resource_state(ResourcePressure::Normal).expect("normal");
+        assert_eq!(vm.get_status().state, VisionState::Idle);
+        vm.apply_resource_state(ResourcePressure::Recovering).expect("recovering");
+        assert_eq!(vm.get_status().state, VisionState::Idle);
+        vm.set_granted_budget(VisionResourceBudget {
+            ram_bytes: Some(64 * 1024 * 1024),
+            vram_bytes: None,
+            max_inference_fps: Some(10),
+        })
+        .expect("budget");
+        assert_eq!(vm.get_status().state, VisionState::Idle);
+        vm.update_config(VisionConfig::default()).expect("config");
+        assert_eq!(vm.get_status().state, VisionState::Idle);
+        vm.report_backend_unavailable(true).expect("backend off");
+        assert_eq!(vm.get_status().state, VisionState::Idle);
+        vm.report_backend_unavailable(false).expect("backend on");
+        assert!(!vm.tick(), "sem ativacao, nenhum quadro e consumido");
+        assert_eq!(vm.get_status().frames_analyzed, 0);
+        assert!(!vm.is_enabled());
+
+        // Só `vision_start` ativa.
+        let started = vm.start(None).expect("start");
+        assert!(vm.is_enabled());
+        assert_eq!(started.state, VisionState::Running);
+
+        // Após o encerramento, nada reativa: nem resume, nem a
+        // normalização de recursos.
+        vm.stop().expect("stop");
+        assert!(!vm.is_enabled());
+        assert!(vm.resume().is_err());
+        vm.apply_resource_state(ResourcePressure::Normal).expect("normal pos-stop");
+        assert_eq!(vm.get_status().state, VisionState::Idle);
+        assert!(!vm.tick());
+        assert_eq!(vm.get_status().frames_analyzed, 0);
+    }
+
+    #[test]
+    fn suspended_vision_does_not_auto_resume_after_stop() {
+        // Fase 08.4, item 10: a retomada automática por normalização de
+        // recursos só vale para um manager ATIVADO — após `stop()`, o
+        // manager permanece inerte mesmo com pressão normal.
+        let (_wm, cm, _id) = setup_capture_with_content(1);
+        let vm = VisionManager::new(cm.clone());
+        vm.start(None).expect("start");
+        vm.apply_resource_state(ResourcePressure::Critical).expect("critical");
+        assert_eq!(vm.get_status().state, VisionState::Suspended);
+        vm.stop().expect("stop");
+        assert_eq!(vm.get_status().state, VisionState::Idle);
+        vm.apply_resource_state(ResourcePressure::Normal).expect("normal");
+        assert_eq!(vm.get_status().state, VisionState::Idle);
+        assert!(!vm.is_enabled());
+        assert!(!vm.tick());
     }
 }

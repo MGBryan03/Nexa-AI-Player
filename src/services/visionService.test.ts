@@ -67,4 +67,38 @@ describe("visionService", () => {
     invokeMock.mockResolvedValueOnce({ state: "INVALID_STATE" });
     await expect(visionService.getStatus()).rejects.toBeInstanceOf(VisionContractError);
   });
+
+  it("comandos de recurso/config nunca invocam vision_start (Fase 08.4, item 10)", async () => {
+    invokeMock.mockResolvedValue(sampleStatus);
+    await visionService.resume();
+    await visionService.updateConfig(sampleConfig);
+    await visionService.applyResourceState("NORMAL");
+    invokeMock.mockResolvedValue({ ok: true });
+    await visionService.setResourceBudget({
+      ram_bytes: null,
+      vram_bytes: null,
+      max_inference_fps: null,
+    });
+    await visionService.reportBackendUnavailable(false);
+    expect(invokeMock).not.toHaveBeenCalledWith("vision_start", expect.anything());
+    expect(invokeMock).toHaveBeenCalledWith("vision_resume", {});
+    expect(invokeMock).toHaveBeenCalledWith("vision_update_config", { config: sampleConfig });
+    expect(invokeMock).toHaveBeenCalledWith("vision_apply_resource_state", { state: "NORMAL" });
+    expect(invokeMock).toHaveBeenCalledWith("vision_set_resource_budget", {
+      ramBytes: null,
+      vramBytes: null,
+      maxInferenceFps: null,
+    });
+    expect(invokeMock).toHaveBeenCalledWith("vision_report_backend_unavailable", {
+      unavailable: false,
+    });
+  });
+
+  it("vision_start e o unico caminho de ativacao (Fase 08.4, item 10)", async () => {
+    invokeMock.mockResolvedValueOnce(sampleStatus);
+    const res = await visionService.start(sampleConfig);
+    expect(invokeMock).toHaveBeenCalledWith("vision_start", { config: sampleConfig });
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(res.state).toBe("RUNNING");
+  });
 });

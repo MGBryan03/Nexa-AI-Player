@@ -9,6 +9,11 @@ import type {
   VisionStatus,
 } from "@/types/vision";
 
+// Fase 08.4, item 10: esta store NUNCA inicia o processamento por conta
+// própria — `refresh()` e `bindEvents()` apenas leem o estado. A única
+// ativação é `start()` (comando `vision_start`, ação explícita do
+// usuário na página de visão). O Vision Manager nasce desabilitado no
+// backend e permanece inerte até lá.
 interface VisionStoreState {
   status: VisionStatus | null;
   latestFrame: VisionFrameResult | null;
@@ -48,7 +53,12 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
         visionService.getLatestDetections(),
         visionService.getDiagnostics(),
       ]);
-      set({ status, latestFrame, diagnostics, error: null, loading: false });
+      // Fase 08.4, item 9: um quadro cuja sessão não é a sessão vigente
+      // (revogada/encerrada, ou de geração antiga) é descartado — nunca
+      // exibido como resultado atual.
+      const frame =
+        latestFrame && status.session_id !== latestFrame.vision_session_id ? null : latestFrame;
+      set({ status, latestFrame: frame, diagnostics, error: null, loading: false });
     } catch (err) {
       set({ error: toMessage(err), loading: false });
     }
@@ -151,10 +161,27 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
     void visionService
       .onDetectionsUpdated((latestFrame) => {
         if (!active) return;
+        // Fase 08.4, item 9: resultados de sessão revogada/encerrada (ou
+        // de geração antiga) são descartados — um evento tardio nunca
+        // republica o quadro de uma sessão que já não é a vigente. Sem
+        // sessão conhecida, nada é aceito.
+        const currentSession = get().status?.session_id;
+        if (currentSession == null || currentSession !== latestFrame.vision_session_id) return;
         set({ latestFrame });
-        void visionService.getStatus().then((status) => {
-          if (active) set({ status });
-        }).catch(() => {});
+        void visionService
+          .getStatus()
+          .then((status) => {
+            if (active) {
+              set((prev) => ({
+                status,
+                latestFrame:
+                  prev.latestFrame && status.session_id !== prev.latestFrame.vision_session_id
+                    ? null
+                    : prev.latestFrame,
+              }));
+            }
+          })
+          .catch(() => {});
       })
       .then((fn) => {
         if (active) unlistenDet = fn;

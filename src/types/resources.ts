@@ -149,6 +149,14 @@ export interface ConsumerModuleEntry {
    * registro; espelho do `ConsumerModuleEntrySchema`.
    */
   session_generation?: number | null;
+  /**
+   * Fase 08.4 (item 7.2) — revisão da concessão de orçamento, cunhada
+   * pelo Resource Management Engine e incrementada a cada mudança da
+   * concessão; 0 = nenhuma concessão cunhada ainda. O frontend a repassa
+   * ao Rust (`capture_set_resource_budget`) para ordenar concessões.
+   * Espelho do `ConsumerModuleEntrySchema`.
+   */
+  budget_revision?: number;
   supports_load_reduction: boolean;
   supports_cancellation: boolean;
 }

@@ -104,7 +104,12 @@ async def test_update_active_caps_grant_at_remaining_budget():
 
 
 @pytest.mark.anyio
-async def test_update_initializing_registers_request_without_grant():
+async def test_update_initializing_grants_negotiated_amount():
+    """Fase 08.4 (item 7): INITIALIZING CONCEDE a quantia negociada
+    (limitada ao orçamento restante) — a concessão vale como condição de
+    admissão desde INITIALIZING até ACTIVE, com operational=False (a
+    sessão ainda não está capturando). Um INITIALIZING com concessão zero
+    NÃO é "sem concessão": é o orçamento esgotado (limite real de 0 MB)."""
     engine = _generous_engine()
     try:
         await engine.start()
@@ -114,9 +119,60 @@ async def test_update_initializing_registers_request_without_grant():
         assert updated.operational is False
         assert updated.state == "INITIALIZING"
         assert updated.requested_ram_mb == 50.0
-        assert updated.granted_ram_mb == 0.0
-        assert updated.granted_vram_mb == 0.0
+        assert updated.granted_ram_mb == 50.0
+        assert updated.requested_vram_mb == 100.0
+        assert updated.granted_vram_mb == 100.0
+        # A reserva já conta no total alocado durante a admissão.
+        assert engine.registry.total_allocated_ram_mb() == 60.0
+        assert engine.registry.total_allocated_vram_mb() == 100.0
+        # ACTIVE mantém a concessão negociada em INITIALIZING.
+        active = await engine.update_visual_capture(
+            "ACTIVE", ram_mb=50.0, vram_mb=100.0, session_id="sess-2"
+        )
+        assert active.state == "ACTIVE"
+        assert active.granted_ram_mb == 50.0
+        assert active.granted_vram_mb == 100.0
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.anyio
+async def test_update_initializing_caps_grant_at_remaining_budget():
+    """Fase 08.4 (item 7): a concessão em INITIALIZING é limitada ao
+    orçamento restante — pedir acima do teto não admite mais do que há."""
+    engine = _generous_engine()
+    try:
+        await engine.start()
+        budget = await engine.get_budget()
+        remaining = budget.ram.remaining_internal_budget_mb
+        assert remaining > 0.0
+        updated = await engine.update_visual_capture(
+            "INITIALIZING", ram_mb=remaining + 5000.0, session_id="sess-2b"
+        )
+        assert updated.state == "INITIALIZING"
+        assert updated.granted_ram_mb == remaining
+        assert engine.registry.total_allocated_ram_mb() == 10.0 + remaining
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.anyio
+async def test_update_initializing_then_ended_releases_reservation():
+    """Fase 08.4 (item 7): INITIALIZING seguido de ENDED libera a reserva
+    negociada (o início recusado/falho não vaza orçamento)."""
+    engine = _generous_engine()
+    try:
+        await engine.start()
+        await engine.update_visual_capture(
+            "INITIALIZING", ram_mb=50.0, vram_mb=100.0, session_id="sess-2c"
+        )
+        assert engine.registry.total_allocated_ram_mb() == 60.0
+        ended = await engine.update_visual_capture("ENDED", session_id="sess-2c")
+        assert ended.state == "INACTIVE"
+        assert ended.granted_ram_mb == 0.0
+        assert ended.granted_vram_mb == 0.0
         assert engine.registry.total_allocated_ram_mb() == 10.0
+        assert engine.registry.total_allocated_vram_mb() == 0.0
     finally:
         await engine.stop()
 
@@ -227,8 +283,12 @@ def _singleton_inactive():
     (sem teto de orçamento, concede o valor pedido)."""
     prev_budget = singleton_manager._last_budget
     prev_session = singleton_manager._visual_capture_session_id
+    prev_generation = singleton_manager._visual_capture_session_generation
+    prev_revision = singleton_manager._visual_capture_budget_revision
     singleton_manager._last_budget = None
     singleton_manager._visual_capture_session_id = None
+    singleton_manager._visual_capture_session_generation = None
+    singleton_manager._visual_capture_budget_revision = 0
     singleton_manager.registry.reset()
     singleton_manager.registry.update_consumer(
         "visual_capture",
@@ -239,11 +299,14 @@ def _singleton_inactive():
         granted_ram_mb=0.0,
         requested_vram_mb=0.0,
         granted_vram_mb=0.0,
+        budget_revision=0,
     )
     yield
     singleton_manager.registry.reset()
     singleton_manager._last_budget = prev_budget
     singleton_manager._visual_capture_session_id = prev_session
+    singleton_manager._visual_capture_session_generation = prev_generation
+    singleton_manager._visual_capture_budget_revision = prev_revision
 
 
 @pytest.mark.anyio
@@ -452,3 +515,140 @@ async def test_endpoint_accepts_optional_estimated_fields(_singleton_inactive, a
     assert body["state"] == "ACTIVE"
     assert body["vram_estimated"] is True
     assert body["session_generation"] == 4
+
+# ---------------------------------------------------------------------------
+# Fase 08.4 (item 7.2): ordenação por revisão da concessão (budget_revision)
+# e concessão em INITIALIZING como condição de admissão.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_budget_revision_starts_at_zero_and_bumps_on_grant_change():
+    """A revisão começa em 0 (nada cunhado) e só avança quando a concessão
+    muda — é ela que o frontend repassa ao Rust para ordenar concessões."""
+    engine = _generous_engine()
+    try:
+        await engine.start()
+        assert engine.visual_capture_budget_revision == 0
+        assert _visual_capture(engine.registry).budget_revision == 0
+        first = await engine.update_visual_capture(
+            "INITIALIZING", ram_mb=50.0, vram_mb=100.0, session_id="sess-r1"
+        )
+        assert first.budget_revision == 1
+        assert engine.visual_capture_budget_revision == 1
+        # ACTIVE com os mesmos valores e a mesma sessão: sem mudança, sem bump.
+        active = await engine.update_visual_capture(
+            "ACTIVE", ram_mb=50.0, vram_mb=100.0, session_id="sess-r1"
+        )
+        assert active.budget_revision == 1
+        assert engine.visual_capture_budget_revision == 1
+        # Pedido maior: a concessão muda → revisão avança.
+        bigger = await engine.update_visual_capture(
+            "ACTIVE", ram_mb=60.0, vram_mb=100.0, session_id="sess-r1"
+        )
+        assert bigger.budget_revision == 2
+        assert bigger.granted_ram_mb == 60.0
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.anyio
+async def test_budget_revision_stable_on_identical_re_report():
+    """Re-informe idêntico (mesma sessão, mesmos valores) mantém a revisão
+    — o frontend não reaplica o mesmo orçamento e o Rust não recebe
+    concessões "novas" sem conteúdo novo."""
+    engine = _generous_engine()
+    try:
+        await engine.start()
+        first = await engine.update_visual_capture(
+            "ACTIVE", ram_mb=50.0, vram_mb=100.0, session_id="sess-r2", session_generation=3
+        )
+        assert first.budget_revision == 1
+        for _ in range(3):
+            again = await engine.update_visual_capture(
+                "ACTIVE", ram_mb=50.0, vram_mb=100.0, session_id="sess-r2", session_generation=3
+            )
+            assert again.budget_revision == 1
+            assert again.granted_ram_mb == 50.0
+        assert engine.visual_capture_budget_revision == 1
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.anyio
+async def test_budget_revision_bumps_on_release_and_new_session():
+    """A liberação (ENDED → 0 MB) e uma sessão nova incrementam a revisão:
+    uma concessão antiga nunca parece corrente depois delas."""
+    engine = _generous_engine()
+    try:
+        await engine.start()
+        await engine.update_visual_capture(
+            "ACTIVE", ram_mb=50.0, vram_mb=100.0, session_id="sess-r3", session_generation=1
+        )
+        assert engine.visual_capture_budget_revision == 1
+        ended = await engine.update_visual_capture("ENDED", session_id="sess-r3")
+        assert ended.budget_revision == 2
+        assert ended.granted_ram_mb == 0.0
+        assert engine.visual_capture_budget_revision == 2
+        # Nova sessão, mesmo pedido: a sessão mudou → revisão avança.
+        new_session = await engine.update_visual_capture(
+            "INITIALIZING", ram_mb=50.0, vram_mb=100.0, session_id="sess-r4", session_generation=1
+        )
+        assert new_session.budget_revision == 3
+        assert new_session.granted_ram_mb == 50.0
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.anyio
+async def test_budget_revision_carried_in_consumer_entry_response():
+    """A resposta da entrada do consumidor carrega a identidade necessária
+    para o frontend repassar ao Rust: session id/generation e revisão."""
+    engine = _generous_engine()
+    try:
+        await engine.start()
+        updated = await engine.update_visual_capture(
+            "INITIALIZING",
+            ram_mb=50.0,
+            vram_mb=100.0,
+            session_id="sess-r5",
+            session_generation=7,
+        )
+        assert updated.state == "INITIALIZING"
+        assert updated.granted_ram_mb == 50.0
+        assert updated.granted_vram_mb == 100.0
+        assert updated.session_generation == 7
+        assert updated.budget_revision == 1
+        assert engine.visual_capture_session_id == "sess-r5"
+        assert engine.visual_capture_session_generation == 7
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.anyio
+async def test_endpoint_initializing_returns_grant_and_revision(
+    _singleton_inactive, auth_headers
+):
+    """O endpoint devolve a concessão negociada em INITIALIZING com a
+    revisão — é essa resposta que o frontend usa para admitir a captura."""
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client:
+        response = await client.post(
+            URL,
+            json={
+                "state": "INITIALIZING",
+                "ram_mb": 50.0,
+                "vram_mb": 100.0,
+                "session_id": "sess-http-r",
+                "session_generation": 2,
+            },
+            headers=auth_headers,
+        )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["state"] == "INITIALIZING"
+    assert body["operational"] is False
+    assert body["granted_ram_mb"] == 50.0
+    assert body["granted_vram_mb"] == 100.0
+    assert body["session_generation"] == 2
+    assert body["budget_revision"] == 1

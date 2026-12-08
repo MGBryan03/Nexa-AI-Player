@@ -323,6 +323,10 @@ export const ConsumerModuleEntrySchema = z.object({
   // medida) e geração da sessão de captura que originou o registro.
   vram_estimated: z.boolean().optional().default(false),
   session_generation: z.number().int().nullable().optional().default(null),
+  // Fase 08.4 (item 7.2) — revisão da concessão de orçamento, cunhada
+  // pelo Resource Management Engine (0 = nenhuma concessão cunhada ainda).
+  // O frontend a repassa ao Rust para ordenar concessões.
+  budget_revision: z.number().int().nonnegative().optional().default(0),
   supports_load_reduction: z.boolean(),
   supports_cancellation: z.boolean(),
 });
@@ -827,7 +831,7 @@ export function buildSanitizedDiagnosticsReport(params: {
 }): string {
   const report = {
     generatedAt: new Date().toISOString(),
-    appVersion: "0.8.3",
+    appVersion: "0.8.4",
     runtime: isTauriRuntime() ? "tauri-desktop" : "browser-preview",
     connection: {
       state: params.snapshot.state,

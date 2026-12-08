@@ -33,7 +33,12 @@ import { PerformanceChart } from "./performance-chart";
 
 const metrics = [
   { name: "FPS de captura", unit: "FPS", icon: ScanLine, detail: "capture" },
-  { name: "Latência de inferência", unit: "ms", icon: Timer, detail: "Aguardando modelo de visão" },
+  {
+    name: "Latência da análise (experimental)",
+    unit: "ms",
+    icon: Timer,
+    detail: "Experimental — estimativa, não medição de inferência",
+  },
   { name: "Uso de CPU / GPU", unit: "%", icon: Cpu, detail: "Telemetria indisponível" },
   { name: "Memória RAM", unit: "GB", icon: HardDrive, detail: "Referência do sistema: 8 GB" },
 ];
@@ -90,9 +95,9 @@ export function Dashboard() {
               <span className="status-dot text-muted-foreground mt-1" />
               {unit === "ms"
                 ? visionStatus?.state === "RUNNING"
-                  ? `Ativo · ${visionStatus.frames_analyzed} quadros (${visionStatus.inference_fps?.toFixed(1) ?? visionStatus.config_effective.target_fps} FPS)`
+                  ? `Ativo (experimental) · ${visionStatus.frames_analyzed} quadros (${visionStatus.inference_fps?.toFixed(1) ?? visionStatus.config_effective.target_fps} FPS, estimativa)`
                   : visionStatus
-                    ? `Motor pronto (${visionStatus.state})`
+                    ? `Motor experimental pronto (${visionStatus.state})`
                     : detail
                 : detail === "capture"
                   ? `Meta configurada: ${config.captureFps} FPS`
@@ -152,18 +157,18 @@ export function Dashboard() {
                 { name: "Backend local", icon: Server, label: "Desconectado", warning: true },
                 { name: "Captura de tela", icon: Monitor, label: "Indisponível", warning: false },
                 {
-                  name: "Motor de visão",
+                  name: "Motor de visão (experimental)",
                   icon: ScanLine,
                   label:
                     visionStatus?.state === "RUNNING"
-                      ? "Inferência ativa"
+                      ? "Análise experimental ativa"
                       : visionStatus?.state === "PAUSED"
                         ? "Pausado"
                         : visionStatus?.state === "SUSPENDED"
                           ? "Suspenso"
                           : visionStatus?.state === "ERROR"
                             ? "Erro"
-                            : "Pronto · Ocioso",
+                            : "Experimental · Ocioso",
                   warning: visionStatus?.state === "SUSPENDED" || visionStatus?.state === "ERROR",
                 },
                 { name: "Simulador", icon: Layers, label: "Não implementado", warning: false },

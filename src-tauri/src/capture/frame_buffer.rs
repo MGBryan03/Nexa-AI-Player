@@ -250,6 +250,29 @@ mod tests {
     }
 
     #[test]
+    fn effective_capacity_limits_small_frames_not_only_bytes() {
+        // Fase 08.4 (item 8): limitar só em bytes NÃO garante no máximo
+        // 2 quadros quando as imagens são menores que a resolução
+        // máxima — a CAPACIDADE (número de posições) também precisa
+        // cair. Buffer com teto de bytes folgado (1 MiB) e 3 posições:
+        // 3 quadros pequenos cabem em bytes, mas a redução da capacidade
+        // para 2 descarta o mais antigo.
+        let mut buffer = FrameBuffer::with_budget(3, 1024 * 1024).expect("buffer");
+        for seq in 1..=3 {
+            buffer.push(metadata(seq), vec![0u8; 16]);
+        }
+        assert_eq!(buffer.len(), 3);
+        buffer.resize(2).expect("resize");
+        assert_eq!(buffer.capacity(), 2);
+        assert_eq!(buffer.len(), 2);
+        assert_eq!(buffer.latest().expect("mais recente").metadata.sequence, 3);
+        // Quadros novos respeitam a capacidade reduzida.
+        buffer.push(metadata(4), vec![0u8; 16]);
+        assert_eq!(buffer.len(), 2);
+        assert_eq!(buffer.latest().expect("mais recente").metadata.sequence, 4);
+    }
+
+    #[test]
     fn byte_budget_prevents_allocation_above_budget() {
         // Fase 08.1 (item 12/17): teto de bytes além da contagem de slots.
         let mut buffer = FrameBuffer::with_budget(3, 32).expect("buffer");

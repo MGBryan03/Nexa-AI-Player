@@ -57,6 +57,179 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("useCaptureResourceSync (v0.8.4, item 8)", () => {
+  /**
+   * Estes testes rodam antes dos demais describes do arquivo (e cada hook
+   * é desmontado no fim) para que nenhuma instância montada por outro
+   * teste interfira nas contagens de chamadas IPC.
+   */
+  function setStaleResources() {
+    const now = Date.now();
+    useBackendStore.setState({
+      resourcesStatus: {
+        operational_state: "NORMAL",
+        thermal: { is_stale: false },
+      } as never,
+      resourceTelemetry: null,
+      resourceSessionId: "sess-1",
+      lastResourceTelemetryAt: now - 60000,
+      nowTick: now,
+      resourcesLoading: false,
+    });
+  }
+
+  it("falha ao reportar telemetria indisponível → novas tentativas e política conservadora NÃO confirmada", async () => {
+    vi.useFakeTimers();
+    const reportSpy = vi
+      .spyOn(captureService, "reportBackendUnavailable")
+      .mockRejectedValue(new Error("IPC falhou"));
+    const refreshSpy = vi.fn().mockResolvedValue(undefined);
+    let unmount!: () => void;
+    try {
+      useBackendStore.setState({
+        resourcesStatus: null,
+        resourceTelemetry: null,
+        resourceSessionId: null,
+        lastResourceTelemetryAt: null,
+        resourcesLoading: false,
+        resourcesError: null,
+        refreshResources: refreshSpy as never,
+      });
+      setBackendConnected();
+      ({ unmount } = renderHook(() => useCaptureResourceSync()));
+
+      // Inicial + 3 novas tentativas (250/500/1000 ms), todas com `true`.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reportSpy).toHaveBeenCalledTimes(1);
+      expect(reportSpy).toHaveBeenLastCalledWith(true);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(reportSpy).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(reportSpy).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(reportSpy).toHaveBeenCalledTimes(4);
+      // Sem mais tentativas depois do limite.
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(reportSpy).toHaveBeenCalledTimes(4);
+      // A falha deixou a política conservadora NÃO confirmada: um novo
+      // efeito (novo status, ainda defasado) tenta de novo — nunca presume.
+      setStaleResources();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reportSpy).toHaveBeenCalledTimes(5);
+      expect(reportSpy).toHaveBeenLastCalledWith(true);
+    } finally {
+      reportSpy.mockRestore();
+      unmount();
+    }
+  });
+
+  it("falha e depois sucesso ao reportar indisponibilidade → confirmado, sem novo informe", async () => {
+    vi.useFakeTimers();
+    const reportSpy = vi
+      .spyOn(captureService, "reportBackendUnavailable")
+      .mockRejectedValueOnce(new Error("IPC falhou"))
+      .mockResolvedValue(undefined);
+    const refreshSpy = vi.fn().mockResolvedValue(undefined);
+    let unmount!: () => void;
+    try {
+      useBackendStore.setState({
+        resourcesStatus: null,
+        resourceTelemetry: null,
+        resourceSessionId: null,
+        lastResourceTelemetryAt: null,
+        resourcesLoading: false,
+        resourcesError: null,
+        refreshResources: refreshSpy as never,
+      });
+      setBackendConnected();
+      ({ unmount } = renderHook(() => useCaptureResourceSync()));
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reportSpy).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(reportSpy).toHaveBeenCalledTimes(2);
+      expect(reportSpy).toHaveBeenLastCalledWith(true);
+      // Sucesso na 2ª tentativa: o informe passa a confirmado — um novo
+      // efeito com a mesma indisponibilidade NÃO dispara outro informe.
+      setStaleResources();
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(reportSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      reportSpy.mockRestore();
+      unmount();
+    }
+  });
+
+  it("falha ao reportar o retorno da telemetria → novas tentativas com `false`", async () => {
+    vi.useFakeTimers();
+    const reportSpy = vi
+      .spyOn(captureService, "reportBackendUnavailable")
+      .mockRejectedValue(new Error("IPC falhou"));
+    const applySpy = vi.fn().mockResolvedValue(true);
+    let unmount!: () => void;
+    try {
+      setFreshResourcesState("NORMAL");
+      useCaptureStore.setState({ applyResourceState: applySpy as never });
+      setBackendConnected();
+      ({ unmount } = renderHook(() => useCaptureResourceSync()));
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reportSpy).toHaveBeenCalledTimes(1);
+      expect(reportSpy).toHaveBeenCalledWith(false);
+      await vi.advanceTimersByTimeAsync(250);
+      await vi.advanceTimersByTimeAsync(500);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(reportSpy).toHaveBeenCalledTimes(4);
+      // Não confirmado: novo status fresco dispara novo ciclo.
+      setFreshResourcesState("NORMAL");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reportSpy).toHaveBeenCalledTimes(5);
+    } finally {
+      reportSpy.mockRestore();
+      unmount();
+    }
+  });
+
+  it("recuperação durante pausa manual → pausa preservada (nunca retoma sozinho)", async () => {
+    const reportSpy = vi
+      .spyOn(captureService, "reportBackendUnavailable")
+      .mockResolvedValue(undefined);
+    const applySpy = vi.fn().mockResolvedValue(true);
+    const resumeSpy = vi.spyOn(useCaptureStore.getState(), "resumeCapture");
+    let unmount!: () => void;
+    try {
+      setFreshResourcesState("NORMAL");
+      useCaptureStore.setState({
+        session: {
+          session_id: "cap-pause-1",
+          window_id: "w-100-111-0",
+          window_title: "App",
+          state: "PAUSED",
+          generation: 1,
+          started_at: "2026-12-08T00:00:00Z",
+          source_revision: 1,
+        },
+        captureState: "PAUSED",
+        applyResourceState: applySpy as never,
+      });
+      setBackendConnected();
+      ({ unmount } = renderHook(() => useCaptureResourceSync()));
+      await flushMacrotasks();
+      // A telemetria voltou: o estado operacional é aplicado (NORMAL),
+      // mas a pausa manual NUNCA é anulada pelo hook — nenhuma retomada.
+      expect(reportSpy).toHaveBeenCalledWith(false);
+      expect(applySpy).toHaveBeenCalledWith("NORMAL");
+      expect(resumeSpy).not.toHaveBeenCalled();
+      expect(useCaptureStore.getState().captureState).toBe("PAUSED");
+    } finally {
+      reportSpy.mockRestore();
+      resumeSpy.mockRestore();
+      unmount();
+    }
+  });
+});
+
 describe("useCaptureResourceSync (v0.8.2)", () => {
   it("carrega o status de recursos via HTTP quando conectado e sem status", async () => {
     const refreshSpy = vi.fn().mockResolvedValue(undefined);

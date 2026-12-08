@@ -83,6 +83,13 @@ class ResourceManagementEngine:
         # que a VRAM registrada é estimada, não medida.
         self._visual_capture_session_generation: int | None = None
         self._visual_capture_vram_estimated: bool = False
+        # Fase 08.4 (item 7.2): revisão da concessão de orçamento do
+        # ``visual_capture``, cunhada aqui e devolvida na entrada do
+        # consumidor (``budget_revision``). Começa em 0 (nenhuma concessão
+        # cunhada) e só é incrementada quando a concessão muda (valores
+        # concedidos ou sessão) — re-informes idênticos mantêm a revisão,
+        # para o frontend/Rust ordenarem concessões sem ruído.
+        self._visual_capture_budget_revision: int = 0
         # Fase 08.3 (item 7): indicadores da cadeia de telemetria.
         self._last_evaluation_at: str | None = None
         self._last_hardware_sample_sequence: int | None = None
@@ -391,6 +398,39 @@ class ResourceManagementEngine:
         """A VRAM registrada é estimativa (não medida) — Fase 08.3."""
         return self._visual_capture_vram_estimated
 
+    @property
+    def visual_capture_budget_revision(self) -> int:
+        """Revisão da concessão de orçamento do ``visual_capture`` (Fase 08.4, item 7.2)."""
+        return self._visual_capture_budget_revision
+
+    def _bump_visual_capture_budget_revision(
+        self,
+        granted_ram_mb: float,
+        granted_vram_mb: float,
+        session_id: str | None,
+        session_generation: int | None,
+    ) -> int:
+        """Devolve a revisão da concessão após uma atualização do registro.
+
+        A revisão só avança quando a concessão MUDA (valores concedidos ou
+        sessão beneficiada) — um re-informe idêntico mantém a revisão, para
+        o frontend não reaplicar o mesmo orçamento e o Rust não receber
+        concessões "novas" sem conteúdo novo. Comparação contra a entrada
+        corrente do registro e a sessão rastreada.
+        """
+        current = next(
+            c for c in self._registry.list_consumers() if c.module_id == "visual_capture"
+        )
+        changed = (
+            round(granted_ram_mb, 2) != round(current.granted_ram_mb, 2)
+            or round(granted_vram_mb, 2) != round(current.granted_vram_mb, 2)
+            or session_id != self._visual_capture_session_id
+            or session_generation != self._visual_capture_session_generation
+        )
+        if changed:
+            self._visual_capture_budget_revision += 1
+        return self._visual_capture_budget_revision
+
     def _cap_visual_capture_grant(
         self,
         requested_mb: float,
@@ -439,9 +479,20 @@ class ResourceManagementEngine:
         - ``SUSPENDED``: mantém o registro visível com operational=False,
           mas RETÉM a RAM/VRAM concedida (buffers e sessão seguem alocados
           enquanto a captura está pausada; a retomada não realoca).
-        - ``INITIALIZING``/``INACTIVE``/``ENDED``: operational=False e
-          0 MB concedidos (em ``INITIALIZING`` o pedido é registrado, sem
-          concessão, até a sessão ficar ativa).
+        - ``INITIALIZING``: operacional=False (a sessão ainda não está
+          capturando), mas CONCEDE a RAM/VRAM negociada, limitada ao
+          orçamento restante — a concessão negociada vale como condição de
+          admissão desde INITIALIZING até ACTIVE (Fase 08.4, item 7). Um
+          ``INITIALIZING`` com concessão zero NÃO é "sem concessão": é o
+          orçamento esgotado (limite real de 0 MB).
+        - ``INACTIVE``/``ENDED``: operational=False e 0 MB concedidos.
+
+        Fase 08.4 (item 7.2) — ordenação por revisão: cada mudança da
+        concessão (valores ou sessão) incrementa ``budget_revision``,
+        devolvido na entrada do consumidor para o frontend repassar ao
+        Rust (junto com ``session_id``/``session_generation``); re-informes
+        idênticos mantêm a revisão. O protocolo Python–Rust permanece
+        0.8.1 — nenhum envelope mudou.
 
         Fase 08.3 (item 10) — descarte de transição atrasada: uma
         transição de sessão anterior nunca modifica o estado de uma
@@ -502,6 +553,9 @@ class ResourceManagementEngine:
                     self._registry.total_allocated_vram_mb(),
                     last_budget.vram.nexa_additional_budget_mb if last_budget else None,
                 )
+                revision = self._bump_visual_capture_budget_revision(
+                    granted_ram, granted_vram, session_id, session_generation
+                )
                 self._visual_capture_session_id = session_id
                 if session_generation is not None:
                     self._visual_capture_session_generation = session_generation
@@ -517,9 +571,16 @@ class ResourceManagementEngine:
                     granted_vram_mb=granted_vram,
                     vram_estimated=vram_estimated,
                     session_generation=session_generation,
+                    budget_revision=revision,
                 )
             if parsed_state is VisualCaptureState.SUSPENDED:
                 # RAM/VRAM retidas: a sessão pausada segue alocada.
+                revision = self._bump_visual_capture_budget_revision(
+                    current.granted_ram_mb,
+                    current.granted_vram_mb,
+                    session_id,
+                    session_generation,
+                )
                 self._visual_capture_session_id = session_id
                 if session_generation is not None:
                     self._visual_capture_session_generation = session_generation
@@ -535,8 +596,30 @@ class ResourceManagementEngine:
                     granted_vram_mb=current.granted_vram_mb,
                     vram_estimated=vram_estimated,
                     session_generation=session_generation,
+                    budget_revision=revision,
                 )
             if parsed_state is VisualCaptureState.INITIALIZING:
+                # Fase 08.4 (item 7): a concessão negociada é a condição de
+                # admissão — INITIALIZING CONCEDE (limitado ao orçamento
+                # restante), com operational=False; só vira ACTIVE quando a
+                # sessão começa a capturar. O pedido é registrado e a
+                # concessão é reservada desde já.
+                last_budget = self._last_budget
+                granted_ram = self._cap_visual_capture_grant(
+                    ram_mb,
+                    current.granted_ram_mb,
+                    self._registry.total_allocated_ram_mb(),
+                    last_budget.ram.nexa_additional_budget_mb if last_budget else None,
+                )
+                granted_vram = self._cap_visual_capture_grant(
+                    vram_mb,
+                    current.granted_vram_mb,
+                    self._registry.total_allocated_vram_mb(),
+                    last_budget.vram.nexa_additional_budget_mb if last_budget else None,
+                )
+                revision = self._bump_visual_capture_budget_revision(
+                    granted_ram, granted_vram, session_id, session_generation
+                )
                 self._visual_capture_session_id = session_id
                 if session_generation is not None:
                     self._visual_capture_session_generation = session_generation
@@ -547,13 +630,15 @@ class ResourceManagementEngine:
                     operational=False,
                     state="INITIALIZING",
                     requested_ram_mb=round(max(0.0, ram_mb), 2),
-                    granted_ram_mb=0.0,
+                    granted_ram_mb=granted_ram,
                     requested_vram_mb=round(max(0.0, vram_mb), 2),
-                    granted_vram_mb=0.0,
+                    granted_vram_mb=granted_vram,
                     vram_estimated=vram_estimated,
                     session_generation=session_generation,
+                    budget_revision=revision,
                 )
             # INACTIVE e ENDED: sem sessão ativa, sem concessão.
+            revision = self._bump_visual_capture_budget_revision(0.0, 0.0, None, None)
             self._visual_capture_session_id = None
             self._visual_capture_session_generation = None
             self._visual_capture_vram_estimated = False
@@ -568,6 +653,7 @@ class ResourceManagementEngine:
                 granted_vram_mb=0.0,
                 vram_estimated=False,
                 session_generation=None,
+                budget_revision=revision,
             )
 
     def _build_status_unlocked(self) -> ResourceStatusResponse:

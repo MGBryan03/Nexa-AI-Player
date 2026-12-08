@@ -17,7 +17,6 @@ import { Input } from "@/components/ui/input";
 import { CapturePreview } from "@/components/capture/CapturePreview";
 import { Notice, PageHeading, Panel, Status } from "@/components/nexa/shared";
 import { Field } from "@/components/nexa/form-fields";
-import { useAppStore } from "@/stores/app-store";
 import { useCaptureStore } from "@/stores/useCaptureStore";
 import { useVisionStore } from "@/stores/useVisionStore";
 import type { VisionConfig, VisionEngineMode, VisionState } from "@/types/vision";
@@ -33,23 +32,31 @@ const DEFAULT_CONFIG: VisionConfig = {
   model_label: null,
 };
 
-function stateLabel(state: VisionState): { text: string; tone: "ok" | "warn" | "bad" | "neutral" } {
+function stateLabel(state: VisionState): {
+  text: string;
+  tone: "success" | "warning" | "destructive" | "neutral";
+} {
   switch (state) {
     case "RUNNING":
-      return { text: "Inferencia ativa", tone: "ok" };
+      return { text: "Análise experimental ativa", tone: "success" };
     case "PAUSED":
-      return { text: "Pausada", tone: "warn" };
+      return { text: "Pausada", tone: "warning" };
     case "SUSPENDED":
-      return { text: "Suspensa por recursos", tone: "warn" };
+      return { text: "Suspensa por recursos", tone: "warning" };
     case "ERROR":
-      return { text: "Erro no pipeline", tone: "bad" };
+      return { text: "Erro no pipeline", tone: "destructive" };
     default:
       return { text: "Ociosa", tone: "neutral" };
   }
 }
 
 export function VisionPage() {
-  const models = useAppStore((s) => s.models);
+  // Fase 08.4: não existe registro de modelos no app — nenhum store expõe
+  // `models`. A lista nasce vazia e o seletor cai no campo de ID local
+  // (que já existe abaixo). Não inventar um registro aqui: o modo
+  // LOCAL_MODEL_PIPELINE reutiliza o analisador espacial e o rótulo é
+  // apenas um identificador, sem modelo treinado executado.
+  const models: Array<{ id: string; name: string; version: string; format: string }> = [];
   const captureState = useCaptureStore((s) => s.captureState);
   const status = useVisionStore((s) => s.status);
   const latestFrame = useVisionStore((s) => s.latestFrame);
@@ -127,8 +134,8 @@ export function VisionPage() {
   return (
     <>
       <PageHeading
-        title="Visao computacional"
-        description="Analise espacial em tempo real e pipeline de inferencia sobre os quadros capturados."
+        title="Visao computacional (experimental)"
+        description="Analise espacial experimental em tempo real sobre os quadros capturados. Modulo desabilitado por padrao — inicia somente por acao explicita do usuario."
       >
         <div className="inline-tools">
           <Status tone={badge.tone}>{badge.text}</Status>
@@ -156,6 +163,12 @@ export function VisionPage() {
       </PageHeading>
 
       {error ? <Notice>{error}</Notice> : null}
+
+      <Notice>
+        Modulo experimental e isolado (Fase 08.4): o analisador espacial nao executa modelo treinado
+        e as metricas de inferencia exibidas sao estimativas do analisador, nao medicoes reais. O
+        processamento nasce desabilitado e so inicia com o botao &ldquo;Iniciar visao&rdquo;.
+      </Notice>
 
       {!isCapturing ? (
         <Notice>
@@ -201,7 +214,10 @@ export function VisionPage() {
             <CapturePreview />
             {showBoxes ? (
               <div className="pointer-events-none absolute inset-0">
-                {(draft.roi.x > 0 || draft.roi.y > 0 || draft.roi.width < 1 || draft.roi.height < 1) ? (
+                {draft.roi.x > 0 ||
+                draft.roi.y > 0 ||
+                draft.roi.width < 1 ||
+                draft.roi.height < 1 ? (
                   <div
                     style={{
                       left: `${draft.roi.x * 100}%`,
@@ -236,7 +252,7 @@ export function VisionPage() {
             <thead>
               <tr>
                 <th>Classe / Regiao</th>
-                <th>Confianca</th>
+                <th>Pontuacao espacial</th>
                 <th>Movimento</th>
                 <th>Coordenadas (norm.)</th>
               </tr>
@@ -257,7 +273,8 @@ export function VisionPage() {
                     <td className="mono">{(box.confidence * 100).toFixed(1)}%</td>
                     <td className="mono">{(box.motion_score * 100).toFixed(0)}%</td>
                     <td className="mono">
-                      x:{box.x.toFixed(2)} y:{box.y.toFixed(2)} ({box.width.toFixed(2)}x{box.height.toFixed(2)})
+                      x:{box.x.toFixed(2)} y:{box.y.toFixed(2)} ({box.width.toFixed(2)}x
+                      {box.height.toFixed(2)})
                     </td>
                   </tr>
                 ))
@@ -266,7 +283,7 @@ export function VisionPage() {
           </table>
         </Panel>
         <div className="space-y-4">
-          <Panel title="Parametros de inferencia" icon={Settings2}>
+          <Panel title="Parametros da analise experimental" icon={Settings2}>
             <div className="panel-body space-y-4">
               <Field id="vision-mode" label="Motor de visao">
                 <select
@@ -276,7 +293,10 @@ export function VisionPage() {
                   onChange={(e) => handleModeChange(e.target.value as VisionEngineMode)}
                 >
                   <option value="NATIVE_SPATIAL_ANALYZER">Analisador Espacial Nativo (CPU)</option>
-                  <option value="LOCAL_MODEL_PIPELINE">Pipeline de Modelo Local (ONNX / PyTorch)</option>
+                  <option value="LOCAL_MODEL_PIPELINE">
+                    Pipeline de modelo local (experimental — analisador espacial, sem modelo
+                    treinado)
+                  </option>
                 </select>
               </Field>
 
@@ -286,8 +306,8 @@ export function VisionPage() {
                   label="Modelo registrado"
                   hint={
                     models.length === 0
-                      ? "Nenhum modelo cadastrado. Cadastre em Modelos ou informe um ID local."
-                      : "Selecione um modelo local validado no registro."
+                      ? "Nenhum modelo cadastrado. Cadastre em Modelos ou informe um ID local. Nenhum modelo treinado e executado: o modo reutiliza o analisador espacial e o rotulo e apenas um identificador."
+                      : "Selecione um modelo local validado no registro. Nenhum modelo treinado e executado: o modo reutiliza o analisador espacial e o rotulo e apenas um identificador."
                   }
                 >
                   {models.length > 0 ? (
@@ -340,7 +360,7 @@ export function VisionPage() {
                   />
                 </Field>
 
-                <Field id="vision-threshold" label="Confianca minima">
+                <Field id="vision-threshold" label="Pontuacao minima (espacial)">
                   <Input
                     id="vision-threshold"
                     type="number"
@@ -399,7 +419,12 @@ export function VisionPage() {
                     step={0.05}
                     value={draft.roi.x}
                     onChange={(e) =>
-                      patchDraft({ roi: { ...draft.roi, x: Math.max(0, Math.min(0.95, Number(e.target.value) || 0)) } })
+                      patchDraft({
+                        roi: {
+                          ...draft.roi,
+                          x: Math.max(0, Math.min(0.95, Number(e.target.value) || 0)),
+                        },
+                      })
                     }
                   />
                   <Input
@@ -410,7 +435,12 @@ export function VisionPage() {
                     step={0.05}
                     value={draft.roi.y}
                     onChange={(e) =>
-                      patchDraft({ roi: { ...draft.roi, y: Math.max(0, Math.min(0.95, Number(e.target.value) || 0)) } })
+                      patchDraft({
+                        roi: {
+                          ...draft.roi,
+                          y: Math.max(0, Math.min(0.95, Number(e.target.value) || 0)),
+                        },
+                      })
                     }
                   />
                   <Input
@@ -422,7 +452,10 @@ export function VisionPage() {
                     value={draft.roi.width}
                     onChange={(e) =>
                       patchDraft({
-                        roi: { ...draft.roi, width: Math.max(0.05, Math.min(1, Number(e.target.value) || 0.05)) },
+                        roi: {
+                          ...draft.roi,
+                          width: Math.max(0.05, Math.min(1, Number(e.target.value) || 0.05)),
+                        },
                       })
                     }
                   />
@@ -435,7 +468,10 @@ export function VisionPage() {
                     value={draft.roi.height}
                     onChange={(e) =>
                       patchDraft({
-                        roi: { ...draft.roi, height: Math.max(0.05, Math.min(1, Number(e.target.value) || 0.05)) },
+                        roi: {
+                          ...draft.roi,
+                          height: Math.max(0.05, Math.min(1, Number(e.target.value) || 0.05)),
+                        },
                       })
                     }
                   />
@@ -456,14 +492,16 @@ export function VisionPage() {
           <Panel title="Telemetria e metricas da cena" icon={Activity}>
             <div className="panel-body space-y-2">
               <div className="detail-row">
-                <span>Latencia media / ultima</span>
+                <span>Latencia media / ultima (estimativa)</span>
                 <strong className="mono">
-                  {status?.average_latency_ms != null ? `${status.average_latency_ms.toFixed(2)} ms` : "— ms"}
+                  {status?.average_latency_ms != null
+                    ? `${status.average_latency_ms.toFixed(2)} ms`
+                    : "— ms"}
                   {latestFrame ? ` (${latestFrame.latency_ms.toFixed(2)} ms)` : ""}
                 </strong>
               </div>
               <div className="detail-row">
-                <span>FPS efetivo / alvo</span>
+                <span>FPS efetivo / alvo (estimativa)</span>
                 <strong className="mono">
                   {status?.inference_fps != null ? `${status.inference_fps.toFixed(1)}` : "—"} /{" "}
                   {status?.config_effective.target_fps ?? draft.target_fps} FPS
@@ -501,6 +539,10 @@ export function VisionPage() {
                 <span>Estado de recursos</span>
                 <strong className="mono">{status?.resource_state ?? "NORMAL"}</strong>
               </div>
+              <p className="text-xs text-muted-foreground">
+                Estimativas do analisador espacial experimental — nao sao medicoes de inferencia de
+                um modelo treinado.
+              </p>
             </div>
           </Panel>
         </div>

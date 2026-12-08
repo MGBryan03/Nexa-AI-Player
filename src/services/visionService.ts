@@ -62,6 +62,11 @@ export const visionService = {
     return invokeVisionCommand("vision_get_status", {}, VisionStatusSchema);
   },
 
+  /**
+   * Único caminho de ativação do processamento visual (Fase 08.4,
+   * item 10): ação explícita do usuário. Os demais comandos nunca
+   * ativam o Vision Manager — só operam sobre um manager já ativado.
+   */
   start(config?: VisionConfig | null): Promise<VisionStatus> {
     return invokeVisionCommand("vision_start", { config: config ?? null }, VisionStatusSchema);
   },

@@ -66,7 +66,7 @@ function buildPreviewResponse(
 }
 
 const statusPayload = {
-  contract_version: "0.8.3",
+  contract_version: "0.8.4",
   state: "CAPTURING",
   session: {
     session_id: "cap-1",
@@ -291,5 +291,123 @@ describe("captureService — IPC tipado da Fase 08", () => {
     await expect(subscribeCaptureEvents(() => {})).rejects.toThrow(/falha no segundo evento/);
     expect(listen).toHaveBeenCalledTimes(2);
     expect(firstUnlisten).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("captureService — Fase 08.4 (itens 7, 7.2, 13)", () => {
+  it("estimateSessionCost invoca capture_estimate_session_cost com chaves snake_case", async () => {
+    native();
+    invoke.mockResolvedValueOnce({ ram_bytes: 6_000_000, vram_bytes: 30_000_000 });
+    const estimate = await captureService.estimateSessionCost(1920, 1080, 640, 640, 3);
+    expect(estimate).toEqual({ ram_bytes: 6_000_000, vram_bytes: 30_000_000 });
+    expect(invoke).toHaveBeenCalledWith("capture_estimate_session_cost", {
+      width: 1920,
+      height: 1080,
+      max_width: 640,
+      max_height: 640,
+      max_buffers: 3,
+    });
+  });
+
+  it("estimateSessionCost rejeita resposta fora do contrato e argumentos inválidos antes do IPC", async () => {
+    native();
+    invoke.mockResolvedValueOnce({ ram_bytes: 6_000_000 });
+    await expect(captureService.estimateSessionCost(1920, 1080, 640, 640, 3)).rejects.toThrow(
+      /Resposta inválida/,
+    );
+    invoke.mockClear();
+    await expect(captureService.estimateSessionCost(-1, 1080, 640, 640, 3)).rejects.toThrow(
+      /width/,
+    );
+    await expect(captureService.estimateSessionCost(1920, 1080, 640, 640, 0.5)).rejects.toThrow(
+      /max_buffers/,
+    );
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("setResourceBudget envia a identidade da concessão com chaves snake_case exatas", async () => {
+    native();
+    invoke.mockResolvedValueOnce(statusPayload);
+    await captureService.setResourceBudget(50 * 1024 * 1024, 8 * 1024 * 1024, {
+      session_id: "cap-1",
+      session_generation: 2,
+      budget_revision: 7,
+      backend_session_id: "backend-inst-1",
+    });
+    expect(invoke).toHaveBeenCalledWith("capture_set_resource_budget", {
+      ram_bytes: 52428800,
+      vram_bytes: 8388608,
+      session_id: "cap-1",
+      session_generation: 2,
+      budget_revision: 7,
+      backend_session_id: "backend-inst-1",
+    });
+
+    // Identidade parcial: só as chaves definidas são enviadas (a concessão
+    // pré-sessão não tem sessão; sem revisão cunhada, sem backend).
+    invoke.mockResolvedValueOnce(statusPayload);
+    await captureService.setResourceBudget(50 * 1024 * 1024, 8 * 1024 * 1024, {
+      budget_revision: 3,
+    });
+    expect(invoke).toHaveBeenCalledWith("capture_set_resource_budget", {
+      ram_bytes: 52428800,
+      vram_bytes: 8388608,
+      budget_revision: 3,
+    });
+
+    // Identidade inválida: rejeitada antes do IPC.
+    invoke.mockClear();
+    await expect(captureService.setResourceBudget(1, 1, { budget_revision: -1 })).rejects.toThrow(
+      /identidade da concessão inválida/,
+    );
+    await expect(captureService.setResourceBudget(1, 1, { session_id: "  " })).rejects.toThrow(
+      /identidade da concessão inválida/,
+    );
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("notePreviewPresented rejeita confirmação parcial antes do IPC (item 13)", async () => {
+    native();
+    // Falta session_id.
+    await expect(
+      captureService.notePreviewPresented({
+        sequence: 7,
+        session_generation: 1,
+        config_generation: 2,
+      } as never),
+    ).rejects.toThrow(/confirmação parcial/);
+    // Falta config_generation.
+    await expect(
+      captureService.notePreviewPresented({
+        sequence: 7,
+        session_id: "cap-1",
+        session_generation: 1,
+      } as never),
+    ).rejects.toThrow(/confirmação parcial/);
+    // Sequência inválida.
+    await expect(
+      captureService.notePreviewPresented({
+        sequence: -1,
+        session_id: "cap-1",
+        session_generation: 1,
+        config_generation: 2,
+      }),
+    ).rejects.toThrow(/confirmação parcial/);
+    expect(invoke).not.toHaveBeenCalled();
+
+    // Confirmação completa: IPC com os quatro campos.
+    invoke.mockResolvedValueOnce(null);
+    await captureService.notePreviewPresented({
+      sequence: 7,
+      session_id: "cap-1",
+      session_generation: 1,
+      config_generation: 2,
+    });
+    expect(invoke).toHaveBeenCalledWith("capture_note_preview_presented", {
+      sequence: 7,
+      session_id: "cap-1",
+      session_generation: 1,
+      config_generation: 2,
+    });
   });
 });

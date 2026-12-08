@@ -323,6 +323,12 @@ class ConsumerModuleEntry(BaseModel):
     # medida) e geração da sessão de captura que originou o registro.
     vram_estimated: bool = False
     session_generation: int | None = None
+    # Fase 08.4 (item 7.2): revisão da concessão de orçamento, cunhada
+    # pelo Resource Management Engine e incrementada a cada mudança da
+    # concessão (0 = nenhuma concessão cunhada ainda). O frontend a
+    # repassa ao Rust (`capture_set_resource_budget`) para ordenar
+    # concessões; o protocolo Python–Rust permanece 0.8.1.
+    budget_revision: int = Field(default=0, ge=0)
     supports_load_reduction: bool = True
     supports_cancellation: bool = True
 
