@@ -41,6 +41,7 @@ export function CapturePage() {
   const available = useCaptureStore((s) => s.available);
   const captureState = useCaptureStore((s) => s.captureState);
   const session = useCaptureStore((s) => s.session);
+  const captureError = useCaptureStore((s) => s.error);
   const [tab, setTab] = useState<CaptureTab>("native");
   const [recording, setRecording] = useState<{ url: string; name: string } | null>(null);
   const input = useRef<HTMLInputElement>(null);
@@ -66,6 +67,10 @@ export function CapturePage() {
               : "Captura nativa indisponível"}
         </Status>
       </PageHeading>
+
+      {captureError && (
+        <Notice variant="error">{captureError}</Notice>
+      )}
 
       {!isDesktop && (
         <Notice>

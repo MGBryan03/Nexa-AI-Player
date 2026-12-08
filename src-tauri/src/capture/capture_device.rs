@@ -54,9 +54,10 @@ pub use windows_impl::create_d3d11_device;
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use super::{CaptureError, CaptureResult};
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        D3D11_SDK_VERSION, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0,
+        D3D11_SDK_VERSION,
     };
 
     /// Cria o dispositivo D3D11 com suporte a BGRA (exigido pelo WGC).

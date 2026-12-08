@@ -64,7 +64,15 @@ export const WindowsPage: React.FC = () => {
       await selectWindow(windowId);
       setActiveTab("selected");
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Erro ao selecionar janela.");
+      const msg =
+        typeof err === "string"
+          ? err
+          : err instanceof Error
+            ? err.message
+          : typeof err === "object" && err !== null && "message" in err && typeof (err as { message?: unknown }).message === "string"
+            ? (err as { message: string }).message
+            : "Erro ao selecionar janela.";
+      setActionError(msg);
     }
   };
 
@@ -73,7 +81,15 @@ export const WindowsPage: React.FC = () => {
     try {
       await deselectWindow();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Erro ao desselecionar janela.");
+      const msg =
+        typeof err === "string"
+          ? err
+          : err instanceof Error
+            ? err.message
+          : typeof err === "object" && err !== null && "message" in err && typeof (err as { message?: unknown }).message === "string"
+            ? (err as { message: string }).message
+            : "Erro ao desselecionar janela.";
+      setActionError(msg);
     }
   };
 

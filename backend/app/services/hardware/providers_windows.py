@@ -270,17 +270,20 @@ def probe_power_and_battery() -> PowerBatteryMetrics:
     power_plan: str | None = None
     if os.name == "nt" and winreg is not None:
         try:
-            completed = subprocess.run(
-                ["powercfg", "/getactivescheme"],
-                capture_output=True,
-                text=True,
-                timeout=1.5,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if completed.returncode == 0 and completed.stdout:
-                match = re.search(r"\(([^)]+)\)", completed.stdout)
-                if match:
-                    power_plan = match.group(1).strip()
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes",
+            ) as schemes_key:
+                active_guid, _ = winreg.QueryValueEx(schemes_key, "ActivePowerScheme")
+                if isinstance(active_guid, str) and active_guid.strip():
+                    guid = active_guid.strip()
+                    known_plans = {
+                        "381b4222-f694-41f0-9685-ff5bb260df2e": "Equilibrado",
+                        "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c": "Alto desempenho",
+                        "a1841308-3541-4fab-bc81-f71556f20b4a": "Economia de energia",
+                        "e9a42b02-d5df-448d-aa00-03f14749eb61": "Desempenho m?ximo",
+                    }
+                    power_plan = known_plans.get(guid.lower(), guid)
         except Exception:
             pass
 

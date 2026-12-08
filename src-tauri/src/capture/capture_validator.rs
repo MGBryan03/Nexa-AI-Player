@@ -11,7 +11,8 @@
 //! encerra a sessão — nunca a reassocia.
 
 use super::capture_errors::{CaptureError, CaptureResult};
-use crate::windows::{WindowManager, WindowTrackingState};
+use crate::windows::window_types::WindowTrackingState;
+use crate::windows::WindowManager;
 
 /// Origem autorizada e validada para captura.
 #[derive(Debug, Clone)]

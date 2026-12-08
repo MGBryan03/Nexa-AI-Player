@@ -106,7 +106,7 @@ export const windowService = {
 
   selectWindow: async (windowId: string): Promise<SelectedWindowInfo> => {
     assertWindowId(windowId);
-    return invokeWindowCommand("window_select", { window_id: windowId }, SelectedWindowInfoSchema);
+    return invokeWindowCommand("window_select", { windowId }, SelectedWindowInfoSchema);
   },
 
   deselectWindow: (): Promise<void> =>
@@ -127,7 +127,7 @@ export const windowService = {
       "window_refresh",
       {
         profile: options?.profile ?? null,
-        suspend_optional_discovery: options?.suspend_optional_discovery ?? null,
+        suspendOptionalDiscovery: options?.suspend_optional_discovery ?? null,
       },
       WindowListResponseSchema,
     ),
@@ -136,7 +136,7 @@ export const windowService = {
     assertWindowId(windowId);
     return invokeWindowCommand(
       "window_get_geometry",
-      { window_id: windowId },
+      { windowId },
       WindowGeometryResponseSchema,
     );
   },

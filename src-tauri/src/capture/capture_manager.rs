@@ -22,7 +22,7 @@
 //! - Nenhum quadro trafega por eventos JSON; a prévia é binária, limitada
 //!   e sob demanda (item 19).
 
-use super::capture_engine::{CaptureProvider, CaptureSessionHandle, CaptureSessionRequest, RawCaptureFrame, UnsupportedCaptureProvider};
+use super::capture_engine::{CaptureProvider, CaptureSessionHandle, CaptureSessionRequest, RawCaptureFrame};
 use super::capture_errors::{CaptureError, CaptureResult};
 use super::capture_session::CaptureSession;
 use super::capture_statistics::CaptureStatisticsEngine;
@@ -136,7 +136,9 @@ fn validate_frame(raw: &RawCaptureFrame, expected_width: u32, expected_height: u
     if raw.width == 0 || raw.height == 0 {
         return Err(CaptureError::invalid_frame("quadro com dimensão zero."));
     }
-    if raw.width != expected_width || raw.height != expected_height {
+    // No Windows, GetWindowRect inclui bordas/sombras invis?veis do DWM (~8-16px),
+    // enquanto o WGC ContentSize() entrega a superf?cie vis?vel real.
+    if raw.width.abs_diff(expected_width) > 48 || raw.height.abs_diff(expected_height) > 48 {
         return Err(CaptureError::invalid_frame(format!(
             "dimensões {}x{} incompatíveis com a configuração atual {}x{} (quadro de geração anterior).",
             raw.width, raw.height, expected_width, expected_height
@@ -167,15 +169,42 @@ fn downscale_to_limit(raw: &RawCaptureFrame, max_width: u32, max_height: u32) ->
     if (out_w, out_h) == (raw.width, raw.height) {
         return (out_w, out_h, raw.row_pitch, raw.bytes.clone());
     }
-    let mut out = vec![0u8; (out_w * out_h * 4) as usize];
-    for y in 0..out_h as usize {
-        let src_y = (y * raw.height as usize) / out_h as usize;
-        for x in 0..out_w as usize {
-            let src_x = (x * raw.width as usize) / out_w as usize;
-            let src = src_y * raw.row_pitch as usize + src_x * 4;
-            let dst = (y * out_w as usize + x) * 4;
-            if src + 3 < raw.bytes.len() {
-                out[dst..dst + 4].copy_from_slice(&raw.bytes[src..src + 4]);
+    let src_w = raw.width as usize;
+    let src_h = raw.height as usize;
+    let dst_w = out_w as usize;
+    let dst_h = out_h as usize;
+    let pitch = raw.row_pitch as usize;
+    let mut out = vec![0u8; dst_w * dst_h * 4];
+    for y in 0..dst_h {
+        let y0 = (y * src_h) / dst_h;
+        let y1 = (((y + 1) * src_h) / dst_h).max(y0 + 1).min(src_h);
+        for x in 0..dst_w {
+            let x0 = (x * src_w) / dst_w;
+            let x1 = (((x + 1) * src_w) / dst_w).max(x0 + 1).min(src_w);
+            let mut b_sum: u32 = 0;
+            let mut g_sum: u32 = 0;
+            let mut r_sum: u32 = 0;
+            let mut a_sum: u32 = 0;
+            let mut count: u32 = 0;
+            for sy in y0..y1 {
+                let row_off = sy * pitch;
+                for sx in x0..x1 {
+                    let idx = row_off + sx * 4;
+                    if idx + 3 < raw.bytes.len() {
+                        b_sum += raw.bytes[idx] as u32;
+                        g_sum += raw.bytes[idx + 1] as u32;
+                        r_sum += raw.bytes[idx + 2] as u32;
+                        a_sum += raw.bytes[idx + 3] as u32;
+                        count += 1;
+                    }
+                }
+            }
+            let dst = (y * dst_w + x) * 4;
+            if count > 0 {
+                out[dst] = (b_sum / count) as u8;
+                out[dst + 1] = (g_sum / count) as u8;
+                out[dst + 2] = (r_sum / count) as u8;
+                out[dst + 3] = (a_sum / count) as u8;
             }
         }
     }
@@ -286,6 +315,39 @@ impl CaptureManager {
     /// Encerra uma sessão ativa já retirada de `inner.active` (item 25:
     /// nenhuma sessão abandonada): para o provedor, limpa buffers e
     /// transporte, registra o fim e coleta os eventos de encerramento.
+    fn apply_active_transition(
+        &self,
+        inner: &mut CaptureInner,
+        to: CaptureState,
+        reason: &str,
+        events: &mut Vec<CaptureEventPayload>,
+    ) {
+        let revision = self.bump_revision();
+        let Some(active) = inner.active.as_mut() else {
+            return;
+        };
+        match active.session.transition(to, reason, revision) {
+            Ok(Some(transition)) => {
+                inner.transitions.push_back(transition.clone());
+                while inner.transitions.len() > MAX_EVENT_HISTORY {
+                    inner.transitions.pop_front();
+                }
+                events.push(CaptureEventPayload {
+                    event: CaptureEventKind::StateChanged,
+                    revision,
+                    session_id: Some(active.session.session_id.clone()),
+                    state: Some(to),
+                    statistics: None,
+                    config: None,
+                    reason: Some(reason.to_string()),
+                    at: transition.at,
+                });
+            }
+            Ok(None) => {}
+            Err(err) => self.record_error(inner, err.to_string()),
+        }
+    }
+
     fn finish_session(
         &self,
         inner: &mut CaptureInner,
@@ -334,7 +396,7 @@ impl CaptureManager {
     fn finish_session_with_error(
         &self,
         inner: &mut CaptureInner,
-        mut active: ActiveSession,
+        active: ActiveSession,
         reason: &str,
         source_lost: bool,
         events: &mut Vec<CaptureEventPayload>,
@@ -483,9 +545,10 @@ impl CaptureManager {
             )));
         }
         active.session.manual_paused = true;
-        let mut events = Vec::new();
-        self.apply_transition(&mut inner, &mut active.session, CaptureState::Paused, "pausa manual.", &mut events);
         let info = session_info(&active.session);
+        let mut events = Vec::new();
+        self.apply_active_transition(&mut inner, CaptureState::Paused, "pausa manual.", &mut events);
+        let info = inner.active.as_ref().map(|a| session_info(&a.session)).unwrap_or(info);
         drop(inner);
         self.emit_all(events);
         Ok(info)
@@ -730,9 +793,8 @@ impl CaptureManager {
                     ) =>
                 {
                     active.session.auto_suspended = true;
-                    self.apply_transition(
+                    self.apply_active_transition(
                         &mut inner,
-                        &mut active.session,
                         CaptureState::Suspended,
                         "pressão crítica de recursos.",
                         &mut events,
@@ -752,8 +814,10 @@ impl CaptureManager {
             // Recalcula a configuração efetiva com a nova pressão.
             let requested = inner.config_requested.clone();
             let effective = effective_config(&requested, state);
-            active.session.config_effective = effective;
-            active.scheduler.set_target_fps(active.session.config_effective.target_fps);
+            if let Some(active) = inner.active.as_mut() {
+                active.session.config_effective = effective;
+                active.scheduler.set_target_fps(active.session.config_effective.target_fps);
+            }
         }
         let needs_resume_check = matches!(state, ResourcePressure::Recovering)
             && inner
@@ -772,9 +836,8 @@ impl CaptureManager {
                     if let Some(active) = inner.active.as_mut() {
                         if active.session.state == CaptureState::Suspended && !active.session.manual_paused {
                             let mut events = Vec::new();
-                            self.apply_transition(
+                            self.apply_active_transition(
                                 &mut inner,
-                                &mut active.session,
                                 CaptureState::Capturing,
                                 "retomada gradual após recuperação de recursos.",
                                 &mut events,
@@ -1268,8 +1331,10 @@ mod tests {
         let _ = wm;
         mgr.start(&id, None, true).expect("start");
         mgr.tick();
+        std::thread::sleep(std::time::Duration::from_millis(45));
         mgr.tick();
         assert_eq!(mgr.get_statistics().invalid_frames, 2);
+        std::thread::sleep(std::time::Duration::from_millis(45));
         mgr.tick();
         assert_eq!(mgr.get_statistics().invalid_frames, 2);
         assert_eq!(mgr.get_statistics().buffer_usage, 1);

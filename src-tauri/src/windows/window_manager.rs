@@ -958,7 +958,7 @@ impl WindowManager {
         // o resultado: os caminhos de invalidação usam `return` normal do
         // closure (o `mark_selected_lost` detém a mesma proteção e só pode
         // rodar depois que ela é liberada — ver o `match outcome` abaixo).
-        let outcome = (move || -> Outcome {
+        let outcome = (|| -> Outcome {
             let _selection_guard = match self.selection_guard.lock() {
                 Ok(g) => g,
                 Err(_) => return Outcome::Done,
@@ -1040,7 +1040,7 @@ impl WindowManager {
                                 (w.monitor_id.clone(), w.dpi, w.title.clone())
                             });
                             let changed =
-                                registry.update_one(fresh.clone()).unwrap_or(None) == Some(true);
+                                registry.update_one(fresh.clone()).unwrap_or(false);
                             if changed {
                                 self.bump_revision();
                             }
@@ -1745,7 +1745,7 @@ mod tests {
         // dados recentes são preservados e a revisão aumenta uma só vez.
         let provider = Arc::new(MockWindowProvider::new(vec![]));
         provider.set_enumerate_script(vec![
-            (vec![RawWindow::test_window(100, 111, "Antiga")], Duration::from_millis(200)),
+            (vec![RawWindow::test_window(100, 111, "Antiga")], Duration::from_millis(800)),
             (vec![RawWindow::test_window(200, 222, "Nova")], Duration::from_millis(0)),
         ]);
         let monitor_provider = MockMonitorProvider::dual_different_dpi();

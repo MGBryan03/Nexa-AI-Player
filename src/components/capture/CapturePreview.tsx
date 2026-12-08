@@ -1,15 +1,6 @@
 import { useEffect, useRef } from "react";
 import { useCaptureStore } from "@/stores/useCaptureStore";
 
-/**
- * Fase 08 — prévia visual da captura (item 22).
- *
- * A prévia é buscada sob demanda por `requestPreviewFrame` (no máximo 10
- * FPS no nativo) e desenhada imperativamente no `<canvas>`: os bytes
- * BGRA8 nunca passam por estado React. O loop só existe enquanto o estado
- * é CAPTURING e é destruído ao sair dele. A conversão BGRA8 → RGBA8 é
- * feita aqui, pixel a pixel, na prévia já reduzida (máx. 320×180).
- */
 export function CapturePreview() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const captureState = useCaptureStore((s) => s.captureState);
@@ -19,6 +10,7 @@ export function CapturePreview() {
   useEffect(() => {
     if (captureState !== "CAPTURING") return;
     let cancelled = false;
+    const offscreen = document.createElement("canvas");
     const id = window.setInterval(() => {
       void (async () => {
         if (cancelled) return;
@@ -27,12 +19,12 @@ export function CapturePreview() {
         const canvas = canvasRef.current;
         if (!canvas) return;
         const { width, height, bytes } = frame;
-        if (canvas.width !== width || canvas.height !== height) {
-          canvas.width = width;
-          canvas.height = height;
+        if (offscreen.width !== width || offscreen.height !== height) {
+          offscreen.width = width;
+          offscreen.height = height;
         }
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return;
+        const offCtx = offscreen.getContext("2d");
+        if (!offCtx) return;
         const rgba = new Uint8ClampedArray(width * height * 4);
         for (let i = 0; i < width * height; i++) {
           const o = i * 4;
@@ -41,7 +33,20 @@ export function CapturePreview() {
           rgba[o + 2] = bytes[o] ?? 0;
           rgba[o + 3] = bytes[o + 3] ?? 255;
         }
-        ctx.putImageData(new ImageData(rgba, width, height), 0, 0);
+        offCtx.putImageData(new ImageData(rgba, width, height), 0, 0);
+
+        const targetW = width * 2;
+        const targetH = height * 2;
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.clearRect(0, 0, targetW, targetH);
+        ctx.drawImage(offscreen, 0, 0, targetW, targetH);
       })();
     }, 100);
     return () => {
@@ -63,11 +68,13 @@ export function CapturePreview() {
         <span>{captureState}</span>
       </div>
       {hasPreview ? (
-        <canvas
-          ref={canvasRef}
-          className="w-full aspect-video bg-background"
-          aria-label="Prévia da janela capturada"
-        />
+        <div className="w-full aspect-video bg-background flex items-center justify-center overflow-hidden">
+          <canvas
+            ref={canvasRef}
+            className="max-w-full max-h-full object-contain"
+            aria-label="Prévia da janela capturada"
+          />
+        </div>
       ) : (
         <div className="w-full aspect-video bg-background flex items-center justify-center text-sm text-muted-foreground">
           {captureState === "CAPTURING"

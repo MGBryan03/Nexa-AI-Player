@@ -117,7 +117,7 @@ export const captureService = {
     }
     return invokeCaptureCommand(
       "capture_start",
-      { window_id: windowId, config, authorized },
+      { windowId, config, authorized },
       CaptureSessionInfoSchema,
     );
   },

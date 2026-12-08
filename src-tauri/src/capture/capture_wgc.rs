@@ -92,17 +92,20 @@ mod windows_impl {
     use super::{CaptureError, CaptureResult, CaptureSessionRequest, PixelFormat, RawCaptureFrame};
     use super::CaptureSessionHandle;
     use windows::core::Interface;
-    use windows::Foundation::SizeInt32;
-    use windows::Graphics::Capture::Interop::IGraphicsCaptureItemInterop;
     use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
-    use windows::Graphics::DirectX::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
     use windows::Graphics::DirectX::DirectXPixelFormat;
+    use windows::Graphics::SizeInt32;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Direct3D11::{
         ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
         D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     };
-    use windows::Win32::Graphics::Dxgi::{IDXGIDevice, DXGI_FORMAT_B8G8R8A8_UNORM};
+    use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+    use windows::Win32::System::WinRT::Direct3D11::{
+        CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+    };
+    use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
     use std::time::SystemTime;
 
     /// Sessão WGC: item + frame pool + sessão de captura + dispositivo D3D11.
@@ -132,9 +135,14 @@ mod windows_impl {
                 let dxgi_device: IDXGIDevice = device.cast().map_err(|err| {
                     CaptureError::device_failed(format!("falha ao obter IDXGIDevice: {err}"))
                 })?;
-                let direct3d_device = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device).map_err(|err| {
-                    CaptureError::device_failed(format!("falha ao criar IDirect3DDevice: {err}"))
-                })?;
+                let direct3d_inspectable =
+                    CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device).map_err(|err| {
+                        CaptureError::device_failed(format!("falha ao criar IDirect3DDevice: {err}"))
+                    })?;
+                let direct3d_device: IDirect3DDevice =
+                    direct3d_inspectable.cast().map_err(|err| {
+                        CaptureError::device_failed(format!("falha ao converter IDirect3DDevice: {err}"))
+                    })?;
                 // 3. Item de captura a partir do HWND JÁ AUTORIZADO
                 // (a autorização é do Window Manager + `capture_start`
                 // explícito — o provedor nunca escolhe outra janela).
@@ -145,7 +153,7 @@ mod windows_impl {
                                 "Windows Graphics Capture indisponível neste sistema: {err}"
                             ))
                         })?;
-                let item = interop.CreateForWindow(HWND(request.hwnd as isize)).map_err(|err| {
+                let item = interop.CreateForWindow(HWND(request.hwnd as usize as *mut core::ffi::c_void)).map_err(|err| {
                     CaptureError::device_failed(format!(
                         "falha ao criar item de captura para a janela autorizada: {err}"
                     ))
@@ -185,7 +193,7 @@ mod windows_impl {
         fn read_frame_pixels(
             &self,
             texture: &ID3D11Texture2D,
-            width: u32,
+            _width: u32,
             height: u32,
         ) -> CaptureResult<(u32, Vec<u8>)> {
             unsafe {
@@ -194,7 +202,7 @@ mod windows_impl {
                 let mut staging_desc = desc;
                 staging_desc.Usage = D3D11_USAGE_STAGING;
                 staging_desc.BindFlags = 0;
-                staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
                 staging_desc.MiscFlags = 0;
                 let mut staging: Option<ID3D11Texture2D> = None;
                 self.device
@@ -277,7 +285,7 @@ mod windows_impl {
             let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|err| {
                 CaptureError::invalid_frame(format!("superfície sem acesso DXGI: {err}"))
             })?;
-            let texture: ID3D11Texture2D = access.GetInterface().map_err(|err| {
+            let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(|err| {
                 CaptureError::invalid_frame(format!("superfície sem textura D3D11: {err}"))
             })?;
             let (row_pitch, bytes) = self.read_frame_pixels(&texture, width, height)?;
@@ -298,12 +306,16 @@ mod windows_impl {
             }
             // Reconfiguração do frame pool (item 17): as dimensões reais
             // vêm do provedor, não só do Window Manager.
-            let dxgi_device: IDXGIDevice = unsafe { self.device.cast() }.map_err(|err| {
+            let dxgi_device: IDXGIDevice = self.device.cast().map_err(|err| {
                 CaptureError::device_failed(format!("falha ao obter IDXGIDevice: {err}"))
             })?;
-            let direct3d_device =
-                CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device).map_err(|err| {
+            let direct3d_inspectable =
+                unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }.map_err(|err| {
                     CaptureError::device_failed(format!("falha ao criar IDirect3DDevice: {err}"))
+                })?;
+            let direct3d_device: IDirect3DDevice =
+                direct3d_inspectable.cast().map_err(|err| {
+                    CaptureError::device_failed(format!("falha ao converter IDirect3DDevice: {err}"))
                 })?;
             self.pool
                 .Recreate(

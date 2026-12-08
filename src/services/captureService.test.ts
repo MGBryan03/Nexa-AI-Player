@@ -75,7 +75,7 @@ describe("captureService — IPC tipado da Fase 08", () => {
     const session = await captureService.startCapture("w-100-111-0", null, true);
     expect(session.session_id).toBe("cap-1");
     expect(invoke).toHaveBeenCalledWith("capture_start", {
-      window_id: "w-100-111-0",
+      windowId: "w-100-111-0",
       config: null,
       authorized: true,
     });

@@ -110,7 +110,7 @@ describe("windowService — IPC tipado da Fase 07", () => {
     });
     const selected = await windowService.selectWindow("w-100-111-0");
     expect(selected.state).toBe("TRACKING");
-    expect(invoke).toHaveBeenCalledWith("window_select", { window_id: "w-100-111-0" });
+    expect(invoke).toHaveBeenCalledWith("window_select", { windowId: "w-100-111-0" });
 
     invoke.mockResolvedValueOnce({ ok: true });
     await windowService.deselectWindow();

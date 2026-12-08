@@ -107,7 +107,7 @@ class HardwareTelemetryEngine:
 
         # 1B. ACPI Thermal Zone (zona térmica do sistema / placa-mãe)
         info = self._discovery.cached_info
-        if info is not None and not force and self._last_thermal_monotonic == 0.0:
+        if info is not None and not force:
             acpi_temp, acpi_state, acpi_reason = self._discovery.last_acpi_temp
         else:
             acpi_temp, acpi_state, acpi_reason = probe_windows_acpi_cpu_temp()

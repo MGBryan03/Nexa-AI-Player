@@ -22,5 +22,18 @@ commands.allow = [
   "window_get_geometry",
   "window_get_monitors",
   "window_get_status",
-  "window_get_diagnostics"
+  "window_get_diagnostics",
+  "backend_refresh_hardware",
+  "capture_get_capabilities",
+  "capture_start",
+  "capture_stop",
+  "capture_pause",
+  "capture_resume",
+  "capture_get_status",
+  "capture_get_statistics",
+  "capture_get_config",
+  "capture_update_config",
+  "capture_get_diagnostics",
+  "capture_get_preview_frame",
+  "capture_apply_resource_state"
 ]
