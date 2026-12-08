@@ -1158,3 +1158,25 @@ Resumo (working tree sobre a base `8975cc7`, sem push nesta etapa — só docume
 - Se o backend reiniciar com o WebSocket fora do ar, o `resourcesStatus` antigo permanece visível até a próxima carga ou pacote — o hook reporta indisponível (degradado, não bloqueado) até lá.
 - A Fase 09 só é liberada após aprovação (o PDF condiciona a liberação à aprovação desta fase).
 - O checklist de homologação está em `docs/windows.md`.
+
+
+## Homologação Física Definitiva — v0.8.6 (Windows 10.0.26300 x64)
+
+- **Equipamento / Toolchain:** Intel Core i7-11800H (16 processadores lógicos) · NVIDIA GTX 1650 · Windows 10.0.26300 x64 · WebView2 158.0.4370.61 · MSVC 2026 · rustc 1.100.1 · Tauri 2.13.0 · Bun 1.4.5
+- **Suítes automatizadas:** Rust (292 passed; 0 failed), Frontend Vitest (28 files, 272 passed; 0 failed), Python Pytest (87 passed; 0 failed), 	sc --noEmit ( erros).
+- **Instalador NSIS gerado:** Nexa AI Player_0.8.6_x64-setup.exe
+  - **Tamanho:** $size bytes ($sizeMiB MiB)
+  - **SHA-256:** $hash
+
+### Comparação Debug vs. Release (Benchmark Nativo WGC — Modo Rápido)
+
+- **Tempo de inicialização (start até o 1º quadro WGC, Release):** **182,00 ms** (meta: < 2.000 ms)
+- **Sessões abandonadas em todos os cenários:** **0**
+
+| Perfil | Limite | FPS alvo | Debug (FPS proc.) | Release (FPS proc.) | Latência proc. (Release) | CPU adicional (Release) | Δ RAM vs inativo (Release) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Minimal | 320×320 | 10 | 10,01 FPS | **10,00 FPS** | **1,79 ms** | **+0,35 p.p.** | **+36,25 MB** |
+| Low | 416×416 | 15 | 15,01 FPS | **15,00 FPS** | **2,34 ms** | **+0,57 p.p.** | **+36,69 MB** |
+| Balanced | 640×640 | 30 | 24,17 FPS | **29,99 FPS** | **3,32 ms** | **+1,38 p.p.** | **+40,57 MB** |
+| High | 640×640 | 45 | 24,10 FPS | **37,03 FPS** | **3,42 ms** | **+1,58 p.p.** | **+38,77 MB** |
+| Extreme | 960×960 | 60 (exp.) | 16,88 FPS | **36,11 FPS** | **5,11 ms** | **+1,89 p.p.** | **+42,22 MB** |

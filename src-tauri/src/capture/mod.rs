@@ -26,7 +26,7 @@ pub mod frame_transport;
 pub use capture_manager::CaptureManager;
 pub use capture_types::{
     AdmissionInfo, CaptureCapabilities, CaptureConfig, CaptureDiagnostics, CaptureSessionInfo,
-    CaptureStatistics, CaptureStatus, ConsumerFrameIdentity, GrantOutcome, PreviewFrame, ResourceBudget,
+    CaptureStatistics, CaptureStatus, GrantOutcome, PreviewFrame, ResourceBudget,
     ResourcePressure,
 };
 

@@ -780,7 +780,7 @@ fn main() {
             capture_manager.set_app_handle(app.handle().clone());
             capture_manager.start_background_tasks();
             app.manage(capture_manager.clone());
-            let vision_manager = Arc::new(crate::vision::VisionManager::new(capture_manager));
+            let vision_manager = Arc::new(crate::vision::VisionManager::new(Arc::clone(&capture_manager)));
             vision_manager.set_app_handle(app.handle().clone());
             vision_manager.start_background_tasks();
             app.manage(vision_manager);
