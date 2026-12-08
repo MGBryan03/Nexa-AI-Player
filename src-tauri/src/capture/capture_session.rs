@@ -10,9 +10,9 @@
 use super::capture_errors::{CaptureError, CaptureResult};
 use super::capture_types::{
     can_transition, format_rfc3339, CaptureConfig, CaptureState, CaptureTransition, ResourcePressure,
-    MAX_EVENT_HISTORY,
+    SuspensionReason, MAX_EVENT_HISTORY,
 };
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -40,8 +40,12 @@ pub struct CaptureSession {
     /// Pausa solicitada pelo usuário (item 16): nunca anulada
     /// automaticamente pelo controlador de recursos.
     pub manual_paused: bool,
-    /// Suspensão automática (recurso crítico, janela minimizada, etc.).
-    pub auto_suspended: bool,
+    /// Motivos de suspensão ativos (Fase 08.1, item 6): uma sessão pode
+    /// ter vários motivos simultâneos; a retomada só ocorre quando
+    /// NENHUM motivo permanece. Substitui o antigo booleano
+    /// `auto_suspended`, que permitia que o tick retomasse a captura
+    /// mesmo sob pressão crítica.
+    pub suspension_reasons: HashSet<SuspensionReason>,
     pub resource_state: ResourcePressure,
     /// Próxima sequência de quadro (monotônica por sessão, item 12).
     pub next_sequence: u64,
@@ -66,7 +70,7 @@ impl CaptureSession {
             config_effective,
             source_revision,
             manual_paused: false,
-            auto_suspended: false,
+            suspension_reasons: HashSet::new(),
             resource_state: ResourcePressure::Normal,
             next_sequence: 1,
             history: VecDeque::new(),
@@ -108,6 +112,34 @@ impl CaptureSession {
 
     pub fn is_terminal(&self) -> bool {
         matches!(self.state, CaptureState::Stopped | CaptureState::Error)
+    }
+
+    /// Registra um motivo de suspensão (Fase 08.1, item 6).
+    pub fn add_suspension(&mut self, reason: SuspensionReason) {
+        self.suspension_reasons.insert(reason);
+    }
+
+    /// Libera um motivo de suspensão. A pausa manual é liberada aqui
+    /// junto com `manual_paused = false` (o chamador mantém os dois
+    /// sincronizados).
+    pub fn clear_suspension(&mut self, reason: SuspensionReason) {
+        self.suspension_reasons.remove(&reason);
+    }
+
+    /// Há algum motivo de suspensão ativo.
+    pub fn has_suspensions(&self) -> bool {
+        !self.suspension_reasons.is_empty()
+    }
+
+    /// Um motivo específico está ativo.
+    pub fn has_suspension(&self, reason: SuspensionReason) -> bool {
+        self.suspension_reasons.contains(&reason)
+    }
+
+    /// A sessão pode retomar a captura: nenhum motivo de suspensão e
+    /// nenhuma pausa manual ativa.
+    pub fn can_resume(&self) -> bool {
+        !self.has_suspensions() && !self.manual_paused
     }
 
     /// Próxima sequência monotônica de quadro (item 12).
@@ -166,5 +198,24 @@ mod tests {
         assert_eq!(session.take_sequence(), 1);
         assert_eq!(session.take_sequence(), 2);
         assert_eq!(session.take_sequence(), 3);
+    }
+
+    #[test]
+    fn suspension_reasons_are_independent() {
+        // Fase 08.1 (item 6): vários motivos simultâneos; liberar um não
+        // libera os demais — a retomada exige zero motivos.
+        let mut session = session();
+        assert!(session.can_resume());
+        session.add_suspension(SuspensionReason::CriticalPressure);
+        session.add_suspension(SuspensionReason::WindowMinimized);
+        assert!(!session.can_resume());
+        session.clear_suspension(SuspensionReason::WindowMinimized);
+        assert!(!session.can_resume());
+        assert!(session.has_suspension(SuspensionReason::CriticalPressure));
+        session.clear_suspension(SuspensionReason::CriticalPressure);
+        assert!(session.can_resume());
+        // Pausa manual também bloqueia a retomada.
+        session.manual_paused = true;
+        assert!(!session.can_resume());
     }
 }

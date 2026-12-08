@@ -13,8 +13,8 @@
 //! enfileirados: não há crescimento de memória nem fluxo contínuo.
 
 use super::capture_types::{
-    format_rfc3339, CaptureFrameMetadata, FrameAvailability, PixelFormat, PreviewFrame,
-    PREVIEW_MAX_FPS, PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH,
+    downscale_area_average, format_rfc3339, scale_to_limit, CaptureFrameMetadata, PreviewFrame,
+    PreviewHeaderMetadata, PREVIEW_MAX_FPS, PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH,
 };
 use std::time::{Duration, Instant};
 
@@ -44,38 +44,58 @@ impl FrameTransport {
         self.served
     }
 
+    /// Bytes alocados pelo slot de prévia (Fase 08.1, item 12: a prévia
+    /// conta na memória total da captura).
+    pub fn allocated_bytes(&self) -> u64 {
+        self.latest.as_ref().map(|p| p.bytes.len() as u64).unwrap_or(0)
+    }
+
     /// Publica um quadro como prévia (reduzido, proporção preservada).
     ///
-    /// O quadro de origem pode ter `row_pitch` maior que `width × 4`
-    /// (item 12): a redução lê cada linha pelo `row_pitch` real. A
-    /// prévia resultante tem `row_pitch = width × 4` (sem padding).
-    pub fn publish(&mut self, metadata: &CaptureFrameMetadata, bytes: &[u8]) {
-        let (out_w, out_h) = super::capture_types::scale_to_limit(
-            metadata.width,
-            metadata.height,
+    /// Fase 08.1 (nitidez): a redução usa média de área — cada pixel da
+    /// prévia é a média de todos os pixels de origem do bloco — em vez
+    /// da amostragem de um único pixel por posição, que borrava o texto
+    /// e criava aliasing. O quadro de origem pode ter `row_pitch` maior
+    /// que `width × 4` (item 12): a redução lê cada linha pelo
+    /// `row_pitch` real. A prévia resultante tem `row_pitch = width × 4`
+    /// (sem padding). `presented_at` NÃO é definido aqui: a apresentação
+    /// só é confirmada quando o quadro é servido (`take_preview`) e,
+    /// depois, desenhado pelo frontend (`capture_note_preview_presented`).
+    ///
+    /// `frame` é a identidade do quadro (geometria e sequência, para a
+    /// redução); `header` são os metadados do cabeçalho binário
+    /// (gerações e métricas vivas, construídos pelo manager).
+    pub fn publish(
+        &mut self,
+        frame: &CaptureFrameMetadata,
+        header: &PreviewHeaderMetadata,
+        bytes: &[u8],
+    ) {
+        let (out_w, out_h) = scale_to_limit(
+            frame.width,
+            frame.height,
             PREVIEW_MAX_WIDTH,
             PREVIEW_MAX_HEIGHT,
         );
         if out_w == 0 || out_h == 0 {
             return;
         }
-        let mut out = vec![0u8; (out_w * out_h * 4) as usize];
-        for y in 0..out_h as usize {
-            let src_y = (y * metadata.height as usize) / out_h as usize;
-            for x in 0..out_w as usize {
-                let src_x = (x * metadata.width as usize) / out_w as usize;
-                let src = src_y * metadata.row_pitch as usize + src_x * 4;
-                let dst = (y * out_w as usize + x) * 4;
-                if src + 3 < bytes.len() {
-                    out[dst..dst + 4].copy_from_slice(&bytes[src..src + 4]);
-                }
-            }
-        }
-        let mut preview_metadata = metadata.clone();
-        preview_metadata.presented_at = Some(format_rfc3339(std::time::SystemTime::now()));
-        self.last_sequence = metadata.sequence;
+        let out = match downscale_area_average(
+            frame.width,
+            frame.height,
+            frame.row_pitch,
+            bytes,
+            out_w,
+            out_h,
+        ) {
+            Some(out) => out,
+            None => return,
+        };
+        let mut header_metadata = header.clone();
+        header_metadata.presented_at = None;
+        self.last_sequence = frame.sequence;
         self.latest = Some(PreviewFrame {
-            metadata: preview_metadata,
+            metadata: header_metadata,
             width: out_w,
             height: out_h,
             row_pitch: out_w * 4,
@@ -86,7 +106,9 @@ impl FrameTransport {
     /// Serve a prévia mais recente, se houver quadro novo E se o
     /// intervalo mínimo da taxa de prévia já passou. Retorna `None`
     /// quando não há nada novo (o frontend não redesenha à toa) ou
-    /// quando a taxa máxima seria excedida.
+    /// quando a taxa máxima seria excedida. Ao servir, registra o
+    /// horário de apresentação (T4 de entrega — o desenho no canvas é
+    /// confirmado depois pelo frontend).
     pub fn take_preview(&mut self, now: Instant) -> Option<PreviewFrame> {
         let latest = self.latest.as_ref()?;
         // Só há algo novo quando a sequência publicada é maior que a
@@ -103,7 +125,9 @@ impl FrameTransport {
         self.last_served_at = Some(now);
         self.last_served_sequence = latest.metadata.sequence;
         self.served += 1;
-        self.latest.clone()
+        let mut preview = self.latest.clone()?;
+        preview.metadata.presented_at = Some(format_rfc3339(std::time::SystemTime::now()));
+        Some(preview)
     }
 
     /// Limpa o slot (encerramento da sessão — item 13).
@@ -119,19 +143,6 @@ impl Default for FrameTransport {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Constrói os metadados de prévia a partir dos metadados do quadro
-/// (a prévia herda identificação, sequência e sessão do quadro de origem).
-pub fn preview_metadata(metadata: &CaptureFrameMetadata, width: u32, height: u32) -> CaptureFrameMetadata {
-    let mut preview = metadata.clone();
-    preview.width = width;
-    preview.height = height;
-    preview.row_pitch = width * 4;
-    preview.buffer_size = (width * height * 4) as u64;
-    preview.pixel_format = PixelFormat::Bgra8;
-    preview.availability = FrameAvailability::Available;
-    preview
 }
 
 #[cfg(test)]
@@ -155,8 +166,35 @@ mod tests {
             row_pitch,
             buffer_size: (row_pitch * height) as u64,
             capture_latency_ms: None,
+            transfer_latency_ms: None,
+            received_frames: 0,
+            presented_frames: 0,
             geometry_revision: 1,
             availability: FrameAvailability::Available,
+        }
+    }
+
+
+    fn header(sequence: u64) -> PreviewHeaderMetadata {
+        PreviewHeaderMetadata {
+            sequence,
+            session_id: "cap-1".to_string(),
+            session_generation: 1,
+            config_generation: 1,
+            captured_at: "2026-12-08T00:00:00Z".to_string(),
+            received_at: "2026-12-08T00:00:00Z".to_string(),
+            processed_at: None,
+            presented_at: None,
+            dropped_frames: 0,
+            invalid_frames: 0,
+            capture_fps: None,
+            processing_fps: None,
+            capture_latency_ms: None,
+            processing_latency_ms: None,
+            allocated_memory_bytes: 0,
+            transfer_latency_ms: None,
+            received_frames: 0,
+            presented_frames: 0,
         }
     }
 
@@ -176,18 +214,33 @@ mod tests {
 
     #[test]
     fn preview_downscales_preserving_aspect_ratio() {
-        // Item 15/19: 640×360 → 320×180 (proporção preservada, sem distorção).
+        // Item 15/19: 1280×720 → 640×360 (proporção preservada, sem
+        // distorção). Fase 08.1: teto da prévia subiu de 320×180 para
+        // 640×360 (nitidez) e a redução é por média de área.
         let mut transport = FrameTransport::new();
-        let meta = metadata(1, 640, 360, 640 * 4);
-        transport.publish(&meta, &frame_bytes(640, 360, 640 * 4));
+        let meta = metadata(1, 1280, 720, 1280 * 4);
+        transport.publish(&meta, &header(1), &frame_bytes(1280, 720, 1280 * 4));
         let now = Instant::now();
         let preview = transport.take_preview(now).expect("prévia");
-        assert_eq!((preview.width, preview.height), (320, 180));
-        assert_eq!(preview.row_pitch, 320 * 4);
-        assert_eq!(preview.bytes.len(), 320 * 180 * 4);
-        // Amostragem nearest-neighbor: pixel (0,0) vem de (0,0); (1,0) de (2,0).
+        assert_eq!((preview.width, preview.height), (640, 360));
+        assert_eq!(preview.row_pitch, 640 * 4);
+        assert_eq!(preview.bytes.len(), 640 * 360 * 4);
+        // Média de área 2×2: pixel (0,0) cobre B∈{0,1} → 0; (1,0) cobre
+        // B∈{2,3} → 2.
         assert_eq!(preview.bytes[0], 0);
         assert_eq!(preview.bytes[4], 2);
+    }
+
+    #[test]
+    fn preview_matches_screenshot_geometry() {
+        // Fase 08.1 (pedido do Miguel): janela 1920×1032 → prévia
+        // 640×344, a mesma geometria do print da Central de captura.
+        let mut transport = FrameTransport::new();
+        let meta = metadata(54, 1920, 1032, 1920 * 4);
+        transport.publish(&meta, &header(1), &frame_bytes(1920, 1032, 1920 * 4));
+        let preview = transport.take_preview(Instant::now()).expect("prévia");
+        assert_eq!((preview.width, preview.height), (640, 344));
+        assert_eq!(preview.bytes.len(), 640 * 344 * 4);
     }
 
     #[test]
@@ -195,7 +248,7 @@ mod tests {
         // Item 12: a redução respeita o row pitch real da origem.
         let mut transport = FrameTransport::new();
         let meta = metadata(1, 100, 10, 416);
-        transport.publish(&meta, &frame_bytes(100, 10, 416));
+        transport.publish(&meta, &header(1), &frame_bytes(100, 10, 416));
         let preview = transport.take_preview(Instant::now()).expect("prévia");
         assert_eq!((preview.width, preview.height), (100, 10));
         // Segunda linha da prévia vem da segunda linha da origem (offset 416).
@@ -206,14 +259,14 @@ mod tests {
     fn preview_is_served_once_per_new_frame() {
         let mut transport = FrameTransport::new();
         let meta = metadata(1, 64, 64, 64 * 4);
-        transport.publish(&meta, &frame_bytes(64, 64, 64 * 4));
+        transport.publish(&meta, &header(1), &frame_bytes(64, 64, 64 * 4));
         let now = Instant::now();
         assert!(transport.take_preview(now).is_some());
         // Mesmo quadro: nada novo a servir.
         assert!(transport.take_preview(now + Duration::from_millis(200)).is_none());
         // Quadro novo, após o intervalo: servido.
         let meta2 = metadata(2, 64, 64, 64 * 4);
-        transport.publish(&meta2, &frame_bytes(64, 64, 64 * 4));
+        transport.publish(&meta2, &header(2), &frame_bytes(64, 64, 64 * 4));
         assert!(transport.take_preview(now + Duration::from_millis(200)).is_some());
     }
 
@@ -223,9 +276,9 @@ mod tests {
         // intervalo mínimo não são servidos.
         let mut transport = FrameTransport::new();
         let start = Instant::now();
-        transport.publish(&metadata(1, 64, 64, 64 * 4), &frame_bytes(64, 64, 64 * 4));
+        transport.publish(&metadata(1, 64, 64, 64 * 4), &header(1), &frame_bytes(64, 64, 64 * 4));
         assert!(transport.take_preview(start).is_some());
-        transport.publish(&metadata(2, 64, 64, 64 * 4), &frame_bytes(64, 64, 64 * 4));
+        transport.publish(&metadata(2, 64, 64, 64 * 4), &header(2), &frame_bytes(64, 64, 64 * 4));
         assert!(transport.take_preview(start + Duration::from_millis(10)).is_none());
         assert!(transport.take_preview(start + Duration::from_millis(150)).is_some());
     }

@@ -105,6 +105,18 @@ Verificações manuais no Windows (além do checklist geral):
 - **Recursos:** o consumidor `visual_capture` aparece como `ACTIVE` (P2, 50 MB) no diagnóstico de recursos, ao lado do `window_manager` (P1, 10 MB).
 - **Medições pendentes (item 4.5):** CPU, RAM, latência de enumeração e de atualização de geometria no Windows, e a estabilidade de 30 min com captura ativa — registrar os valores medidos em `docs/relatorio-fase-08.md`, sem inventar números.
 
+## Homologação da Fase 08.1 (v0.8.1) — verificações adicionais
+
+Os comandos são os mesmos da Fase 08 (acima). Verificações manuais adicionais no Windows:
+
+- **Nitidez da prévia:** com a janela WhatsApp 1920×1032 (a do print do Miguel), a prévia 640×344 mostra texto legível, sem borrão; o rodapé exibe **v0.8.1**.
+- **FPS real:** perfil Balanced sustenta ~30 FPS e Extreme ~60 FPS (antes, teto de ~20 FPS para todos).
+- **Pressão crítica:** com o backend em CRÍTICO, a captura suspende e **permanece suspensa** nos ticks seguintes; ao recuperar, só retoma se não houver pausa manual nem outros motivos.
+- **Redimensionamento:** redimensionar a janela durante a pausa reconfigura antes da retomada; quadros da configuração anterior não reaparecem.
+- **Registro de recursos:** sem sessão, o consumidor `visual_capture` aparece como **INACTIVE, 0 MB** (antes: ACTIVE/50 MB fixos); com sessão ativa, ACTIVE com a RAM medida.
+- **Backend desconectado:** com o backend fora do ar, a captura segue a política conservadora (sem NORMAL inventado) e o registro não é atualizado.
+- **Medições pendentes (item 18):** inicialização < 2 s; Low 15 FPS; Balanced 30 FPS se sustentável; Extreme 60 FPS experimentais; latência < 20 ms; CPU adicional em Low < 5 p.p.; RAM adicional em Low < 50 MB; até 3 buffers; memória gráfica medida separadamente; estabilidade 30 min; zero sessões abandonadas; zero processos/WebSockets adicionais — registrar os valores medidos em `docs/relatorio-fase-08.md`, sem inventar números.
+
 ## Artefatos após compilação bem-sucedida
 
 - Executável: `src-tauri\target\release\nexa-ai-player.exe`.

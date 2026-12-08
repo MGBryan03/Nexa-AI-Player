@@ -52,6 +52,12 @@ pub trait CaptureSessionHandle: Send {
     /// Reconfigura o frame pool para novas dimensões (item 17).
     fn reconfigure(&mut self, width: u32, height: u32) -> CaptureResult<()>;
     fn is_alive(&self) -> bool;
+    /// Bytes nativos alocados pela sessão (Fase 08.1, item 12): textura
+    /// de staging e estruturas do provedor. Padrão 0 (provedor que não
+    /// informa o custo). O manager soma este valor à memória total.
+    fn native_bytes(&self) -> u64 {
+        0
+    }
 }
 
 /// Provedor de captura (WGC no Windows, simulado nos testes).
@@ -108,11 +114,26 @@ pub struct MockCaptureConfig {
     pub fail_after: Option<usize>,
     /// Quadros por chamada de `try_next_frame` (0 = nenhum).
     pub frames_per_poll: usize,
+    /// Fase 08.1 (item 9/17): a reconfiguração falha (erro controlado).
+    pub fail_reconfigure: bool,
+    /// Fase 08.1 (item 15/17): o encerramento falha (erro controlado).
+    pub fail_stop: bool,
+    /// Fase 08.1 (item 9/17): os quadros carregam a geração ANTERIOR à
+    /// reconfiguração (quadro de configuração antiga — deve ser descartado).
+    pub stale_generation: bool,
 }
 
 impl Default for MockCaptureConfig {
     fn default() -> Self {
-        Self { row_pitch: None, invalid_frames: 0, fail_after: None, frames_per_poll: 1 }
+        Self {
+            row_pitch: None,
+            invalid_frames: 0,
+            fail_after: None,
+            frames_per_poll: 1,
+            fail_reconfigure: false,
+            fail_stop: false,
+            stale_generation: false,
+        }
     }
 }
 
@@ -176,6 +197,12 @@ pub struct MockCaptureSession {
     config: MockCaptureConfig,
     width: u32,
     height: u32,
+    /// Geração da configuração gráfica (Fase 08.1, item 9): começa na
+    /// revisão de geometria do pedido e incrementa a cada reconfiguração
+    /// bem-sucedida — igual ao `WgcCaptureSession::geometry_revision`.
+    /// Os quadros carregam a geração atual; com `stale_generation`, a
+    /// anterior (para testar o descarte de quadros de configuração antiga).
+    geometry_revision: u64,
     started: bool,
     alive: bool,
     sequence: u64,
@@ -188,10 +215,11 @@ impl MockCaptureSession {
         let invalid_remaining = config.invalid_frames;
         let (width, height) = (request.width, request.height);
         Self {
-            request,
+            request: request.clone(),
             config,
             width,
             height,
+            geometry_revision: request.geometry_revision,
             started: false,
             alive: true,
             sequence: 0,
@@ -223,7 +251,11 @@ impl MockCaptureSession {
             row_pitch,
             bytes,
             captured_at: SystemTime::now(),
-            geometry_revision: self.request.geometry_revision,
+            geometry_revision: if self.config.stale_generation {
+                self.geometry_revision.saturating_sub(1)
+            } else {
+                self.geometry_revision
+            },
         }
     }
 }
@@ -240,6 +272,9 @@ impl CaptureSessionHandle for MockCaptureSession {
     fn stop(&mut self) -> CaptureResult<()> {
         self.started = false;
         self.alive = false;
+        if self.config.fail_stop {
+            return Err(CaptureError::device_failed("falha simulada no encerramento gráfico."));
+        }
         Ok(())
     }
 
@@ -268,7 +303,7 @@ impl CaptureSessionHandle for MockCaptureSession {
                 row_pitch: self.width * 4,
                 bytes: vec![0u8; (self.width * self.height * 4) as usize],
                 captured_at: SystemTime::now(),
-                geometry_revision: self.request.geometry_revision,
+                geometry_revision: self.geometry_revision,
             }));
         }
         self.sequence += 1;
@@ -280,16 +315,27 @@ impl CaptureSessionHandle for MockCaptureSession {
         if !self.alive {
             return Err(CaptureError::device_failed("sessão simulada encerrada."));
         }
+        if self.config.fail_reconfigure {
+            return Err(CaptureError::device_failed("falha simulada na reconfiguração do frame pool."));
+        }
         self.width = width;
         self.height = height;
         // O `row_pitch` configurado é descartado na reconfiguração: o
         // provedor volta a `width × 4` até nova configuração explícita.
         self.config.row_pitch = None;
+        // Fase 08.1 (item 9): a reconfiguração bem-sucedida cria uma
+        // NOVA geração de configuração — os quadros passam a carregá-la.
+        self.geometry_revision += 1;
         Ok(())
     }
 
     fn is_alive(&self) -> bool {
         self.alive
+    }
+
+    fn native_bytes(&self) -> u64 {
+        // Textura de staging simulada (mesmo tamanho do quadro nativo).
+        self.width as u64 * self.height as u64 * 4
     }
 }
 
@@ -351,8 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn mock_provider_invalid_frames_are_marked_unknown() {
-        let provider = MockCaptureProvider::new(MockCaptureConfig {
+    fn mock_provider_invalid_frames_are_marked_unknown() {        let provider = MockCaptureProvider::new(MockCaptureConfig {
             invalid_frames: 2,
             ..Default::default()
         });
@@ -364,6 +409,32 @@ mod tests {
         }
         let frame = session.try_next_frame().expect("quadro").expect("algum quadro");
         assert_eq!(frame.pixel_format, PixelFormat::Bgra8);
+    }
+
+    #[test]
+    fn mock_reconfigure_creates_new_generation() {
+        // Fase 08.1 (item 9): a reconfiguração bem-sucedida incrementa a
+        // geração de configuração — os quadros passam a carregá-la.
+        let provider = MockCaptureProvider::new(MockCaptureConfig::default());
+        let mut session = provider.create_session(&request()).expect("sessão");
+        session.start().expect("start");
+        let frame = session.try_next_frame().expect("quadro").expect("algum quadro");
+        assert_eq!(frame.geometry_revision, 1);
+        session.reconfigure(800, 600).expect("reconfigure");
+        let frame = session.try_next_frame().expect("quadro").expect("algum quadro");
+        assert_eq!(frame.geometry_revision, 2);
+        assert_eq!((frame.width, frame.height), (800, 600));
+    }
+
+    #[test]
+    fn mock_stale_generation_frames_carry_previous_generation() {
+        // Fase 08.1 (item 9/17): com `stale_generation`, os quadros
+        // carregam a geração anterior — o manager deve descartá-los.
+        let provider = MockCaptureProvider::new(MockCaptureConfig { stale_generation: true, ..Default::default() });
+        let mut session = provider.create_session(&request()).expect("sessão");
+        session.start().expect("start");
+        let frame = session.try_next_frame().expect("quadro").expect("algum quadro");
+        assert_eq!(frame.geometry_revision, 0);
     }
 
     #[test]

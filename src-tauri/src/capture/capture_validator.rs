@@ -15,16 +15,29 @@ use crate::windows::window_types::WindowTrackingState;
 use crate::windows::WindowManager;
 
 /// Origem autorizada e validada para captura.
+///
+/// Fase 08.1 (item 10): a autorização é vinculada à identidade COMPLETA
+/// da seleção — Window ID, HWND, PID, geração da identidade e geração
+/// da seleção. Se o usuário remove a seleção e seleciona novamente a
+/// mesma janela (mesmo `window_id`, nova seleção), a autorização
+/// anterior NÃO é restaurada automaticamente: a geração da seleção mudou
+/// e a revalidação invalida a sessão.
 #[derive(Debug, Clone)]
 pub struct AuthorizedSource {
     pub window_id: String,
     pub hwnd: u64,
+    /// PID do processo dono da janela (parte da identidade).
+    pub pid: u32,
     pub title: String,
     pub width: u32,
     pub height: u32,
     pub state: WindowTrackingState,
     /// Revisão do inventário no momento da validação.
     pub revision: u64,
+    /// Geração da identidade da janela no momento da autorização.
+    pub identity_generation: u32,
+    /// Geração da seleção no momento da autorização.
+    pub selection_generation: u64,
 }
 
 /// Valida a origem para INICIAR uma captura (item 10).
@@ -53,11 +66,14 @@ pub fn validate_source(manager: &WindowManager, window_id: &str) -> CaptureResul
         WindowTrackingState::Tracking => Ok(AuthorizedSource {
             window_id: selected.window.window_id.clone(),
             hwnd: selected.window.hwnd,
+            pid: selected.window.identity.pid,
             title: selected.window.title.clone(),
             width: selected.window.window_bounds.width,
             height: selected.window.window_bounds.height,
             state,
             revision: selected.selection.revision,
+            identity_generation: selected.window.identity.generation,
+            selection_generation: manager.selection_generation(),
         }),
         WindowTrackingState::Minimized => Err(CaptureError::invalid_source(
             "janela minimizada: a captura está suspensa até a restauração.",
@@ -97,15 +113,25 @@ pub enum SourceCheck {
 /// Revalida a origem de uma sessão ativa (item 10).
 ///
 /// Usado pelo tick do Capture Manager: a identidade e a disponibilidade
-/// continuam monitoradas durante toda a sessão.
-pub fn revalidate_source(manager: &WindowManager, window_id: &str) -> SourceCheck {
+/// continuam monitoradas durante toda a sessão. A comparação usa a
+/// autorização armazenada na sessão (`authorization`): Window ID, HWND,
+/// PID, geração da identidade e geração da seleção. Qualquer divergência
+/// — inclusive remover a seleção e selecionar novamente a mesma janela —
+/// invalida a autorização (`IdentityChanged`).
+pub fn revalidate_source(manager: &WindowManager, authorization: &AuthorizedSource) -> SourceCheck {
     let selected = match manager.get_selected() {
         Ok(Some(selected)) => selected,
         Ok(None) => return SourceCheck::Revoked,
         Err(_) => return SourceCheck::Unavailable,
     };
-    if selected.window.window_id != window_id {
-        // Seleção substituída: a sessão anterior é encerrada, nunca migrada.
+    if selected.window.window_id != authorization.window_id
+        || selected.window.hwnd != authorization.hwnd
+        || selected.window.identity.pid != authorization.pid
+        || selected.window.identity.generation != authorization.identity_generation
+        || manager.selection_generation() != authorization.selection_generation
+    {
+        // Seleção substituída ou refeita, ou identidade alterada: a
+        // sessão anterior é encerrada, nunca migrada nem reautorizada.
         return SourceCheck::IdentityChanged;
     }
     match selected.state {
@@ -183,9 +209,10 @@ mod tests {
     #[test]
     fn revalidation_detects_revoked_authorization() {
         let (mgr, id) = selected_manager();
-        assert!(matches!(revalidate_source(&mgr, &id), SourceCheck::Ok { .. }));
+        let auth = validate_source(&mgr, &id).expect("autorização");
+        assert!(matches!(revalidate_source(&mgr, &auth), SourceCheck::Ok { .. }));
         mgr.deselect().expect("deselect");
-        assert_eq!(revalidate_source(&mgr, &id), SourceCheck::Revoked);
+        assert_eq!(revalidate_source(&mgr, &auth), SourceCheck::Revoked);
     }
 
     #[test]
@@ -201,8 +228,25 @@ mod tests {
         ));
         let ids = listed_ids(&mgr);
         mgr.select(&ids[0]).expect("select A");
-        assert!(matches!(revalidate_source(&mgr, &ids[0]), SourceCheck::Ok { .. }));
+        let auth = validate_source(&mgr, &ids[0]).expect("autorização A");
+        assert!(matches!(revalidate_source(&mgr, &auth), SourceCheck::Ok { .. }));
         mgr.select(&ids[1]).expect("select B");
-        assert_eq!(revalidate_source(&mgr, &ids[0]), SourceCheck::IdentityChanged);
+        assert_eq!(revalidate_source(&mgr, &auth), SourceCheck::IdentityChanged);
+    }
+
+    #[test]
+    fn reselecting_same_window_invalidates_previous_authorization() {
+        // Fase 08.1 (item 10/17): remover a seleção e selecionar
+        // novamente a MESMA janela (mesmo window_id) cria uma NOVA
+        // geração de seleção — a autorização anterior não é restaurada.
+        let (mgr, id) = selected_manager();
+        let auth = validate_source(&mgr, &id).expect("autorização");
+        assert!(matches!(revalidate_source(&mgr, &auth), SourceCheck::Ok { .. }));
+        mgr.deselect().expect("deselect");
+        mgr.select(&id).expect("select novamente");
+        assert_eq!(revalidate_source(&mgr, &auth), SourceCheck::IdentityChanged);
+        // A nova autorização (nova geração) é válida.
+        let auth2 = validate_source(&mgr, &id).expect("nova autorização");
+        assert!(matches!(revalidate_source(&mgr, &auth2), SourceCheck::Ok { .. }));
     }
 }

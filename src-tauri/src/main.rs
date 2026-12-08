@@ -325,7 +325,10 @@ fn window_get_diagnostics(
 // inicia captura automaticamente: `capture_start` exige `authorized:
 // true` (ação explícita do usuário). Nenhum quadro trafega por eventos
 // JSON — a prévia é binária, limitada e sob demanda
-// (`capture_get_preview_frame`).
+// (`capture_get_preview_frame` retorna `tauri::ipc::Response` com
+// `[u32 LE tamanho-do-metadata][metadata JSON][pixels BGRA8]`).
+// Fase 08.1: +2 comandos (`capture_note_preview_presented`,
+// `capture_report_backend_unavailable`) — 14 comandos de captura.
 // ---------------------------------------------------------------------------
 
 /// Converte um erro controlado do Capture Manager em `NativeError`.
@@ -466,10 +469,62 @@ fn capture_get_preview_frame(
     window: tauri::WebviewWindow,
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::capture::CaptureManager>>,
-) -> NativeResult<Option<crate::capture::PreviewFrame>> {
+) -> NativeResult<tauri::ipc::Response> {
     check_main(&window)?;
     ready(&runtime)?;
-    manager.get_preview_frame().map_err(capture_error)
+    let preview = manager.get_preview_frame().map_err(capture_error)?;
+    Ok(preview_frame_response(preview))
+}
+
+/// Empacota uma prévia como resposta binária (Fase 08.1, item 8):
+/// `[u32 LE tamanho-do-cabeçalho][cabeçalho JSON][pixels BGRA8]`.
+///
+/// O cabeçalho é `{ metadata, width, height, row_pitch }`
+/// (`PreviewFrameHeader`, espelho de `PreviewFrameHeaderSchema` do
+/// frontend): os metadados carregam sessão, gerações e métricas vivas,
+/// e as dimensões descrevem os pixels que seguem. Corpo vazio (0
+/// bytes) = nenhum quadro disponível. Os pixels NUNCA trafegam como
+/// array JSON de números (o formato anterior custava ~7,69 MiB/s
+/// contra 2,20 MiB/s em binário, a 320×180 e 10 FPS).
+fn preview_frame_response(preview: Option<crate::capture::PreviewFrame>) -> tauri::ipc::Response {
+    let Some(preview) = preview else {
+        return tauri::ipc::Response::new(Vec::new());
+    };
+    let header = match serde_json::to_vec(&preview.header()) {
+        Ok(json) => json,
+        Err(_) => return tauri::ipc::Response::new(Vec::new()),
+    };
+    let mut body = Vec::with_capacity(4 + header.len() + preview.bytes.len());
+    body.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    body.extend_from_slice(&header);
+    body.extend_from_slice(&preview.bytes);
+    tauri::ipc::Response::new(body)
+}
+
+#[tauri::command]
+fn capture_note_preview_presented(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::capture::CaptureManager>>,
+    sequence: u64,
+) -> NativeResult<Ack> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.note_preview_presented(sequence).map_err(capture_error)?;
+    Ok(Ack { ok: true })
+}
+
+#[tauri::command]
+fn capture_report_backend_unavailable(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::capture::CaptureManager>>,
+    unavailable: bool,
+) -> NativeResult<Ack> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.report_backend_unavailable(unavailable).map_err(capture_error)?;
+    Ok(Ack { ok: true })
 }
 
 #[tauri::command]
@@ -482,7 +537,7 @@ fn capture_apply_resource_state(
     check_main(&window)?;
     ready(&runtime)?;
     let pressure = crate::capture::ResourcePressure::from_operational_state(state.trim())
-        .ok_or_else(|| NativeError::invalid("Estado operacional inválido (NORMAL, CONSTRAINED, DEGRADED, CRITICAL ou RECOVERING)."))?;
+        .ok_or_else(|| NativeError::invalid("Estado operacional inválido (NORMAL, CONSTRAINED, DEGRADED, CRITICAL, RECOVERING, INITIALIZING, PAUSED ou ERROR)."))?;
     manager.apply_resource_state(pressure).map_err(capture_error)
 }
 
@@ -519,7 +574,7 @@ fn main() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_post, backend_refresh_hardware, backend_logs, window_list, window_select, window_deselect, window_get_selected, window_refresh, window_get_geometry, window_get_monitors, window_get_status, window_get_diagnostics, capture_get_capabilities, capture_start, capture_stop, capture_pause, capture_resume, capture_get_status, capture_get_statistics, capture_get_config, capture_update_config, capture_get_diagnostics, capture_get_preview_frame, capture_apply_resource_state])
+        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_post, backend_refresh_hardware, backend_logs, window_list, window_select, window_deselect, window_get_selected, window_refresh, window_get_geometry, window_get_monitors, window_get_status, window_get_diagnostics, capture_get_capabilities, capture_start, capture_stop, capture_pause, capture_resume, capture_get_status, capture_get_statistics, capture_get_config, capture_update_config, capture_get_diagnostics, capture_get_preview_frame, capture_note_preview_presented, capture_report_backend_unavailable, capture_apply_resource_state])
         .on_window_event(|window,event| {
             if window.label() != "main" { return; }
             if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {

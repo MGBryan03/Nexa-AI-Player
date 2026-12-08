@@ -57,7 +57,7 @@ export type BackendLogEntry = z.infer<typeof BackendLogEntrySchema>;
 // versão diferente é rejeitado em vez de ser aceito com cast inseguro.
 // ---------------------------------------------------------------------------
 
-export const CONTRACT_VERSION = "0.8.0" as const;
+export const CONTRACT_VERSION = "0.8.1" as const;
 
 export const ContractVersionSchema = z.literal(CONTRACT_VERSION);
 
@@ -71,6 +71,8 @@ export const ResourceOperationalStateSchema = z.enum([
   "PAUSED",
   "ERROR",
 ]);
+
+export type ResourceOperationalState = z.infer<typeof ResourceOperationalStateSchema>;
 
 export const OperationalProfileIdSchema = z.enum([
   "Minimal",
@@ -301,13 +303,48 @@ export const ConsumerModuleEntrySchema = z.object({
   implemented: z.boolean(),
   operational: z.boolean(),
   priority: TaskPrioritySchema,
-  state: z.enum(["PLANNED_NOT_IMPLEMENTED", "READY", "ACTIVE", "THROTTLED", "PAUSED"]),
+  // Fase 08.1 — o registro do visual_capture devolve também os estados
+  // do ciclo de vida da sessão (INACTIVE/INITIALIZING/SUSPENDED).
+  state: z.enum([
+    "PLANNED_NOT_IMPLEMENTED",
+    "READY",
+    "ACTIVE",
+    "THROTTLED",
+    "PAUSED",
+    "INACTIVE",
+    "INITIALIZING",
+    "SUSPENDED",
+  ]),
   requested_ram_mb: z.number(),
   granted_ram_mb: z.number(),
   requested_vram_mb: z.number(),
   granted_vram_mb: z.number(),
   supports_load_reduction: z.boolean(),
   supports_cancellation: z.boolean(),
+});
+
+/**
+ * Fase 08.1 (item 11) — estados do ciclo de vida de uma sessão de
+ * captura visual, espelho de `VisualCaptureState` do backend Python
+ * (`backend/app/schemas/resources.py`). O frontend informa o estado
+ * real da sessão ao Resource Registry por
+ * `POST /api/v1/resources/consumers/visual_capture/state`.
+ */
+export const VisualCaptureStateSchema = z.enum([
+  "INACTIVE",
+  "INITIALIZING",
+  "ACTIVE",
+  "SUSPENDED",
+  "ENDED",
+]);
+
+export type VisualCaptureState = z.infer<typeof VisualCaptureStateSchema>;
+
+export const VisualCaptureStateRequestSchema = z.object({
+  state: VisualCaptureStateSchema,
+  ram_mb: z.number().nonnegative().default(0),
+  vram_mb: z.number().nonnegative().default(0),
+  session_id: z.string().nullable().default(null),
 });
 
 export const SchedulerStatsSnapshotSchema = z.object({
@@ -583,7 +620,7 @@ export function createDisconnectedSnapshot(): BackendBridgeSnapshot {
     managedPid: null,
     instanceId: null,
     backendVersion: null,
-    expectedVersion: "0.8.0",
+    expectedVersion: "0.8.1",
     host: "127.0.0.1",
     port: 8765,
     httpLatencyMs: null,
@@ -689,7 +726,7 @@ export function buildSanitizedDiagnosticsReport(params: {
 }): string {
   const report = {
     generatedAt: new Date().toISOString(),
-    appVersion: "0.8.0",
+    appVersion: "0.8.1",
     runtime: isTauriRuntime() ? "tauri-desktop" : "browser-preview",
     connection: {
       state: params.snapshot.state,

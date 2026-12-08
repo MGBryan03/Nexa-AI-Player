@@ -19,9 +19,10 @@ import type {
   CaptureStatus,
   CaptureTransition,
   PreviewFrame,
+  PreviewFrameMetadata,
 } from "@/types/capture";
 
-export const CAPTURE_CONTRACT_VERSION = "0.8.0" as const;
+export const CAPTURE_CONTRACT_VERSION = "0.8.1" as const;
 
 export const CaptureContractVersionSchema = z.literal(CAPTURE_CONTRACT_VERSION);
 
@@ -57,6 +58,12 @@ export const ResourcePressureSchema = z.enum([
   "DEGRADED",
   "CRITICAL",
   "RECOVERING",
+  // Fase 08.1 — estados do Resource Engine que o Rust aceita
+  // (`ResourcePressure::from_operational_state`): sem eles, um status
+  // com INITIALIZING/PAUSED/ERROR seria rejeitado pelo Zod.
+  "INITIALIZING",
+  "PAUSED",
+  "ERROR",
 ]);
 
 export const CaptureFrameMetadataSchema = z.object({
@@ -77,6 +84,10 @@ export const CaptureFrameMetadataSchema = z.object({
   capture_latency_ms: z.number().nullable(),
   geometry_revision: z.number().int().nonnegative(),
   availability: FrameAvailabilitySchema,
+  // Fase 08.1 — métricas do transporte da prévia.
+  transfer_latency_ms: z.number().nullable(),
+  received_frames: z.number().int().nonnegative(),
+  presented_frames: z.number().int().nonnegative(),
 });
 
 export const CaptureConfigSchema = z.object({
@@ -174,12 +185,54 @@ export const CaptureEventPayloadSchema = z.object({
   at: z.string(),
 });
 
-export const PreviewFrameSchema = z.object({
-  metadata: CaptureFrameMetadataSchema,
+/**
+ * Fase 08.1 — metadados do cabeçalho JSON do transporte binário da prévia.
+ *
+ * É o objeto `metadata` de `[u32 little-endian metadata_len][metadata
+ * JSON UTF-8][pixels BGRA8]`. Chaves desconhecidas são ignoradas (o
+ * comportamento padrão do Zod), mas os campos listados são obrigatórios:
+ * sem `sequence`, `session_id` e `config_generation` não há como ordenar
+ * nem validar a prévia antes de desenhar.
+ */
+export const PreviewFrameMetadataSchema = z.object({
+  sequence: z.number().int().nonnegative(),
+  session_id: z.string().min(1),
+  session_generation: z.number().int().nonnegative(),
+  config_generation: z.number().int().nonnegative(),
+  captured_at: z.string(),
+  received_at: z.string(),
+  processed_at: z.string().nullable(),
+  presented_at: z.string().nullable(),
+  dropped_frames: z.number().int().nonnegative(),
+  invalid_frames: z.number().int().nonnegative(),
+  capture_fps: z.number().nullable(),
+  processing_fps: z.number().nullable(),
+  capture_latency_ms: z.number().nullable(),
+  processing_latency_ms: z.number().nullable(),
+  allocated_memory_bytes: z.number().nonnegative(),
+  transfer_latency_ms: z.number().nullable(),
+  received_frames: z.number().int().nonnegative(),
+  presented_frames: z.number().int().nonnegative(),
+});
+
+/**
+ * Fase 08.1 — cabeçalho JSON completo do transporte binário da prévia:
+ * `{ metadata, width, height, row_pitch }`. Os pixels seguem o cabeçalho
+ * no mesmo corpo, sem JSON.
+ */
+export const PreviewFrameHeaderSchema = z.object({
+  metadata: PreviewFrameMetadataSchema,
   width: z.number().int().nonnegative(),
   height: z.number().int().nonnegative(),
   row_pitch: z.number().int().nonnegative(),
-  bytes: z.array(z.number().int().min(0).max(255)),
+});
+
+export const PreviewFrameSchema = z.object({
+  metadata: PreviewFrameMetadataSchema,
+  width: z.number().int().nonnegative(),
+  height: z.number().int().nonnegative(),
+  row_pitch: z.number().int().nonnegative(),
+  bytes: z.instanceof(Uint8Array),
 });
 
 export const CaptureConfigPairSchema = z.object({
@@ -197,6 +250,8 @@ export type CaptureTransitionValidated = z.infer<typeof CaptureTransitionSchema>
 export type CaptureDiagnosticsValidated = z.infer<typeof CaptureDiagnosticsSchema>;
 export type CaptureEventPayloadValidated = z.infer<typeof CaptureEventPayloadSchema>;
 export type PreviewFrameValidated = z.infer<typeof PreviewFrameSchema>;
+export type PreviewFrameMetadataValidated = z.infer<typeof PreviewFrameMetadataSchema>;
+export type PreviewFrameHeaderValidated = z.infer<typeof PreviewFrameHeaderSchema>;
 export type CaptureConfigPairValidated = z.infer<typeof CaptureConfigPairSchema>;
 
 // Garantia em tempo de compilação: os tipos inferidos dos schemas Zod devem
@@ -213,4 +268,5 @@ type _CheckTransition = _AssertAssignable<CaptureTransition, CaptureTransitionVa
 type _CheckDiagnostics = _AssertAssignable<CaptureDiagnostics, CaptureDiagnosticsValidated>;
 type _CheckEvent = _AssertAssignable<CaptureEventPayload, CaptureEventPayloadValidated>;
 type _CheckPreview = _AssertAssignable<PreviewFrame, PreviewFrameValidated>;
+type _CheckPreviewMeta = _AssertAssignable<PreviewFrameMetadata, PreviewFrameMetadataValidated>;
 type _CheckPair = _AssertAssignable<CaptureConfigPair, CaptureConfigPairValidated>;

@@ -1,4 +1,5 @@
-//! Native Capture Manager — Fase 08 (itens 7, 10–20).
+//! Native Capture Manager — Fase 08 (itens 7, 10–20); consolidação
+//! Fase 08.1 (itens 5–15).
 //!
 //! Orquestrador Rust da captura visual em tempo real: depende do Window
 //! Manager (identidade, geometria, disponibilidade), do provedor de
@@ -21,19 +22,35 @@
 //!   dimensões é feita contra a configuração atual, item 17).
 //! - Nenhum quadro trafega por eventos JSON; a prévia é binária, limitada
 //!   e sob demanda (item 19).
+//!
+//! Fase 08.1:
+//! - Suspensão por MOTIVOS separados (item 6): a retomada só ocorre
+//!   quando nenhum motivo permanece — a pressão crítica não é mais
+//!   anulada pelo tick seguinte.
+//! - Recepção de quadros separada da manutenção (item 7): ciclo de 5 ms
+//!   com scheduler de avanço de fase — 30 FPS (Balanced) e 60 FPS
+//!   (Extreme) sustentados, sem loop de CPU.
+//! - Autorização vinculada à geração da seleção (item 10): remover a
+//!   seleção e selecionar novamente a mesma janela invalida a sessão.
+//! - Reconfiguração com geração de configuração própria (item 9) e
+//!   estado seguro em falha, com backoff de nova tentativa.
+//! - Memória total contabilizada (item 12/13): buffers + prévia + bytes
+//!   nativos do provedor; custo da sessão validado antes da criação.
 
 use super::capture_engine::{CaptureProvider, CaptureSessionHandle, CaptureSessionRequest, RawCaptureFrame};
-use super::capture_errors::{CaptureError, CaptureResult};
+use super::capture_errors::{CaptureError, CaptureErrorKind, CaptureResult};
 use super::capture_session::CaptureSession;
 use super::capture_statistics::CaptureStatisticsEngine;
 use super::capture_types::{
-    format_rfc3339, scale_to_limit, CaptureCapabilities, CaptureConfig, CaptureDiagnostics, CaptureEventKind,
-    CaptureEventPayload, CaptureSessionInfo, CaptureState, CaptureStatistics, CaptureStatus, CaptureTransition,
-    FrameAvailability, PixelFormat, PreviewFrame, ResourcePressure, MAX_EVENT_HISTORY, MAX_RECENT_ERRORS,
+    downscale_area_average, estimate_session_bytes, format_rfc3339, frame_buffer_bytes, scale_to_limit,
+    CaptureCapabilities, CaptureConfig, CaptureDiagnostics, CaptureEventKind, CaptureEventPayload,
+    CaptureSessionInfo, CaptureState, CaptureStatistics, CaptureStatus, CaptureTransition,
+    FrameAvailability, PixelFormat, PreviewFrame, ResourcePressure, SuspensionReason, MAX_EVENT_HISTORY,
+    MAX_RECENT_ERRORS,
 };
 use super::capture_validator::{revalidate_source, validate_source, AuthorizedSource, SourceCheck};
 use super::capture_wgc::WgcCaptureProvider;
-use super::frame_buffer::FrameBuffer;
+use super::frame_buffer::{FrameBuffer, PushOutcome};
 use super::frame_scheduler::{effective_config, FrameScheduler};
 use super::frame_transport::FrameTransport;
 use crate::windows::WindowManager;
@@ -66,11 +83,28 @@ pub const ALL_CAPTURE_EVENTS: [&str; 6] = [
     "capture://session-ended",
 ];
 
-/// Intervalo do tick do manager (revalidação + poll de quadros).
+/// Intervalo do tick de manutenção do manager (revalidação, estatísticas
+/// e administração da sessão — item 7).
 const TICK_INTERVAL_MS: u64 = 50;
+
+/// Intervalo do ciclo de recepção de quadros (Fase 08.1, item 7).
+///
+/// A recepção é SEPARADA da manutenção: a thread de fundo chama
+/// `poll_cycle()` a cada 5 ms e o `tick()` de manutenção a cada 50 ms.
+/// O teto estrutural de ~20 FPS do tick de 50 ms não existe mais — o
+/// scheduler (com avanço de fase) sustenta 30 FPS (Balanced) e 60 FPS
+/// (Extreme). NÃO é um loop de CPU: o ciclo dorme entre chamadas e o
+/// scheduler limita o trabalho ao ritmo do perfil.
+const POLL_INTERVAL_MS: u64 = 5;
 
 /// Intervalo mínimo entre emissões de `statistics-updated`.
 const STATS_EMIT_INTERVAL_MS: u64 = 1_000;
+
+/// Atraso entre novas tentativas de reconfiguração após falha (item 9).
+const RECONFIGURE_RETRY_MS: u64 = 1_000;
+
+/// Limite do join da thread de fundo no encerramento (item 15).
+const SHUTDOWN_JOIN_TIMEOUT_SECS: u64 = 5;
 
 /// Sessão ativa com seus subsistemas.
 struct ActiveSession {
@@ -84,6 +118,14 @@ struct ActiveSession {
     /// Dimensões esperadas dos quadros (da origem atual, item 17).
     expected_width: u32,
     expected_height: u32,
+    /// Geração da configuração gráfica atual (Fase 08.1, item 9):
+    /// começa na revisão de geometria da origem e incrementa a cada
+    /// reconfiguração bem-sucedida. Quadros com geração diferente são
+    /// descartados — a revisão global do inventário não substitui esta
+    /// geração específica da configuração gráfica.
+    config_generation: u64,
+    /// Próxima tentativa de reconfiguração após falha (backoff, item 9).
+    next_reconfigure_retry: Option<Instant>,
     last_stats_emit: Option<Instant>,
 }
 
@@ -91,6 +133,10 @@ struct CaptureInner {
     active: Option<ActiveSession>,
     config_requested: CaptureConfig,
     resource_state: ResourcePressure,
+    /// Backend Python desconectado (Fase 08.1, item 11): política
+    /// conservadora — novas capturas são bloqueadas e a sessão ativa é
+    /// suspensa até a reconexão.
+    backend_unavailable: bool,
     transitions: VecDeque<CaptureTransition>,
     recent_errors: VecDeque<String>,
     last_ended: Option<CaptureSessionInfo>,
@@ -123,10 +169,16 @@ fn session_info(session: &CaptureSession) -> CaptureSessionInfo {
 /// Valida um quadro bruto contra a configuração atual (itens 12, 17, 25).
 ///
 /// Quadro inválido → descartado (contado em `invalid_frames`), nunca
-/// propagado: formato diferente de BGRA8, dimensões incompatíveis com a
-/// configuração atual (geração anterior), `row_pitch` menor que
+/// propagado: formato diferente de BGRA8, geração de configuração
+/// diferente da atual (quadro de configuração anterior), dimensões
+/// incompatíveis com a configuração atual, `row_pitch` menor que
 /// `width × 4` ou tamanho de buffer incompatível com `row_pitch × height`.
-fn validate_frame(raw: &RawCaptureFrame, expected_width: u32, expected_height: u32) -> CaptureResult<()> {
+fn validate_frame(
+    raw: &RawCaptureFrame,
+    expected_width: u32,
+    expected_height: u32,
+    config_generation: u64,
+) -> CaptureResult<()> {
     if raw.pixel_format != PixelFormat::Bgra8 {
         return Err(CaptureError::invalid_frame(format!(
             "formato de pixel inválido: {:?} (esperado BGRA8).",
@@ -135,6 +187,15 @@ fn validate_frame(raw: &RawCaptureFrame, expected_width: u32, expected_height: u
     }
     if raw.width == 0 || raw.height == 0 {
         return Err(CaptureError::invalid_frame("quadro com dimensão zero."));
+    }
+    // Fase 08.1 (item 9): a geração de configuração é a fonte da verdade
+    // — um quadro de configuração anterior é descartado mesmo que as
+    // dimensões coincidam com a configuração atual.
+    if raw.geometry_revision != config_generation {
+        return Err(CaptureError::invalid_frame(format!(
+            "quadro da geração de configuração {} (atual: {}) — quadro de configuração anterior descartado.",
+            raw.geometry_revision, config_generation
+        )));
     }
     // No Windows, GetWindowRect inclui bordas/sombras invis?veis do DWM (~8-16px),
     // enquanto o WGC ContentSize() entrega a superf?cie vis?vel real.
@@ -163,52 +224,19 @@ fn validate_frame(raw: &RawCaptureFrame, expected_width: u32, expected_height: u
 
 /// Reduz um quadro aos limites da saída processada, preservando a
 /// proporção (item 15). Sem redução quando já cabe nos limites. Lê cada
-/// linha pelo `row_pitch` real da origem (item 12).
+/// linha pelo `row_pitch` real da origem (item 12). A redução usa média
+/// de área (Fase 08.1 — nitidez: preserva texto e detalhes).
 fn downscale_to_limit(raw: &RawCaptureFrame, max_width: u32, max_height: u32) -> (u32, u32, u32, Vec<u8>) {
     let (out_w, out_h) = scale_to_limit(raw.width, raw.height, max_width, max_height);
     if (out_w, out_h) == (raw.width, raw.height) {
         return (out_w, out_h, raw.row_pitch, raw.bytes.clone());
     }
-    let src_w = raw.width as usize;
-    let src_h = raw.height as usize;
-    let dst_w = out_w as usize;
-    let dst_h = out_h as usize;
-    let pitch = raw.row_pitch as usize;
-    let mut out = vec![0u8; dst_w * dst_h * 4];
-    for y in 0..dst_h {
-        let y0 = (y * src_h) / dst_h;
-        let y1 = (((y + 1) * src_h) / dst_h).max(y0 + 1).min(src_h);
-        for x in 0..dst_w {
-            let x0 = (x * src_w) / dst_w;
-            let x1 = (((x + 1) * src_w) / dst_w).max(x0 + 1).min(src_w);
-            let mut b_sum: u32 = 0;
-            let mut g_sum: u32 = 0;
-            let mut r_sum: u32 = 0;
-            let mut a_sum: u32 = 0;
-            let mut count: u32 = 0;
-            for sy in y0..y1 {
-                let row_off = sy * pitch;
-                for sx in x0..x1 {
-                    let idx = row_off + sx * 4;
-                    if idx + 3 < raw.bytes.len() {
-                        b_sum += raw.bytes[idx] as u32;
-                        g_sum += raw.bytes[idx + 1] as u32;
-                        r_sum += raw.bytes[idx + 2] as u32;
-                        a_sum += raw.bytes[idx + 3] as u32;
-                        count += 1;
-                    }
-                }
-            }
-            let dst = (y * dst_w + x) * 4;
-            if count > 0 {
-                out[dst] = (b_sum / count) as u8;
-                out[dst + 1] = (g_sum / count) as u8;
-                out[dst + 2] = (r_sum / count) as u8;
-                out[dst + 3] = (a_sum / count) as u8;
-            }
-        }
+    match downscale_area_average(raw.width, raw.height, raw.row_pitch, &raw.bytes, out_w, out_h) {
+        Some(out) => (out_w, out_h, out_w * 4, out),
+        // Origem inconsistente (não deve ocorrer após `validate_frame`):
+        // devolve o quadro sem redução, sem inventar pixels.
+        None => (raw.width, raw.height, raw.row_pitch, raw.bytes.clone()),
     }
-    (out_w, out_h, out_w * 4, out)
 }
 
 impl CaptureManager {
@@ -229,6 +257,7 @@ impl CaptureManager {
                 active: None,
                 config_requested: CaptureConfig::default(),
                 resource_state: ResourcePressure::Normal,
+                backend_unavailable: false,
                 transitions: VecDeque::new(),
                 recent_errors: VecDeque::new(),
                 last_ended: None,
@@ -261,6 +290,72 @@ impl CaptureManager {
         while inner.recent_errors.len() > MAX_RECENT_ERRORS {
             inner.recent_errors.pop_front();
         }
+    }
+
+    /// Memória total da captura (Fase 08.1, itens 12–13): Frame Buffer +
+    /// prévia + bytes nativos do provedor (staging). `allocated_memory_bytes`
+    /// agora representa TODAS as alocações da captura, não só o buffer.
+    fn allocated_bytes(&self, active: &ActiveSession) -> u64 {
+        active
+            .buffer
+            .allocated_bytes()
+            .saturating_add(active.transport.allocated_bytes())
+            .saturating_add(active.handle.native_bytes())
+    }
+
+    /// Tenta retomar uma sessão suspensa sem motivos restantes (item 6).
+    ///
+    /// Revalida a autorização fora do bloqueio e verifica (id, geração)
+    /// após o bloqueio — uma sessão substituída no intervalo descarta a
+    /// operação antiga. Só retoma de SUSPENDED com `can_resume()` (zero
+    /// motivos e sem pausa manual). Retorna `true` quando retomou.
+    fn resume_if_recovered(&self) -> bool {
+        let (session_id, generation, authorization) = {
+            let inner = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return false,
+            };
+            let Some(active) = inner.active.as_ref() else {
+                return false;
+            };
+            if active.session.state != CaptureState::Suspended || !active.session.can_resume() {
+                return false;
+            }
+            (
+                active.session.session_id.clone(),
+                active.session.generation,
+                active.source.clone(),
+            )
+        };
+        if !matches!(
+            revalidate_source(&self.window_manager, &authorization),
+            SourceCheck::Ok { .. }
+        ) {
+            return false;
+        }
+        let mut inner = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        let Some(active) = inner.active.as_mut() else {
+            return false;
+        };
+        if active.session.session_id != session_id || active.session.generation != generation {
+            return false;
+        }
+        if active.session.state != CaptureState::Suspended || !active.session.can_resume() {
+            return false;
+        }
+        let mut events = Vec::new();
+        self.apply_active_transition(
+            &mut inner,
+            CaptureState::Capturing,
+            "retomada gradual após recuperação de recursos.",
+            &mut events,
+        );
+        drop(inner);
+        self.emit_all(events);
+        true
     }
 
     fn emit(&self, payload: CaptureEventPayload) {
@@ -456,10 +551,44 @@ impl CaptureManager {
         }
         let generation = self.session_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let effective = effective_config(&requested, inner.resource_state);
+        // Fase 08.1 (item 6/11): o orçamento não permite iniciar novas
+        // capturas sob pressão crítica, com o motor de recursos em erro
+        // ou com o backend desconectado — política conservadora.
+        if inner.resource_state.suspends_capture() {
+            return Err(CaptureError::new(
+                CaptureErrorKind::ResourceExhausted,
+                format!(
+                    "orçamento de recursos não permite iniciar a captura (estado operacional {:?}).",
+                    inner.resource_state
+                ),
+            ));
+        }
+        if inner.backend_unavailable {
+            return Err(CaptureError::new(
+                CaptureErrorKind::ResourceExhausted,
+                "backend indisponível: novas capturas são bloqueadas até a reconexão.",
+            ));
+        }
+        // Fase 08.1 (item 12): o custo da captura nativa é validado ANTES
+        // de criar a sessão (especialmente janelas de alta resolução).
+        if estimate_session_bytes(source.width, source.height, &effective).is_none() {
+            return Err(CaptureError::new(
+                CaptureErrorKind::ResourceExhausted,
+                format!(
+                    "custo estimado da captura ({}x{} + buffers) excede o orçamento de {} MiB.",
+                    source.width,
+                    source.height,
+                    super::capture_types::MAX_CAPTURE_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
         // O buffer é criado ANTES de qualquer sessão nativa: se a
         // configuração fosse inválida aqui, nenhuma sessão seria iniciada
-        // (e nenhum handle ficaria abandonado).
-        let buffer = FrameBuffer::new(effective.max_buffers)
+        // (e nenhum handle ficaria abandonado). O teto de bytes é a
+        // memória dos buffers processados (item 12).
+        let buffer_bytes =
+            effective.max_buffers as u64 * frame_buffer_bytes(effective.max_width, effective.max_height);
+        let buffer = FrameBuffer::with_budget(effective.max_buffers, buffer_bytes)
             .map_err(|err| CaptureError::invalid_argument(err.to_string()))?;
         let mut session = CaptureSession::new(
             source.window_id.clone(),
@@ -510,6 +639,8 @@ impl CaptureManager {
             source,
             expected_width: request.width,
             expected_height: request.height,
+            config_generation: request.geometry_revision,
+            next_reconfigure_retry: None,
             last_stats_emit: None,
         });
         inner.config_requested = requested;
@@ -545,6 +676,7 @@ impl CaptureManager {
             )));
         }
         active.session.manual_paused = true;
+        active.session.add_suspension(SuspensionReason::ManualPause);
         let info = session_info(&active.session);
         let mut events = Vec::new();
         self.apply_active_transition(&mut inner, CaptureState::Paused, "pausa manual.", &mut events);
@@ -567,17 +699,41 @@ impl CaptureManager {
                 active.session.state
             )));
         }
+        // Fase 08.1 (item 6): a retomada manual é bloqueada quando o
+        // orçamento não permite (pressão crítica ou backend indisponível)
+        // — a pausa manual não fura a política conservadora.
+        if active.session.has_suspension(SuspensionReason::CriticalPressure)
+            || active.session.has_suspension(SuspensionReason::BackendUnavailable)
+        {
+            return Err(CaptureError::invalid_state(
+                "retomada bloqueada: pressão crítica de recursos ou backend indisponível.",
+            ));
+        }
         // Retomada autorizada (item 25): a origem é revalidada — uma
         // autorização revogada ou identidade alterada não retoma.
-        let window_id = active.session.window_id.clone();
+        // Captura (id, geração, autorização) ANTES de liberar o bloqueio:
+        // outra sessão pode ter sido iniciada no intervalo (item 10) e a
+        // operação antiga deve ser descartada.
+        let session_id = active.session.session_id.clone();
+        let generation = active.session.generation;
+        let authorization = active.source.clone();
         drop(inner);
-        let check = revalidate_source(&self.window_manager, &window_id);
+        let check = revalidate_source(&self.window_manager, &authorization);
         let mut inner = self.inner.lock().map_err(|_| {
             CaptureError::initialization_failed("estado do Capture Manager indisponível.")
         })?;
         let Some(mut active) = inner.active.take() else {
             return Err(CaptureError::session_not_found());
         };
+        // A sessão pode ter sido substituída enquanto a revalidação rodava:
+        // a operação antiga é descartada, nunca aplicada à sessão nova.
+        if active.session.session_id != session_id || active.session.generation != generation {
+            let state = active.session.state;
+            inner.active = Some(active);
+            return Err(CaptureError::invalid_state(format!(
+                "retomada descartada: a sessão foi substituída durante a revalidação (estado atual: {state:?})."
+            )));
+        }
         // O estado pode ter mudado enquanto a revalidação rodava (o tick
         // pode ter encerrado ou suspenso a sessão): só retoma de PAUSED.
         if active.session.state != CaptureState::Paused {
@@ -600,8 +756,28 @@ impl CaptureManager {
             self.emit_all(events);
             return Err(CaptureError::unauthorized(reason));
         }
+        // Fase 08.1 (item 9): a geometria pode ter mudado durante a
+        // pausa — a reconfiguração acontece ANTES da retomada. O bloqueio
+        // nunca é liberado aqui, então a sessão em mãos continua sendo a
+        // mesma após a reconfiguração.
+        if let SourceCheck::Ok { width, height, revision } = check {
+            if (width, height) != (active.source.width, active.source.height) {
+                let mut events = Vec::new();
+                let ok = self.reconfigure_for_geometry(&mut inner, &mut active, width, height, revision, &mut events);
+                if !ok {
+                    // Falha: permanece Paused, com o motivo registrado.
+                    inner.active = Some(active);
+                    drop(inner);
+                    self.emit_all(events);
+                    return Err(CaptureError::device_failed(
+                        "reconfiguração antes da retomada falhou; a captura permanece pausada.",
+                    ));
+                }
+                self.emit_all(events);
+            }
+        }
         active.session.manual_paused = false;
-        active.session.auto_suspended = false;
+        active.session.clear_suspension(SuspensionReason::ManualPause);
         let mut events = Vec::new();
         self.apply_transition(&mut inner, &mut active.session, CaptureState::Capturing, "retomada autorizada.", &mut events);
         let info = session_info(&active.session);
@@ -661,7 +837,8 @@ impl CaptureManager {
         match inner.active.as_mut() {
             Some(active) => {
                 let (usage, capacity) = active.buffer.usage();
-                active.stats.set_buffer(usage, capacity, active.buffer.allocated_bytes());
+                let allocated = self.allocated_bytes(active);
+                active.stats.set_buffer(usage, capacity, allocated);
                 active.stats.set_dropped(active.buffer.dropped_frames());
                 active.stats.snapshot(Instant::now())
             }
@@ -698,11 +875,13 @@ impl CaptureManager {
             active.session.config_effective = effective.clone();
             active.scheduler.set_target_fps(effective.target_fps);
             active.buffer.resize(effective.max_buffers)?;
-            active.stats.set_buffer(
-                active.buffer.usage().0,
-                active.buffer.usage().1,
-                active.buffer.allocated_bytes(),
+            // Fase 08.1 (item 12): o teto de bytes acompanha a nova
+            // configuração efetiva.
+            active.buffer.set_max_bytes(
+                effective.max_buffers as u64 * frame_buffer_bytes(effective.max_width, effective.max_height),
             );
+            let allocated = self.allocated_bytes(active);
+            active.stats.set_buffer(active.buffer.usage().0, active.buffer.usage().1, allocated);
         }
         let revision = self.bump_revision();
         let events = vec![CaptureEventPayload {
@@ -773,11 +952,16 @@ impl CaptureManager {
 
     /// Aplica o estado operacional do Resource Management Engine (item 16).
     ///
-    /// - `CRITICAL`: suspende a captura não essencial (automática).
-    /// - `RECOVERING`: retoma gradualmente, SE a suspensão foi automática
-    ///   e a autorização continua válida.
+    /// Fase 08.1 (item 6): os motivos de suspensão são SEPARADOS.
+    /// - `CRITICAL`/`ERROR`: adicionam o motivo `CriticalPressure` e
+    ///   suspendem a captura. O motivo só é liberado por `RECOVERING` —
+    ///   o tick seguinte NUNCA retoma sozinho uma sessão sob pressão
+    ///   crítica (o bug da Fase 08).
+    /// - `RECOVERING`: libera o motivo de pressão crítica; a retomada
+    ///   gradual só ocorre quando NENHUM motivo permanece e a
+    ///   autorização continua válida (`resume_if_recovered`).
     /// - Uma pausa manual ou revogação de autorização NUNCA é anulada
-    ///   automaticamente.
+    ///   automaticamente — nem pela recuperação de recursos.
     pub fn apply_resource_state(&self, state: ResourcePressure) -> CaptureResult<CaptureStatus> {
         let mut inner = self.inner.lock().map_err(|_| {
             CaptureError::initialization_failed("estado do Capture Manager indisponível.")
@@ -785,31 +969,22 @@ impl CaptureManager {
         inner.resource_state = state;
         let mut events = Vec::new();
         if let Some(active) = inner.active.as_mut() {
-            match state {
-                ResourcePressure::Critical
-                    if matches!(
-                        active.session.state,
-                        CaptureState::Capturing | CaptureState::Reconfiguring
-                    ) =>
-                {
-                    active.session.auto_suspended = true;
-                    self.apply_active_transition(
-                        &mut inner,
-                        CaptureState::Suspended,
-                        "pressão crítica de recursos.",
-                        &mut events,
-                    );
+            if state.suspends_capture() {
+                active.session.add_suspension(SuspensionReason::CriticalPressure);
+                if matches!(
+                    active.session.state,
+                    CaptureState::Capturing | CaptureState::Reconfiguring
+                ) {
+                    let reason = if state == ResourcePressure::Error {
+                        "motor de recursos em erro (política conservadora)."
+                    } else {
+                        "pressão crítica de recursos."
+                    };
+                    self.apply_active_transition(&mut inner, CaptureState::Suspended, reason, &mut events);
                 }
-                ResourcePressure::Recovering
-                    if active.session.state == CaptureState::Suspended
-                        && active.session.auto_suspended
-                        && !active.session.manual_paused =>
-                {
-                    // A retomada gradual revalida a autorização (fora do
-                    // bloqueio, abaixo); aqui só marca a intenção.
-                    active.session.auto_suspended = false;
-                }
-                _ => {}
+            }
+            if state == ResourcePressure::Recovering {
+                active.session.clear_suspension(SuspensionReason::CriticalPressure);
             }
             // Recalcula a configuração efetiva com a nova pressão.
             let requested = inner.config_requested.clone();
@@ -819,47 +994,80 @@ impl CaptureManager {
                 active.scheduler.set_target_fps(active.session.config_effective.target_fps);
             }
         }
-        let needs_resume_check = matches!(state, ResourcePressure::Recovering)
-            && inner
-                .active
-                .as_ref()
-                .is_some_and(|a| a.session.state == CaptureState::Suspended && !a.session.auto_suspended && !a.session.manual_paused);
-        let window_id = inner.active.as_ref().map(|a| a.session.window_id.clone());
+        let try_resume = state == ResourcePressure::Recovering;
         drop(inner);
         self.emit_all(events);
-        if needs_resume_check {
-            if let Some(window_id) = window_id {
-                if matches!(revalidate_source(&self.window_manager, &window_id), SourceCheck::Ok { .. }) {
-                    let mut inner = self.inner.lock().map_err(|_| {
-                        CaptureError::initialization_failed("estado do Capture Manager indisponível.")
-                    })?;
-                    if let Some(active) = inner.active.as_mut() {
-                        if active.session.state == CaptureState::Suspended && !active.session.manual_paused {
-                            let mut events = Vec::new();
-                            self.apply_active_transition(
-                                &mut inner,
-                                CaptureState::Capturing,
-                                "retomada gradual após recuperação de recursos.",
-                                &mut events,
-                            );
-                            drop(inner);
-                            self.emit_all(events);
-                        }
-                    }
-                }
-            }
+        if try_resume {
+            self.resume_if_recovered();
         }
         Ok(self.get_status())
     }
 
+    /// Informa que o backend Python está desconectado (ou reconectado)
+    /// (Fase 08.1, item 11): política conservadora — sem telemetria, a
+    /// captura é suspensa (motivo `BackendUnavailable`) e novas capturas
+    /// são bloqueadas até a reconexão. A ausência de telemetria NUNCA é
+    /// convertida em NORMAL.
+    pub fn report_backend_unavailable(&self, unavailable: bool) -> CaptureResult<CaptureStatus> {
+        let mut inner = self.inner.lock().map_err(|_| {
+            CaptureError::initialization_failed("estado do Capture Manager indisponível.")
+        })?;
+        inner.backend_unavailable = unavailable;
+        let mut events = Vec::new();
+        if let Some(active) = inner.active.as_mut() {
+            if unavailable {
+                active.session.add_suspension(SuspensionReason::BackendUnavailable);
+                if matches!(
+                    active.session.state,
+                    CaptureState::Capturing | CaptureState::Reconfiguring
+                ) {
+                    self.apply_active_transition(
+                        &mut inner,
+                        CaptureState::Suspended,
+                        "backend indisponível (política conservadora).",
+                        &mut events,
+                    );
+                }
+            } else {
+                active.session.clear_suspension(SuspensionReason::BackendUnavailable);
+            }
+        }
+        let try_resume = !unavailable;
+        drop(inner);
+        self.emit_all(events);
+        if try_resume {
+            self.resume_if_recovered();
+        }
+        Ok(self.get_status())
+    }
+
+    /// Confirma a apresentação de uma prévia no canvas (T4, item 13).
+    ///
+    /// Chamado pelo frontend após desenhar o quadro. A sequência é só um
+    /// contador (o frontend garante a ordem e a sessão); sequências
+    /// antigas não são apresentadas — e não são contadas aqui.
+    pub fn note_preview_presented(&self, _sequence: u64) -> CaptureResult<()> {
+        let mut inner = self.inner.lock().map_err(|_| {
+            CaptureError::initialization_failed("estado do Capture Manager indisponível.")
+        })?;
+        let Some(active) = inner.active.as_mut() else {
+            return Err(CaptureError::session_not_found());
+        };
+        active.stats.record_presented(Instant::now());
+        Ok(())
+    }
+
     // -- Tick (revalidação + poll de quadros) ------------------------------------
 
-    /// Um ciclo de revalidação da origem e poll de quadros.
+    /// Um ciclo de manutenção do manager (Fase 08.1, item 7).
     ///
-    /// Chamado pela thread de fundo (50 ms) e diretamente nos testes.
+    /// Chamado pela thread de fundo a cada 50 ms e diretamente nos testes.
     /// Revalida identidade e disponibilidade (item 10), reconfigura o
-    /// frame pool quando a geometria muda (item 17) e processa no máximo
-    /// um quadro por tick, respeitando o scheduler (item 15).
+    /// frame pool quando a geometria muda (item 9) e emite estatísticas
+    /// agrupadas. A recepção de quadros NÃO vive mais aqui: o ciclo
+    /// rápido `poll_cycle()` (5 ms) a recebe — o tick só processa um
+    /// quadro quando chamado diretamente (testes) ou quando a manutenção
+    /// coincide com o ciclo de recepção.
     pub fn tick(&self) {
         let mut events = Vec::new();
         {
@@ -871,10 +1079,17 @@ impl CaptureManager {
                 Some(active) => active,
                 None => return,
             };
-            // 1. Revalidação contínua da origem (item 10).
-            let check = revalidate_source(&self.window_manager, &active.session.window_id);
+            // 1. Revalidação contínua da origem (item 10) — com a
+            // autorização vinculada à geração da seleção.
+            let check = revalidate_source(&self.window_manager, &active.source);
             match check {
                 SourceCheck::Ok { width, height, revision } => {
+                    // Origem válida: libera os motivos de suspensão por
+                    // janela (minimizada/indisponível). Os demais motivos
+                    // (pressão crítica, backend, reconfiguração) têm sua
+                    // própria liberação — nunca são limpos aqui.
+                    active.session.clear_suspension(SuspensionReason::WindowMinimized);
+                    active.session.clear_suspension(SuspensionReason::WindowUnavailable);
                     // Só a MUDANÇA DE DIMENSÕES reconfigura o frame pool
                     // (item 17): a revisão do Window Manager é global e
                     // muda por motivos alheios à origem — reconfigurar por
@@ -886,8 +1101,8 @@ impl CaptureManager {
                     }
                 }
                 SourceCheck::Minimized => {
+                    active.session.add_suspension(SuspensionReason::WindowMinimized);
                     if matches!(active.session.state, CaptureState::Capturing | CaptureState::Reconfiguring) {
-                        active.session.auto_suspended = true;
                         self.apply_transition(
                             &mut inner,
                             &mut active.session,
@@ -898,8 +1113,8 @@ impl CaptureManager {
                     }
                 }
                 SourceCheck::Unavailable => {
+                    active.session.add_suspension(SuspensionReason::WindowUnavailable);
                     if matches!(active.session.state, CaptureState::Capturing | CaptureState::Reconfiguring) {
-                        active.session.auto_suspended = true;
                         self.apply_transition(
                             &mut inner,
                             &mut active.session,
@@ -943,18 +1158,20 @@ impl CaptureManager {
                     return;
                 }
             }
-            // 2. Retomada automática após minimização/indisponibilidade.
+            // 2. Retomada automática SOMENTE quando nenhum motivo de
+            // suspensão permanece (item 6): a pressão crítica, o backend
+            // indisponível, a pausa manual e a falha de reconfiguração
+            // bloqueiam a retomada — o tick nunca retoma sozinho uma
+            // sessão suspensa por esses motivos.
             if active.session.state == CaptureState::Suspended
-                && active.session.auto_suspended
-                && !active.session.manual_paused
+                && active.session.can_resume()
                 && matches!(check, SourceCheck::Ok { .. })
             {
-                active.session.auto_suspended = false;
                 self.apply_transition(
                     &mut inner,
                     &mut active.session,
                     CaptureState::Capturing,
-                    "janela restaurada — origem revalidada.",
+                    "origem revalidada — nenhum motivo de suspensão restante.",
                     &mut events,
                 );
             }
@@ -978,7 +1195,8 @@ impl CaptureManager {
             if due {
                 active.last_stats_emit = Some(now);
                 let (usage, capacity) = active.buffer.usage();
-                active.stats.set_buffer(usage, capacity, active.buffer.allocated_bytes());
+                let allocated = self.allocated_bytes(active);
+                active.stats.set_buffer(usage, capacity, allocated);
                 active.stats.set_dropped(active.buffer.dropped_frames());
                 let statistics = active.stats.snapshot(now);
                 events.push(CaptureEventPayload {
@@ -997,7 +1215,53 @@ impl CaptureManager {
         self.emit_all(events);
     }
 
+    /// Um ciclo rápido de recepção de quadros (Fase 08.1, item 7).
+    ///
+    /// Chamado pela thread de fundo a cada 5 ms — SEPARADO da manutenção
+    /// do `tick()` (50 ms). Só processa quadros quando a sessão está em
+    /// CAPTURING e o scheduler permite; não faz revalidação, estatísticas
+    /// nem administração (essas ficam no tick). Não é um loop de CPU: o
+    /// ciclo dorme 5 ms entre chamadas e o scheduler limita o trabalho ao
+    /// ritmo do perfil.
+    pub fn poll_cycle(&self) {
+        let mut events = Vec::new();
+        let ended = {
+            let mut inner = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            let mut active = match inner.active.take() {
+                Some(active) => active,
+                None => return,
+            };
+            if active.session.state != CaptureState::Capturing {
+                inner.active = Some(active);
+                return;
+            }
+            let ended = matches!(
+                self.poll_frame(&mut inner, &mut active, &mut events),
+                PollOutcome::Ended
+            );
+            if !ended {
+                inner.active = Some(active);
+            }
+            ended
+        };
+        let _ = ended; // A sessão já foi encerrada dentro do poll, sem abandono.
+        self.emit_all(events);
+    }
+
     /// Reconfigura o frame pool para a nova geometria (item 17).
+    ///
+    /// Fase 08.1 (item 9): Configuração 1 → RECONFIGURING (quadros
+    /// antigos invalidados, tamanho real validado) → recriação do frame
+    /// pool (sucesso confirmado) → Configuração 2 (nova geração). A
+    /// reconfiguração acontece em CAPTURING, SUSPENDED e PAUSED — o
+    /// redimensionamento durante a pausa reconfigura ANTES da retomada.
+    /// Falha → estado seguro: CAPTURING vira SUSPENDED com o motivo
+    /// `ReconfigureFailed` e nova tentativa após 1 s; PAUSED/SUSPENDED
+    /// preservam o estado (a pausa manual nunca é anulada). Retorna
+    /// `true` quando a reconfiguração teve sucesso.
     fn reconfigure_for_geometry(
         &self,
         inner: &mut CaptureInner,
@@ -1006,14 +1270,23 @@ impl CaptureManager {
         height: u32,
         revision: u64,
         events: &mut Vec<CaptureEventPayload>,
-    ) {
-        if !matches!(active.session.state, CaptureState::Capturing | CaptureState::Suspended) {
-            active.source.width = width;
-            active.source.height = height;
-            active.source.revision = revision;
-            return;
+    ) -> bool {
+        let now = Instant::now();
+        // Backoff de nova tentativa após falha (1 s).
+        if let Some(retry_at) = active.next_reconfigure_retry {
+            if now < retry_at {
+                return false;
+            }
         }
-        let was_suspended = active.session.state == CaptureState::Suspended;
+        // O tamanho real é validado: a origem existe e tem tamanho positivo.
+        if width == 0 || height == 0 {
+            self.record_error(
+                inner,
+                "reconfiguração recusada: geometria da origem com dimensão zero.".to_string(),
+            );
+            return false;
+        }
+        let previous_state = active.session.state;
         self.apply_transition(
             inner,
             &mut active.session,
@@ -1023,19 +1296,24 @@ impl CaptureManager {
         );
         match active.handle.reconfigure(width, height) {
             Ok(()) => {
+                active.next_reconfigure_retry = None;
+                active.session.clear_suspension(SuspensionReason::ReconfigureFailed);
+                // Invalida quadros antigos e limpa a prévia desatualizada
+                // (a prévia anterior não pertence à nova configuração).
+                active.buffer.clear();
+                active.transport.clear();
                 active.source.width = width;
                 active.source.height = height;
                 active.source.revision = revision;
                 active.session.source_revision = revision;
                 active.expected_width = width;
                 active.expected_height = height;
+                active.config_generation += 1;
                 active.stats.record_reconfiguration();
-                let target =
-                    if was_suspended { CaptureState::Suspended } else { CaptureState::Capturing };
                 self.apply_transition(
                     inner,
                     &mut active.session,
-                    target,
+                    previous_state,
                     "frame pool reconfigurado.",
                     events,
                 );
@@ -1049,20 +1327,28 @@ impl CaptureManager {
                     reason: Some(format!("geometria alterada para {width}x{height}.")),
                     at: format_rfc3339(SystemTime::now()),
                 });
+                true
             }
             Err(err) => {
                 self.record_error(inner, format!("falha ao reconfigurar frame pool: {err}"));
-                // A sessão não fica presa em RECONFIGURING: volta ao
-                // estado anterior quando possível.
-                let target =
-                    if was_suspended { CaptureState::Suspended } else { CaptureState::Capturing };
+                active.session.add_suspension(SuspensionReason::ReconfigureFailed);
+                active.next_reconfigure_retry = Some(now + Duration::from_millis(RECONFIGURE_RETRY_MS));
+                // Estado seguro: CAPTURING → SUSPENDED; PAUSED/SUSPENDED
+                // preservam o estado (a pausa manual nunca é anulada e a
+                // sessão não volta a CAPTURING sem confirmação).
+                let target = if previous_state == CaptureState::Capturing {
+                    CaptureState::Suspended
+                } else {
+                    previous_state
+                };
                 self.apply_transition(
                     inner,
                     &mut active.session,
                     target,
-                    "reconfiguração falhou.",
+                    "reconfiguração falhou — estado seguro.",
                     events,
                 );
+                false
             }
         }
     }
@@ -1079,7 +1365,14 @@ enum PollOutcome {
 }
 
 impl CaptureManager {
-    /// Processa no máximo um quadro por tick (item 15).
+    /// Processa no máximo um quadro por ciclo (item 15).
+    ///
+    /// Fase 08.1 (item 5/13/15): quadro INVÁLIDO (ex.: dimensões
+    /// incompatíveis durante o redimensionamento) é descartado e contado
+    /// — NÃO encerra a sessão. Só a falha do dispositivo gráfico encerra
+    /// com erro controlado. A latência registrada é a da chamada ao
+    /// provedor (GPU→CPU); a latência de captura (produção nativa) não é
+    /// observável e permanece `None`.
     fn poll_frame(
         &self,
         inner: &mut CaptureInner,
@@ -1090,10 +1383,19 @@ impl CaptureManager {
         if !active.scheduler.should_process(now) {
             return PollOutcome::Continue;
         }
+        let call_start = Instant::now();
         let raw = match active.handle.try_next_frame() {
             Ok(Some(raw)) => raw,
             Ok(None) => return PollOutcome::Continue,
             Err(err) => {
+                // Quadro inválido (ex.: ContentSize maior que a textura
+                // durante o redimensionamento): descartado e contado — a
+                // sessão continua e o tick pede reconfiguração.
+                if err.kind == CaptureErrorKind::InvalidFrame {
+                    active.stats.record_invalid();
+                    self.record_error(inner, format!("quadro descartado: {err}"));
+                    return PollOutcome::Continue;
+                }
                 // Falha do dispositivo gráfico (item 25): erro controlado e
                 // encerramento imediato, sem sessão abandonada. A sessão
                 // ativa foi retirada de `inner.active` pelo `tick` — o
@@ -1131,19 +1433,18 @@ impl CaptureManager {
                 return PollOutcome::Ended;
             }
         };
+        // T1 (recebimento) e T2 (transferência GPU→CPU concluída): a
+        // latência da chamada ao provedor é o custo observável da
+        // transferência.
+        let transfer_latency_ms = call_start.elapsed().as_secs_f64() * 1000.0;
         let received_at = Instant::now();
-        if let Err(err) = validate_frame(&raw, active.expected_width, active.expected_height) {
+        active.stats.record_received(received_at, Some(transfer_latency_ms));
+        if let Err(err) = validate_frame(&raw, active.expected_width, active.expected_height, active.config_generation) {
             // Quadro inválido → descartado e contado (item 25).
             active.stats.record_invalid();
             self.record_error(inner, format!("quadro descartado: {err}"));
             return PollOutcome::Continue;
         }
-        let capture_latency_ms = raw
-            .captured_at
-            .elapsed()
-            .map(|d| d.as_secs_f64() * 1000.0)
-            .ok()
-            .filter(|latency| *latency >= 0.0);
         let processed_start = Instant::now();
         let (out_w, out_h, out_pitch, out_bytes) = downscale_to_limit(
             &raw,
@@ -1167,24 +1468,75 @@ impl CaptureManager {
             pixel_format: PixelFormat::Bgra8,
             row_pitch: out_pitch,
             buffer_size: out_bytes.len() as u64,
-            capture_latency_ms,
-            geometry_revision: active.session.source_revision,
+            // Latência de captura (T0→T1) não observável: sempre `None`
+            // (item 13) — nunca zero como substituto.
+            capture_latency_ms: None,
+            transfer_latency_ms: Some(transfer_latency_ms),
+            received_frames: active.stats.received_count(),
+            presented_frames: active.stats.presented_count(),
+            geometry_revision: active.config_generation,
             availability: FrameAvailability::Available,
         };
-        active.buffer.push(metadata.clone(), out_bytes.clone());
         let processing_latency_ms = processed_start.elapsed().as_secs_f64() * 1000.0;
-        active.stats.record_captured(received_at, capture_latency_ms);
+        // O buffer recebe os bytes (sem clone extra: a prévia é publicada
+        // a partir dos bytes já armazenados). Quadro recusado pelo teto
+        // de bytes → contado como descarte, sem publicar.
+        match active.buffer.push(metadata.clone(), out_bytes) {
+            PushOutcome::Accepted { .. } => {
+                // Cabeçalho da prévia binária (item 8): o frontend valida
+                // sessão e geração de configuração antes de apresentar e
+                // usa as métricas vivas (FPS, descartes, latências,
+                // memória) junto ao quadro. Construído aqui, no momento
+                // da publicação, com tudo no escopo (geração da sessão,
+                // geração da configuração, snapshot das métricas).
+                let snapshot = active.stats.snapshot(Instant::now());
+                let header = super::capture_types::PreviewHeaderMetadata {
+                    sequence: metadata.sequence,
+                    session_id: metadata.session_id.clone(),
+                    session_generation: active.session.generation,
+                    config_generation: active.config_generation,
+                    captured_at: metadata.captured_at.clone(),
+                    received_at: metadata.received_at.clone(),
+                    processed_at: metadata.processed_at.clone(),
+                    presented_at: None,
+                    dropped_frames: active.buffer.dropped_frames(),
+                    invalid_frames: active.stats.invalid_count(),
+                    capture_fps: snapshot.capture_fps,
+                    processing_fps: snapshot.processing_fps,
+                    capture_latency_ms: None,
+                    processing_latency_ms: Some(processing_latency_ms),
+                    allocated_memory_bytes: self.allocated_bytes(active),
+                    transfer_latency_ms: Some(transfer_latency_ms),
+                    received_frames: active.stats.received_count(),
+                    presented_frames: active.stats.presented_count(),
+                };
+                if let Some(stored) = active.buffer.latest() {
+                    let stored_bytes = &stored.bytes;
+                    active.transport.publish(&metadata, &header, stored_bytes);
+                }
+            }
+            PushOutcome::Rejected => {
+                active.stats.record_dropped(1);
+            }
+        }
         active.stats.record_processed(Instant::now(), Some(processing_latency_ms));
         active.stats.set_dropped(active.buffer.dropped_frames());
         let (usage, capacity) = active.buffer.usage();
-        active.stats.set_buffer(usage, capacity, active.buffer.allocated_bytes());
-        active.transport.publish(&metadata, &out_bytes);
+        let allocated = self.allocated_bytes(active);
+        active.stats.set_buffer(usage, capacity, allocated);
         PollOutcome::Continue
     }
 
     // -- Ciclo de vida ------------------------------------------------------------
 
-    /// Inicia a thread de tick (50 ms por ciclo).
+    /// Inicia a thread de recepção e manutenção (Fase 08.1, item 7).
+    ///
+    /// Dois ritmos separados: recepção de quadros a cada 5 ms
+    /// (`poll_cycle`) e manutenção a cada 50 ms (`tick`). O teto
+    /// estrutural de ~20 FPS do tick de 50 ms não existe mais — o
+    /// scheduler sustenta 30 FPS (Balanced) e 60 FPS (Extreme). NÃO é
+    /// um loop de CPU: cada iteração dorme 5 ms e o scheduler limita o
+    /// trabalho ao ritmo do perfil.
     pub fn start_background_tasks(self: &Arc<Self>) {
         if self.background_started() {
             return;
@@ -1193,9 +1545,19 @@ impl CaptureManager {
         let handle = std::thread::Builder::new()
             .name("nexa-capture-manager".to_string())
             .spawn(move || {
+                // COM/WinRT na thread de captura (Fase 08.1, item 15):
+                // as chamadas WGC nesta thread exigem COM inicializado.
+                // Fora do Windows é no-op.
+                #[cfg(target_os = "windows")]
+                let _ = super::capture_device::ensure_com_initialized();
+                let mut last_maintenance = Instant::now();
                 while !this.stopping.load(Ordering::SeqCst) {
-                    this.tick();
-                    std::thread::sleep(Duration::from_millis(TICK_INTERVAL_MS));
+                    this.poll_cycle();
+                    if last_maintenance.elapsed() >= Duration::from_millis(TICK_INTERVAL_MS) {
+                        last_maintenance = Instant::now();
+                        this.tick();
+                    }
+                    std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
                 }
             });
         match handle {
@@ -1225,7 +1587,25 @@ impl CaptureManager {
         }
         if let Ok(mut slot) = self.background_thread.lock() {
             if let Some(handle) = slot.take() {
-                let _ = handle.join();
+                // Fase 08.1 (item 15): join com limite explícito (5 s) —
+                // preserva as garantias de encerramento verificável da
+                // Fase 07.2 (o join sem limite podia travar o
+                // encerramento do app). Se a thread não finalizar no
+                // prazo, o diagnóstico é registrado (a thread é
+                // destacada e finaliza sozinha, pois verifica `stopping`
+                // a cada 5 ms).
+                let deadline = Instant::now() + Duration::from_secs(SHUTDOWN_JOIN_TIMEOUT_SECS);
+                while !handle.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if handle.is_finished() {
+                    let _ = handle.join();
+                } else if let Ok(mut inner) = self.inner.lock() {
+                    self.record_error(
+                        &mut inner,
+                        "encerramento do Capture Manager: a thread de fundo não finalizou em 5 s (join abandonado com diagnóstico).".to_string(),
+                    );
+                }
             }
         }
     }
@@ -1298,8 +1678,10 @@ mod tests {
         assert_eq!(stats.buffer_usage, 1);
         let preview = mgr.get_preview_frame().expect("prévia").expect("quadro");
         // Origem 800×600 → saída processada 640×480 (Balanced) → prévia
-        // 240×180 (proporção preservada, item 15).
-        assert_eq!((preview.width, preview.height), (240, 180));
+        // 480×360 (proporção preservada, item 15; teto da prévia subiu
+        // para 640×360 na Fase 08.1).
+        assert_eq!((preview.width, preview.height), (480, 360));
+        assert_eq!(preview.metadata.sequence, 1);
         mgr.stop().expect("stop");
         assert_eq!(mgr.get_status().state, CaptureState::Idle);
     }
@@ -1379,6 +1761,8 @@ mod tests {
         assert_eq!(mgr.get_statistics().buffer_usage, 1);
         mgr.resume().expect("resume");
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        // O scheduler (30 FPS) exige intervalo entre quadros processados.
+        std::thread::sleep(std::time::Duration::from_millis(40));
         mgr.tick();
         assert_eq!(mgr.get_statistics().buffer_usage, 2);
         mgr.stop().expect("stop");
@@ -1526,6 +1910,8 @@ mod tests {
         mgr.start(&id, None, true).expect("start");
         mgr.tick();
         assert_eq!(mgr.get_statistics().buffer_usage, 1);
+        // O scheduler (30 FPS) exige intervalo entre quadros processados.
+        std::thread::sleep(std::time::Duration::from_millis(40));
         mgr.tick();
         // A sessão terminou com erro controlado; o manager volta a IDLE.
         assert_eq!(mgr.get_status().state, CaptureState::Idle);
@@ -1559,7 +1945,11 @@ mod tests {
         let stats = mgr.get_statistics();
         assert_eq!(stats.buffer_usage, 3);
         assert!(stats.dropped_frames > 0);
-        assert!(stats.allocated_memory_bytes <= 3 * 640 * 480 * 4 + 1024);
+        // Fase 08.1 (item 13): a memória total inclui buffers + prévia +
+        // bytes nativos do provedor (staging simulada 800×600×4).
+        assert!(
+            stats.allocated_memory_bytes <= 3 * 640 * 480 * 4 + 640 * 360 * 4 + 800 * 600 * 4 + 1024
+        );
         mgr.stop().expect("stop");
     }
 
@@ -1585,5 +1975,302 @@ mod tests {
         assert_eq!(stats.processing_fps, None);
         assert_eq!(stats.preview_fps, None);
         assert_eq!(stats.capture_latency_ms, None);
+    }
+
+    // -- Fase 08.1 (item 17): testes adicionais obrigatórios -------------
+
+    #[test]
+    fn critical_pressure_over_several_ticks_stays_suspended() {
+        // Item 6 (o bug central da Fase 08): pressão crítica por vários
+        // ticks → a sessão PERMANECE suspensa; o tick não retoma sozinho.
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        mgr.apply_resource_state(ResourcePressure::Critical).expect("critical");
+        assert_eq!(mgr.get_status().state, CaptureState::Suspended);
+        for _ in 0..5 {
+            mgr.tick();
+            assert_eq!(mgr.get_status().state, CaptureState::Suspended);
+        }
+        // Só a recuperação autorizada libera o motivo.
+        mgr.apply_resource_state(ResourcePressure::Recovering).expect("recovering");
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn start_under_critical_pressure_is_rejected() {
+        // Item 6/17: inicialização sob pressão crítica → rejeitada (o
+        // orçamento não permite).
+        let (_wm, mgr, id) = started_manager();
+        mgr.apply_resource_state(ResourcePressure::Critical).expect("critical");
+        let err = mgr.start(&id, None, true).expect_err("start sob pressão crítica");
+        assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::ResourceExhausted);
+        assert_eq!(mgr.get_status().state, CaptureState::Idle);
+    }
+
+    #[test]
+    fn manual_pause_during_recovery_is_preserved() {
+        // Item 6/17: pausa manual durante a recuperação → a pausa é
+        // preservada (a recuperação de recursos nunca anula pausa manual).
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        mgr.pause().expect("pause");
+        mgr.apply_resource_state(ResourcePressure::Critical).expect("critical");
+        assert_eq!(mgr.get_status().state, CaptureState::Paused);
+        mgr.apply_resource_state(ResourcePressure::Recovering).expect("recovering");
+        mgr.tick();
+        assert_eq!(mgr.get_status().state, CaptureState::Paused);
+        assert!(mgr.get_status().manual_paused);
+        mgr.resume().expect("resume");
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn backend_disconnected_uses_conservative_policy() {
+        // Item 6/11/17: backend desconectado → política conservadora
+        // (suspensão + bloqueio de novas capturas); reconexão → retomada.
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        mgr.report_backend_unavailable(true).expect("backend off");
+        assert_eq!(mgr.get_status().state, CaptureState::Suspended);
+        mgr.tick();
+        assert_eq!(mgr.get_status().state, CaptureState::Suspended);
+        // Novas capturas bloqueadas enquanto o backend está fora.
+        let err = mgr.start(&id, None, true).expect_err("start com backend fora");
+        assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::ResourceExhausted);
+        mgr.report_backend_unavailable(false).expect("backend on");
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn reselecting_same_window_invalidates_authorization() {
+        // Item 10/17: seleção removida e refeita na mesma janela → a
+        // autorização anterior é invalidada (a sessão é encerrada).
+        let (wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        wm.deselect().expect("deselect");
+        wm.select(&id).expect("select novamente");
+        mgr.tick();
+        assert_eq!(mgr.get_status().state, CaptureState::Idle);
+        assert!(mgr.get_status().session.is_none());
+    }
+
+    #[test]
+    fn resume_after_session_replaced_is_discarded() {
+        // Item 10/17: retomada concorrente com nova sessão → a operação
+        // antiga é descartada (a nova sessão não é afetada).
+        let (_wm, mgr, id) = started_manager();
+        let first = mgr.start(&id, None, true).expect("start A");
+        mgr.pause().expect("pause A");
+        mgr.stop().expect("stop A");
+        let second = mgr.start(&id, None, true).expect("start B");
+        assert_ne!(first.session_id, second.session_id);
+        // A "retomada" da sessão antiga não existe mais: a sessão B está
+        // em CAPTURING, não em PAUSED — a operação é rejeitada.
+        let err = mgr.resume().expect_err("resume da sessão antiga");
+        assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::InvalidState);
+        assert_eq!(mgr.get_status().session.unwrap().session_id, second.session_id);
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn old_configuration_frame_is_discarded() {
+        // Item 9/17: quadro de configuração anterior → descartado (a
+        // geração de configuração é validada, não só as dimensões).
+        let (wm, mgr, id) = {
+            let wm = window_manager_with(vec![RawWindow::test_window(100, 111, "App")]);
+            let window_id = selected_window_id(&wm);
+            wm.select(&window_id).expect("select");
+            let mgr = manager_with_provider(
+                wm.clone(),
+                MockCaptureConfig { stale_generation: true, ..Default::default() },
+            );
+            (wm, mgr, window_id)
+        };
+        let _ = wm;
+        mgr.start(&id, None, true).expect("start");
+        mgr.tick();
+        assert!(mgr.get_statistics().invalid_frames >= 1);
+        assert_eq!(mgr.get_statistics().buffer_usage, 0);
+        assert!(mgr.get_preview_frame().expect("prévia").is_none());
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn resize_during_pause_reconfigures_before_resume() {
+        // Item 9/17: redimensionamento durante a pausa → reconfiguração
+        // ANTES da retomada (o frame pool não fica nas dimensões antigas).
+        let provider = Arc::new(MockWindowProvider::new(vec![RawWindow::test_window(100, 111, "App")]));
+        let wm = Arc::new(WindowManager::with_providers(
+            provider.clone(),
+            Box::new(MockMonitorProvider::dual_different_dpi()),
+            Box::new(NoopHook),
+        ));
+        let id = selected_window_id(&wm);
+        wm.select(&id).expect("select");
+        let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
+        mgr.start(&id, None, true).expect("start");
+        mgr.pause().expect("pause");
+        let mut resized = RawWindow::test_window(100, 111, "App");
+        resized.outer_right = 1300;
+        resized.outer_bottom = 850;
+        resized.client_right = 1300;
+        resized.client_bottom = 850;
+        provider.set_windows(vec![resized]);
+        wm.tick();
+        mgr.tick();
+        assert_eq!(mgr.get_status().state, CaptureState::Paused);
+        assert!(mgr.get_statistics().reconfigurations >= 1);
+        mgr.resume().expect("resume");
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        mgr.tick();
+        assert_eq!(mgr.get_statistics().invalid_frames, 0);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn reconfigure_failure_goes_to_safe_state() {
+        // Item 9/17: falha de reconfiguração → estado seguro (SUSPENDED
+        // com motivo) e nova tentativa após o backoff — nunca volta a
+        // CAPTURING sem confirmação.
+        let provider = Arc::new(MockWindowProvider::new(vec![RawWindow::test_window(100, 111, "App")]));
+        let wm = Arc::new(WindowManager::with_providers(
+            provider.clone(),
+            Box::new(MockMonitorProvider::dual_different_dpi()),
+            Box::new(NoopHook),
+        ));
+        let id = selected_window_id(&wm);
+        wm.select(&id).expect("select");
+        let capture_provider = Arc::new(MockCaptureProvider::new(MockCaptureConfig {
+            fail_reconfigure: true,
+            ..Default::default()
+        }));
+        let mgr = Arc::new(CaptureManager::with_provider(wm.clone(), capture_provider.clone()));
+        mgr.start(&id, None, true).expect("start");
+        let mut resized = RawWindow::test_window(100, 111, "App");
+        resized.outer_right = 1300;
+        resized.outer_bottom = 850;
+        resized.client_right = 1300;
+        resized.client_bottom = 850;
+        provider.set_windows(vec![resized]);
+        wm.tick();
+        mgr.tick();
+        assert_eq!(mgr.get_status().state, CaptureState::Suspended);
+        assert!(!mgr.get_diagnostics().recent_errors.is_empty());
+        // Dentro do backoff (1 s): continua suspensa, sem nova tentativa.
+        mgr.tick();
+        assert_eq!(mgr.get_status().state, CaptureState::Suspended);
+        // Após o backoff, com o provedor recuperado: reconfigura e retoma.
+        capture_provider.set_config(MockCaptureConfig::default());
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        mgr.tick();
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        assert!(mgr.get_statistics().reconfigurations >= 1);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn no_frames_is_not_a_device_error() {
+        // Item 15/17: erro real do dispositivo NÃO é confundido com
+        // ausência de quadro — sem quadros, a sessão continua capturando.
+        let (_wm, mgr, id) = {
+            let wm = window_manager_with(vec![RawWindow::test_window(100, 111, "App")]);
+            let window_id = selected_window_id(&wm);
+            wm.select(&window_id).expect("select");
+            let mgr = manager_with_provider(
+                wm.clone(),
+                MockCaptureConfig { frames_per_poll: 0, ..Default::default() },
+            );
+            (wm, mgr, window_id)
+        };
+        mgr.start(&id, None, true).expect("start");
+        for _ in 0..3 {
+            mgr.tick();
+        }
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        assert_eq!(mgr.get_statistics().buffer_usage, 0);
+        assert!(mgr.get_diagnostics().recent_errors.is_empty());
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn graphics_shutdown_failure_records_diagnostic() {
+        // Item 15/17: falha no encerramento gráfico → diagnóstico registrado.
+        let (_wm, mgr, id) = {
+            let wm = window_manager_with(vec![RawWindow::test_window(100, 111, "App")]);
+            let window_id = selected_window_id(&wm);
+            wm.select(&window_id).expect("select");
+            let mgr = manager_with_provider(
+                wm.clone(),
+                MockCaptureConfig { fail_stop: true, ..Default::default() },
+            );
+            (wm, mgr, window_id)
+        };
+        mgr.start(&id, None, true).expect("start");
+        mgr.stop().expect("stop registra o erro sem propagar");
+        assert!(!mgr.get_diagnostics().recent_errors.is_empty());
+        assert_eq!(mgr.get_status().state, CaptureState::Idle);
+    }
+
+    #[test]
+    fn preview_of_ended_session_is_discarded() {
+        // Item 14/17: prévia de sessão encerrada → descartada.
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        mgr.tick();
+        assert!(mgr.get_preview_frame().expect("prévia").is_some());
+        mgr.stop().expect("stop");
+        assert!(mgr.get_preview_frame().expect("prévia").is_none());
+    }
+
+    #[test]
+    fn presented_frames_are_counted() {
+        // Item 13/17: quadros recebidos, processados e apresentados são
+        // contados separadamente (T1/T3/T4).
+        let (_wm, mgr, id) = started_manager();
+        mgr.start(&id, None, true).expect("start");
+        mgr.tick();
+        let stats = mgr.get_statistics();
+        assert!(stats.received_frames >= 1);
+        assert_eq!(stats.presented_frames, 0);
+        let preview = mgr.get_preview_frame().expect("prévia").expect("quadro");
+        mgr.note_preview_presented(preview.metadata.sequence).expect("note");
+        assert_eq!(mgr.get_statistics().presented_frames, 1);
+        // A latência de captura (T0→T1) não é observável: sempre None.
+        assert_eq!(mgr.get_statistics().capture_latency_ms, None);
+        assert!(mgr.get_statistics().transfer_latency_ms.is_some());
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn invalid_frame_is_discarded_without_ending_session() {
+        // Item 5/15: quadro inválido (formato desconhecido) é descartado
+        // e contado — a sessão continua. O mesmo vale para o erro
+        // `InvalidFrame` devolvido pelo provedor WGC (ContentSize maior
+        // que a textura durante o redimensionamento): só a falha do
+        // dispositivo encerra a sessão.
+        let (wm, mgr, id) = {
+            let wm = window_manager_with(vec![RawWindow::test_window(100, 111, "App")]);
+            let window_id = selected_window_id(&wm);
+            wm.select(&window_id).expect("select");
+            let mgr = manager_with_provider(
+                wm.clone(),
+                MockCaptureConfig { invalid_frames: 1, ..Default::default() },
+            );
+            (wm, mgr, window_id)
+        };
+        let _ = wm;
+        mgr.start(&id, None, true).expect("start");
+        mgr.tick();
+        assert_eq!(mgr.get_statistics().invalid_frames, 1);
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        mgr.tick();
+        assert_eq!(mgr.get_statistics().buffer_usage, 1);
+        mgr.stop().expect("stop");
     }
 }

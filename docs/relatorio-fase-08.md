@@ -186,3 +186,145 @@ Sem medições reais nesta etapa (só Windows). Referências de projeto, não me
 ## 13. Arquivos alterados/criados
 
 Ver o commit de release v0.8.0 (SHA no relatório final da fase). Resumo: módulo Rust `src-tauri/src/capture/` (13 arquivos novos), correções em `src-tauri/src/windows/window_manager.rs`, 12 comandos em `src-tauri/src/main.rs`, frontend de captura (tipos, contratos, serviço, store, hooks, página, 4 componentes), integração Python (`resource_manager.py` + teste novo), versão 0.8.0, `docs/relatorio-fase-08.md`, `RELEASE_NOTES_v0.8.0.md`, `docs/windows.md` e `README.md`.
+
+---
+
+# Adendo — Fase 08.1: Consolidação do motor nativo de captura visual (v0.8.1)
+
+**Versão:** 0.8.1
+**Data:** 2026-12-08
+**Base:** commit `ff16579` ("Captura visual", follow-up do Miguel com as features WinRT/D3D11 reais)
+**Auditoria do Miguel:** 79/100 — correções obrigatórias; Fase 09 NÃO liberada.
+**Ambiente de implementação:** VM Linux sem `cargo` nem toolchain Windows — o código Rust/Windows foi escrito com cuidado, seguindo os padrões dos módulos `capture/` e `windows/` existentes, com provedores simulados para os testes, mas **não foi compilado nem executado aqui**. Ver seção 14.10 (pendências). O registro de homologação Windows da Fase 07.2 (101/101 Rust etc.) está preservado no relatório da Fase 07 e não foi apagado.
+
+## 14.0 Resumo
+
+A Fase 08.1 corrige os quatro problemas mais preocupantes apontados pelo Miguel na auditoria da Fase 08 e o pedido direto dele — a prévia borrada e pouco legível (print da Central de captura: janela WhatsApp 1920×1032, prévia 640×344, quadro #54, row pitch 2560, perfil High 45 FPS, "Amostra atrasada"):
+
+1. **Leitura de memória fora dos limites durante o redimensionamento** (item 5, crítica): `read_frame_pixels` validava pouco antes de copiar.
+2. **Retomada automática sob pressão crítica de recursos** (item 6, crítica): o `tick` seguinte ressuscitava a sessão suspensa.
+3. **Teto estrutural de ~20 FPS** (item 7, alta): `TICK_INTERVAL_MS = 50` limitava todos os perfis (Balanced 30, High 45, Extreme 60).
+4. **Pixels transportados por JSON** (item 8, alta): `capture_get_preview_frame` serializava `Vec<u8>` como array de números (~7,69 MiB/s contra 2,20 MiB/s em binário, a 320×180 e 10 FPS).
+
+**Objetivo central — nitidez da prévia:** a redução da prévia usava amostragem de um único pixel por posição (nearest-neighbor), que borrava texto e criava aliasing; agora usa **média de área** (cada pixel da prévia é a média de todos os pixels de origem do bloco, honrando o `row_pitch` real), a prévia subiu de 320×180 para **640×360**, o canvas desenha na **resolução nativa do quadro sem upscale e sem suavização** (`imageSmoothingEnabled = false`), o transporte é **binário de verdade** e quadros fora de ordem são descartados. O rodapé exibia "v0.4.0 NATIVE" (desatualizado, fixo em `app-shell.tsx`) — corrigido para **v0.8.1**.
+
+**O que NÃO foi reconstruído (item 19):** arquitetura modular Rust, interface `CaptureProvider`, provedores simulados, Capture Manager, máquina de estados, Frame Buffer, preservação de proporção, contratos tipados Rust/Zod, comandos IPC e permissões, eventos, store Zustand, página Capture Management, Arena, reprodução de vídeos locais. Não foram adicionados overlay, reconhecimento por IA ou automação de aplicativos externos. Não há gravação automática da captura em disco.
+
+## 14.1 Segurança de memória das texturas (item 5, crítica)
+
+- `capture_wgc.rs`: nova função pura e independente de plataforma `validate_mapped_frame(texture_w, texture_h, width, height, row_pitch, mapped_ptr_null, max_bytes)` — valida ContentSize contra a textura real, ponteiro mapeado não nulo, `row_pitch ≥ width × 4`, multiplicações com checagem de overflow e teto de alocação; retorna `InvalidFrame` em vez de copiar.
+- `read_frame_pixels` agora recebe `width` (antes `_width`, não usado) e valida dimensões **antes** do mapeamento e pitch/ponteiro/alocação **antes** da cópia; verifica o formato DXGI (`B8G8R8A8_UNORM`); `Unmap` garantido por guarda (`UnmapGuard`, roda no drop).
+- Dimensões incompatíveis → quadro descartado com segurança e reconfiguração solicitada; `validate_frame` não é mais o único guardião (a cópia insegura já teria acontecido).
+- Testes: ContentSize maior que a textura → descarte antes da cópia; ponteiro mapeado nulo → erro controlado; dimensões com overflow → alocação rejeitada.
+
+## 14.2 Suspensão por pressão crítica (item 6, crítica)
+
+- `capture_session.rs`: `auto_suspended: bool` substituído por `suspension_reasons: HashSet<SuspensionReason>` (ManualPause, WindowMinimized, WindowUnavailable, CriticalPressure, BackendUnavailable, AuthorizationRevoked, DeviceFailure, ReconfigureFailed). Uma sessão pode ter vários motivos simultâneos; `can_resume()` só é verdadeiro sem motivos e sem pausa manual.
+- `capture_manager.rs`: `apply_resource_state` usa motivos (CRITICAL/ERROR adicionam `CriticalPressure` e suspendem; RECOVERING o limpa; retomada só via `resume_if_recovered()` quando não há motivos e a revalidação passa). `start()` bloqueia quando a pressão suspende a captura ou o backend está indisponível; `resume()` rejeita sob `CriticalPressure`/`BackendUnavailable` e descarta a operação se a sessão foi substituída durante a revalidação.
+- `resume()` captura (session_id, generation, authorization) antes de liberar o lock e verifica id+geração ao retomar o lock — outra sessão iniciada no intervalo invalida a operação antiga.
+- Testes: pressão crítica por vários ticks → permanece suspensa; início sob pressão crítica → rejeitado; pausa manual durante recuperação → pausa preservada; backend desconectado → política conservadora.
+
+## 14.3 Limite estrutural de FPS (item 7, alta)
+
+- Recepção separada da manutenção: `poll_cycle()` a cada **5 ms** (recepção de quadros, sem revalidação nem estatísticas) e `tick()` de manutenção a cada **50 ms** (revalidação, estatísticas, administração). Não é loop de CPU: cada iteração dorme 5 ms e o scheduler limita o trabalho ao ritmo do perfil.
+- `frame_scheduler.rs`: `should_process` agora avança a fase pelo intervalo em vez de carimbar `now` (corrige a quantização: com grade de 5 ms, 60 FPS/16,67 ms quantizava para 20 ms = 50 FPS; paradas longas reiniciam a fase, sem rajada de recuperação).
+- Com relógio simulado e provedor mock: Balanced sustenta ~30 FPS, Extreme ~60 FPS. Estados INITIALIZING/PAUSED/ERROR do Resource Engine são tratados de forma conservadora (10 FPS; ERROR também com teto 320×320).
+
+## 14.4 Transporte realmente binário (item 8, alta)
+
+- `capture_get_preview_frame` retorna `NativeResult<tauri::ipc::Response>` com corpo `[u32 LE tamanho-do-cabeçalho][cabeçalho JSON][pixels BGRA8]`; corpo vazio = nenhum quadro. Os pixels nunca trafegam como array JSON.
+- Cabeçalho novo `PreviewFrameHeader` (`{ metadata, width, height, row_pitch }`, espelho de `PreviewFrameHeaderSchema` do frontend): os metadados (`PreviewHeaderMetadata`) carregam sequência, sessão, **geração da sessão e geração da configuração** (para o frontend validar antes de apresentar) e as **métricas vivas** no momento da publicação (FPS, descartes, latências, memória alocada). Construído pelo manager em `poll_frame`, com tudo no escopo.
+- Frontend `captureService.ts`: `parsePreviewResponse` valida o layout binário (teto de 64 KiB no cabeçalho, checagens estritas de comprimento e `row_pitch`), corpo vazio → `null`, dados corrompidos → `CaptureContractError`. `PreviewFrame.bytes` é `Uint8Array` (Rust e frontend).
+- **Integração encontrada e corrigida nesta fase:** o frontend esperava o cabeçalho `{ metadata, width, height, row_pitch }` com os campos acima, mas o Rust serializava só o `CaptureFrameMetadata` plano — o Zod rejeitaria todos os quadros. Corrigido no lado Rust (cabeçalho construído no manager, serializado em `main.rs`); o schema do frontend foi mantido como especificado.
+- Dois comandos novos na ACL (`desktop.toml`) e no `generate_handler`: `capture_note_preview_presented { sequence }` (confirma apresentação, T4) e `capture_report_backend_unavailable { unavailable }` (política conservadora; retorna `Ack`, como o frontend espera — o retorno inicial `CaptureStatus` foi corrigido).
+
+## 14.5 Redimensionamento da captura (item 9)
+
+- `ActiveSession` ganha `config_generation: u64` (inicia na revisão da origem, +1 por reconfiguração bem-sucedida); `validate_frame` verifica a geração — quadros de configuração anterior são descartados.
+- `reconfigure_for_geometry` retorna `bool`, funciona em Capturing/Suspended/Paused, limpa buffers + transporte no sucesso e incrementa `config_generation`; na falha vai para estado seguro (Capturing → Suspended com motivo `ReconfigureFailed`, Paused/Suspended preservados) com backoff de 1 s para nova tentativa.
+- `resume()` reconfigura antes de retomar quando a geometria mudou durante a pausa (falha → permanece Paused).
+- `MockCaptureSession` rastreia `geometry_revision` (+1 por reconfiguração; `stale_generation` emite geração−1 para testar descarte).
+- Testes: quadro de configuração anterior → descartado; redimensionamento durante pausa → reconfiguração antes da retomada; falha de reconfiguração → estado seguro.
+
+## 14.6 Autorização e identidade da sessão (item 10, crítica)
+
+- `AuthorizedSource` ganha `pid: u32`, `identity_generation: u32` e `selection_generation: u64`; `revalidate_source` compara window_id, HWND, PID, geração da identidade e geração da seleção — qualquer divergência → `IdentityChanged`.
+- `window_manager.rs`: `selection_generation()` público; `mark_selected_lost` agora recebe a geração e verifica `selection_still_current(identity, generation)` no caminho final de invalidação (antes verificava só a identidade).
+- Seleção removida e refeita na mesma janela (mesmo window_id, nova seleção) invalida a autorização anterior — testado.
+- `resume`/`apply_resource_state`: operação descartada se a sessão foi substituída durante a revalidação — testado.
+
+## 14.7 Integração com o Resource Management Engine (item 11)
+
+- Python: `visual_capture` agora é registrado **INACTIVE** (operacional=False, 0 MB) no `start()` do engine, em vez de ACTIVE/50 MB fixos. Novo método `ResourceManager.update_visual_capture(state, ram_mb, vram_mb, session_id)` (sob o lock do engine) com estados INACTIVE/INITIALIZING/ACTIVE/SUSPENDED/ENDED; ACTIVE concede RAM/VRAM pedidas limitadas ao orçamento restante da última avaliação; SUSPENDED mantém o registro visível com operacional=False e RAM/VRAM retidas; ENDED volta a INACTIVE/0 MB.
+- Novo endpoint **`POST /api/v1/resources/consumers/visual_capture/state`** (token `X-Nexa-Token` via `require_session_token`; 401 sem token, 422 para estado inválido), com `VisualCaptureState`/`VisualCaptureStateRequest` em `schemas/resources.py` e 14 testes novos.
+- **Ligação frontend ↔ Python (faltava):** o endpoint existia mas nada o chamava. A store agora informa o estado real da sessão ao registro (`resourcesApi.reportVisualCaptureState`, via `backend_post` autenticado — o token nunca sai do Rust): INITIALIZING ao iniciar, ACTIVE/SUSPENDED/ENDED nas transições de `applyCaptureEvent` (fire-and-forget, falha nunca quebra a captura, só envia quando o par estado+sessão muda). RAM enviada = `allocated_memory_bytes` medido; VRAM = 0 (não medido no frontend).
+- Rust: `ResourcePressure` ganha `Initializing`, `Paused`, `Error` + `from_operational_state`; `suspends_capture()` é verdadeiro só para Critical/Error. `ResourcePressureSchema` (Zod) e `ResourceOperationalStateSchema` aceitam os três estados novos; `ConsumerModuleEntrySchema.state` aceita INACTIVE/INITIALIZING/SUSPENDED (o registro agora os devolve).
+- Hook `useCaptureResourceSync`: comportamento conservador — sem `resourcesStatus` ou com telemetria defasada, avisa o manager com `capture_report_backend_unavailable(true)` e **não aplica NORMAL inventado**; quando a telemetria volta, reporta `false` e aplica o estado real. Mapeamento: INITIALIZING→NORMAL, PAUSED→nada (mantém o último), ERROR→DEGRADED (sem suspender por conta própria).
+- **Pendente (não implementado):** o enum do engine tem o estado ERROR, mas nem o analisador nem o controlador o emitem — o backend nunca emite ERROR hoje. Perfil efetivo, limite de FPS e restrições térmicas continuam aplicados pelo lado Rust, não empurrados para o registro.
+
+## 14.8 Otimização de RAM e VRAM (item 12)
+
+- `capture_wgc.rs`: textura de staging **reutilizada** enquanto formato e dimensões forem compatíveis (invalidada na reconfiguração); antes, uma nova por quadro.
+- `frame_buffer.rs`: `with_budget(capacity, max_bytes)` / `set_max_bytes()`; `push()` recusa um quadro que sozinho excede o teto de bytes (contado como descarte) — limite em bytes, além da quantidade de posições.
+- `capture_manager.rs`: custo da sessão validado **antes** de criar a sessão do provedor (`estimate_session_bytes`, matemática com checagem de overflow, `None` acima do teto `MAX_CAPTURE_BYTES = 256 MiB`); prévia publicada a partir dos bytes já armazenados no buffer, sem clone extra; `allocated_bytes()` = buffer + transporte + nativo (staging), usado por `get_statistics`, `tick` e `update_config` (que também atualiza o teto de bytes).
+- `MockCaptureSession.native_bytes()` devolve `width × height × 4` (staging simulado). Sem CUDA, PyTorch ou bibliotecas pesadas; redução na GPU não introduzida (sem benefício real medido).
+
+## 14.9 Confiabilidade das métricas (item 13)
+
+- Pontos de medição: T0 produção nativa (não observável — o WGC não expõe timestamp de produção; `capture_latency_ms` é sempre `None`, nunca zero), T1 recepção, T2 transferência GPU→CPU (duração da chamada ao provedor, `transfer_latency_ms`), T3 processamento concluído, T4 apresentação no canvas (`note_preview_presented`).
+- Contagens separadas: recebidos (`record_received`), processados, apresentados (`record_presented`, confirmado pelo frontend após desenhar), descartados (buffer + inválidos). `capture_fps` = quadros recebidos; `processing_fps` = quadros processados — fluxos distintos, não o mesmo contador.
+- `CaptureFrameMetadata` e `CaptureStatistics` ganham `transfer_latency_ms`, `received_frames`, `presented_frames`; `presented_at` é marcado no `take_preview`, não na publicação.
+
+## 14.10 Concorrência da prévia e do Zustand (item 14)
+
+- `useCaptureStore.requestPreviewFrame`: **single-flight** (uma operação pendente por consumidor; novas chamadas retornam a mesma promise); geração local invalida requisições pendentes em pausa/encerramento/nova sessão; valida Session ID **e geração da sessão** antes de apresentar; geração de configuração tratada como **monotônica** (quadro de geração menor que a maior já aceita é quadro velho — descarta; maior é a configuração atual — aceita). **Correção de semântica feita nesta fase:** o código comparava `config_generation` com `session.generation` — contagens independentes, o que descartaria quadros válidos; corrigido na store e no `CapturePreview`, com testes reescritos para a semântica correta.
+- `CapturePreview.tsx`: single-flight próprio no intervalo de 100 ms, canvas na resolução nativa do quadro sem upscale e sem suavização, `notePreviewPresented` após desenhar, rastreamento local de sequência/sessão/geração de configuração reiniciado em pausa/fim/desmontagem.
+- `previewConfigGeneration` no estado da store (reiniciado em início/pausa/encerramento/limpeza de prévia); revisão Zustand continua vindo do backend nativo (sem `prev.revision + 1` artificial); listeners limpos inclusive em falhas de inicialização.
+
+## 14.11 Ciclo de vida do dispositivo gráfico (item 15)
+
+- `capture_wgc.rs`: `try_next_frame` distingue **dispositivo removido** (`GetDeviceRemovedReason` → `DeviceFailed`, erro controlado com fim de sessão) de **ausência de quadro** (aguardar); `stop()` coleta falhas de `Close` (sessão e pool) em diagnóstico verificável, em vez de descartá-las.
+- `capture_device.rs`: `ensure_com_initialized()` (COM multithread, `S_FALSE` aceito) chamado no `new()` do WGC e na thread de captura; `probe_wgc()` valida a disponibilidade do WGC explicitamente (antes, a disponibilidade do D3D11 era usada como indicação).
+- `capture_manager.rs`: `shutdown()` com join limitado a **5 s** e diagnóstico se a thread não terminar (garantias de encerramento verificável da Fase 07.2 preservadas).
+- Testes: erro real do dispositivo não confundido com ausência de quadro; falha no encerramento gráfico → diagnóstico registrado.
+
+## 14.12 Testes — resultados reais desta etapa
+
+### Executados aqui (ambiente Linux)
+
+| Suíte | Resultado |
+|---|---|
+| vitest (suite completa) | **157/157 passando** (eram 144; +13: prévia binária, store com gerações, contratos; 3 testes de janela atualizados para o contrato 0.8.1) |
+| `tsc --noEmit` | **limpo, 0 erros** (2 erros corrigidos durante a fase: `ResourcePressure` sem os estados novos; `toVisualCaptureState` sem retorno exaustivo) |
+| eslint (arquivos tocados) | **limpo** (2 erros de formatação prettier corrigidos com `--fix`) |
+| pytest (backend, venv `/tmp/nexa-venv`) | **73/73 passando** (eram 59; +14 novos do consumidor `visual_capture`) |
+| ruff (arquivos Python tocados) | **limpo** |
+| `bun run desktop:frontend` (`vite build --config vite.desktop.config.ts`) | **build OK** (3,39 s) |
+
+Os testes obrigatórios do item 17 foram cobertos: ContentSize maior que textura → descarte antes da cópia; ponteiro mapeado inválido → erro controlado; dimensões com overflow → alocação rejeitada; pressão crítica por vários ticks → permanece suspensa; início sob pressão crítica → rejeitado; pausa manual durante recuperação → pausa preservada; backend desconectado → política conservadora; seleção removida e refeita na mesma janela → autorização anterior invalidada; retomada concorrente com nova sessão → operação antiga descartada; quadro de configuração anterior → descartado; redimensionamento durante pausa → reconfiguração antes da retomada; falha de reconfiguração → estado seguro; buffer acima do orçamento → alocação impedida; Balanced com provedor simulado → ~30 FPS; Extreme com provedor simulado → ~60 FPS; resposta de prévia fora de ordem → descartada; prévia de sessão encerrada → descartada; erro real do dispositivo → não confundido com ausência de quadro; falha no encerramento gráfico → diagnóstico registrado; consumidor inativo → Resource Registry reflete inatividade.
+
+### Não executados aqui — PENDENTES de homologação no Windows
+
+- **`cargo test`** (55+ testes Rust escritos nos módulos `capture/`/`windows` nas Fases 08/08.1, incluindo os 14 novos do item 17 — **não considerar aprovados antes da execução**; sem `cargo` nesta VM).
+- **`cargo check --locked`** (inclui as novas features do crate `windows` e as APIs WinRT/D3D11 de `capture_wgc.rs` / `capture_device.rs`, cujos nomes e assinaturas não puderam ser verificados sem cargo).
+- **Build Tauri Windows** (`.exe` + instalador NSIS) e verificação da ACL dos 14 comandos `capture_*`.
+- **Testes de integração no Windows** (janela real, WGC real, minimização/restauração/redimensionamento reais, prévia real 1920×1032 → 640×344 com o print do Miguel como referência).
+- **Medições reais de desempenho** (metas do item 18: inicialização < 2 s; Low 15 FPS; Balanced 30 FPS se sustentável; Extreme 60 FPS experimentais; latência < 20 ms; CPU adicional em Low < 5 p.p.; RAM adicional em Low < 50 MB; até 3 buffers; memória gráfica medida separadamente; estabilidade 30 min; zero sessões abandonadas; zero processos/WebSockets adicionais). **Nenhum número foi inventado.**
+
+O checklist de homologação está em `docs/windows.md` (seção "Homologação da Fase 08" — aplicar também à 08.1).
+
+## 14.13 Consumo antes/depois da ativação da captura
+
+Sem medições reais nesta etapa (só Windows). Referências de projeto, não medidas:
+
+- **Antes da ativação:** `visual_capture` registrado **INACTIVE**, 0 MB (antes: ACTIVE/50 MB fixos mesmo sem sessão); sem sessão de captura, sem buffers alocados, sem thread de captura.
+- **Depois da ativação (projeto):** orçamento validado antes de criar a sessão (teto 256 MiB); buffers limitados a 3 posições por padrão (máx. 8) **e** por teto de bytes; staging reutilizado; prévia 640×360 binária a 10 FPS (2,20 MiB/s no formato de referência 320×180; em 640×360 o volume é proporcionalmente maior, mas binário — sem o multiplicador ~3,5× do JSON); duas threads de fundo com ritmos separados (recepção 5 ms + manutenção 50 ms); zero processos permanentes adicionais; zero WebSockets adicionais.
+- **Comparar no Windows:** medir RAM/CPU/VRAM do processo antes de iniciar a captura e durante uma sessão Low/Balanced de 30 min (com a janela de teste do print: WhatsApp 1920×1032), e registrar os valores aqui — sem substituir estas referências por medições que não foram feitas.
+
+## 14.14 Versão padronizada (0.8.1)
+
+`src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.lock` (só a entrada do pacote `nexa-ai-player`), `src-tauri/src/backend_bridge.rs` (`EXPECTED_BACKEND_VERSION` / `EXPECTED_PROTOCOL_VERSION` + testes), `src-tauri/src/capture/capture_types.rs` (`CAPTURE_CONTRACT_VERSION`), `src/shared/captureContracts.ts` (`CAPTURE_CONTRACT_VERSION`), `src/shared/windowContracts.ts` (`WINDOW_CONTRACT_VERSION`), `src-tauri/src/windows/window_types.rs` (`WINDOW_CONTRACT_VERSION`), `src-tauri/src/windows/window_manager.rs` (teste), `backend/app/core/config.py` (`app_version`, `protocol_version`), `backend/app/schemas/resources.py` (`contract_version`), `src/shared/backendBridge.ts` (`CONTRACT_VERSION`, `expectedVersion`, `appVersion`), `src/telemetry/monitoring-page.tsx` (fallback), `README.md`, `backend/README.md`, testes que afirmam a versão, `src/components/nexa/app-shell.tsx` (rodapé v0.4.0 → v0.8.1). O histórico em `docs/relatorio-fase-08.md` (Fase 08, v0.8.0) e o `RELEASE_NOTES_v0.8.0.md` foram preservados.
+
+## 14.15 Arquivos alterados/criados (Fase 08.1)
+
+Ver o commit de release v0.8.1 (SHA no relatório final da fase). Resumo: rework do núcleo Rust `src-tauri/src/capture/` (tipos, sessão, estatísticas, buffer, transporte, scheduler, engine, validador, dispositivo, WGC, manager), 2 comandos novos em `src-tauri/src/main.rs` + ACL, `window_manager.rs` (geração de seleção), frontend de captura (serviço binário, contratos, store com gerações, prévia nítida, hook conservador, ligação ao Resource Registry, rodapé), integração Python (registro INACTIVE, `update_visual_capture`, endpoint de estado, 2 arquivos de teste), versão 0.8.1, `docs/relatorio-fase-08.md` (este adendo), `RELEASE_NOTES_v0.8.1.md` e READMEs.

@@ -29,8 +29,8 @@ use tokio_tungstenite::{
 
 pub const BACKEND_HOST: &str = "127.0.0.1";
 pub const BACKEND_PORT: u16 = 8765;
-pub const EXPECTED_BACKEND_VERSION: &str = "0.8.0";
-pub const EXPECTED_PROTOCOL_VERSION: &str = "0.8.0";
+pub const EXPECTED_BACKEND_VERSION: &str = "0.8.1";
+pub const EXPECTED_PROTOCOL_VERSION: &str = "0.8.1";
 pub const MAX_LOG_ENTRIES: usize = 500;
 pub const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 
@@ -2636,7 +2636,7 @@ mod tests {
 
     #[test]
     fn test_backend_version_validation() {
-        assert!(validate_backend_version("0.8.0").is_ok());
+        assert!(validate_backend_version("0.8.1").is_ok());
         let err = validate_backend_version("0.1.0").unwrap_err();
         assert_eq!(err.code, "VERSION_MISMATCH");
         assert!(err.is_permanent());
@@ -2650,7 +2650,7 @@ mod tests {
             "sequence": 7,
             "instance_id": "inst-abc",
             "pid": 1234,
-            "protocol_version": "0.8.0",
+            "protocol_version": "0.8.1",
             "metrics": {
                 "timestamp": "2026-01-01T00:00:00Z",
                 "cache": {},
@@ -2673,7 +2673,7 @@ mod tests {
             "status": "ok",
             "id": "hb-1-1",
             "instance_id": "inst-abc",
-            "protocol_version": "0.8.0",
+            "protocol_version": "0.8.1",
             "pid": 1234,
             "timestamp": "2026-01-01T00:00:00Z"
         })
@@ -2692,7 +2692,7 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = [0u8; 512];
                 let _ = stream.read(&mut buf).await;
-                let body = r#"{"name":"nexa-backend","version":"0.8.0","environment":"dev"}"#;
+                let body = r#"{"name":"nexa-backend","version":"0.8.1","environment":"dev"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -2867,7 +2867,7 @@ mod tests {
             "sequence": 12,
             "instance_id": "inst-hw-1",
             "pid": 4321,
-            "protocol_version": "0.8.0",
+            "protocol_version": "0.8.1",
             "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
             "services": {},
             "hardware": base_hardware
@@ -2909,7 +2909,7 @@ mod tests {
                 "sequence": 13,
                 "instance_id": "inst-hw-1",
                 "pid": 4321,
-                "protocol_version": "0.8.0",
+                "protocol_version": "0.8.1",
                 "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
                 "services": {},
                 "hardware": invalid_hw
@@ -3049,7 +3049,7 @@ mod tests {
     #[test]
     fn test_telemetry_resources_contract_validation() {
         let summary = serde_json::json!({
-            "contract_version": "0.8.0",
+            "contract_version": "0.8.1",
             "operational_state": "NORMAL",
             "selection_mode": "Automatic",
             "hardware_tier": "Balanced",
@@ -3085,7 +3085,7 @@ mod tests {
             "sequence": 9,
             "instance_id": "inst-res-1",
             "pid": 777,
-            "protocol_version": "0.8.0",
+            "protocol_version": "0.8.1",
             "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
             "services": {},
             "resources": summary
@@ -3101,7 +3101,7 @@ mod tests {
         bad_type["target_fps"] = serde_json::json!("trinta");
         let pkt_bad_type = serde_json::json!({
             "type": "telemetry", "timestamp": "2026-01-01T00:00:00Z", "sequence": 10,
-            "instance_id": "inst-res-1", "pid": 777, "protocol_version": "0.8.0",
+            "instance_id": "inst-res-1", "pid": 777, "protocol_version": "0.8.1",
             "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
             "services": {}, "resources": bad_type
         })
@@ -3112,7 +3112,7 @@ mod tests {
         bad_version["contract_version"] = serde_json::json!("0.6.1");
         let pkt_bad_version = serde_json::json!({
             "type": "telemetry", "timestamp": "2026-01-01T00:00:00Z", "sequence": 11,
-            "instance_id": "inst-res-1", "pid": 777, "protocol_version": "0.8.0",
+            "instance_id": "inst-res-1", "pid": 777, "protocol_version": "0.8.1",
             "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
             "services": {}, "resources": bad_version
         })
@@ -3123,7 +3123,7 @@ mod tests {
         bad_seq["evaluation_sequence"] = serde_json::json!(0);
         let pkt_bad_seq = serde_json::json!({
             "type": "telemetry", "timestamp": "2026-01-01T00:00:00Z", "sequence": 12,
-            "instance_id": "inst-res-1", "pid": 777, "protocol_version": "0.8.0",
+            "instance_id": "inst-res-1", "pid": 777, "protocol_version": "0.8.1",
             "metrics": { "timestamp": "2026-01-01T00:00:00Z", "cache": {}, "cpu": {}, "ram": {}, "process": {}, "backend": {}, "gpu": {} },
             "services": {}, "resources": bad_seq
         })

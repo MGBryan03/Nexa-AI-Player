@@ -38,6 +38,13 @@ impl FrameScheduler {
 
     /// Decide se um quadro pode ser processado agora (controle de FPS).
     /// O primeiro quadro após a criação/reconfiguração sempre passa.
+    ///
+    /// Fase 08.1 (item 7): a fase avança pelo INTERVALO, não pelo
+    /// instante atual — com o ciclo de recepção de 5 ms, fixar a fase em
+    /// `now` quantizaria 60 FPS (16,67 ms) para 20 ms (50 FPS) e 30 FPS
+    /// (33,33 ms) para 35 ms. Avançar a fase pelo intervalo mantém a
+    /// taxa média (60 FPS e 30 FPS sustentados). Um atraso grande
+    /// (thread pausada) reinicia a fase, sem rajada de recuperação.
     pub fn should_process(&mut self, now: Instant) -> bool {
         match self.last_processed {
             None => {
@@ -45,8 +52,14 @@ impl FrameScheduler {
                 true
             }
             Some(last) => {
-                if now.duration_since(last) >= self.interval() {
-                    self.last_processed = Some(now);
+                let interval = self.interval();
+                let due = last + interval;
+                if now >= due {
+                    self.last_processed = if now.duration_since(last) > interval * 4 {
+                        Some(now)
+                    } else {
+                        Some(due)
+                    };
                     true
                 } else {
                     false
@@ -91,12 +104,19 @@ pub fn effective_config(requested: &CaptureConfig, pressure: ResourcePressure) -
         ResourcePressure::Recovering => {
             effective.target_fps = profile_fps.min(15);
         }
+        // Fase 08.1 (item 11): INITIALIZING e PAUSED não suspendem a
+        // captura, mas operam no mínimo conservador até o motor
+        // estabilizar; ERROR é tratado como DEGRADED aqui — a suspensão
+        // é decidida pelo manager (`ResourcePressure::suspends_capture`).
+        ResourcePressure::Initializing | ResourcePressure::Paused | ResourcePressure::Error => {
+            effective.target_fps = 10;
+        }
     }
     // Teto de dimensões do perfil efetivo (DEGRADED/CRITICAL: 320×320);
     // a saída nunca excede o solicitado nem o teto, sempre com a
     // proporção original preservada.
     let (cap_w, cap_h) = match pressure {
-        ResourcePressure::Degraded | ResourcePressure::Critical => (320, 320),
+        ResourcePressure::Degraded | ResourcePressure::Critical | ResourcePressure::Error => (320, 320),
         _ => (limit_w, limit_h),
     };
     let (w, h) = scale_to_limit(requested.max_width, requested.max_height, cap_w, cap_h);
@@ -155,5 +175,58 @@ mod tests {
         };
         let degraded = effective_config(&requested, ResourcePressure::Degraded);
         assert_eq!(degraded.target_fps, 10);
+    }
+
+    #[test]
+    fn scheduler_supports_30_fps_balanced_with_simulated_clock() {
+        // Fase 08.1 (item 7/17): com o ciclo de recepção separado da
+        // manutenção (5 ms), o scheduler sustenta 30 FPS (Balanced) —
+        // o teto antigo de 20 FPS do tick de 50 ms não existe mais.
+        let mut scheduler = FrameScheduler::new(30);
+        let start = Instant::now();
+        let mut accepted = 0u32;
+        // 1 s de ciclos de 5 ms (200 ciclos), como a thread de fundo.
+        for i in 0..200 {
+            let now = start + Duration::from_millis(i * 5);
+            if scheduler.should_process(now) {
+                accepted += 1;
+            }
+        }
+        assert!((29..=31).contains(&accepted), "aceitos: {accepted} (esperado ~30)");
+    }
+
+    #[test]
+    fn scheduler_supports_60_fps_extreme_with_simulated_clock() {
+        // Fase 08.1 (item 7/17): perfil Extreme sustenta 60 FPS com o
+        // ciclo de recepção de 5 ms.
+        let mut scheduler = FrameScheduler::new(60);
+        let start = Instant::now();
+        let mut accepted = 0u32;
+        for i in 0..200 {
+            let now = start + Duration::from_millis(i * 5);
+            if scheduler.should_process(now) {
+                accepted += 1;
+            }
+        }
+        assert!((58..=61).contains(&accepted), "aceitos: {accepted} (esperado ~60)");
+    }
+
+    #[test]
+    fn new_engine_states_use_conservative_effective_config() {
+        // Fase 08.1 (item 11): INITIALIZING/PAUSED/ERROR aceitos, com
+        // configuração efetiva mínima e conservadora.
+        let requested = CaptureConfig {
+            profile: CaptureProfile::Balanced,
+            target_fps: 30,
+            max_width: 640,
+            max_height: 640,
+            max_buffers: 3,
+            preserve_aspect_ratio: true,
+        };
+        assert_eq!(effective_config(&requested, ResourcePressure::Initializing).target_fps, 10);
+        assert_eq!(effective_config(&requested, ResourcePressure::Paused).target_fps, 10);
+        let error = effective_config(&requested, ResourcePressure::Error);
+        assert_eq!(error.target_fps, 10);
+        assert_eq!((error.max_width, error.max_height), (320, 320));
     }
 }

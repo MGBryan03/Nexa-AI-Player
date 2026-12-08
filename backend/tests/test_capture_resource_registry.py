@@ -1,10 +1,11 @@
 """Testes do registro do Capture Manager como consumidor de recursos.
 
-Fase 08 (itens 16 e 24): o Capture Manager (Rust, desktop) passa a ser
-um consumidor efetivo no Resource Registry — prioridade P2, estado
-operacional e orçamento de 50 MB de RAM (meta do item 24 para o perfil
-Low) — durante todo o ciclo de vida do app, e não só enquanto a página
-de captura está aberta. O Python nunca faz uma segunda captura
+Fase 08 (itens 16 e 24) / Fase 08.1 (item 11): o Capture Manager (Rust,
+desktop) é um consumidor efetivo no Resource Registry — prioridade P2 —
+mas o registro nasce INATIVO (0 MB) em ``start()``: sem nenhuma sessão
+de captura ativa não há captura consumindo RAM/VRAM. O registro só
+passa a ACTIVE quando uma sessão real começa, via
+``update_visual_capture``. O Python nunca faz uma segunda captura
 independente da mesma janela.
 """
 
@@ -77,16 +78,21 @@ def test_registry_reset_restores_planned_state():
 
 
 @pytest.mark.anyio
-async def test_engine_start_registers_visual_capture():
+async def test_engine_start_registers_visual_capture_inactive():
     engine = ResourceManagementEngine(metrics_provider=_FailingMetrics())
     try:
         await engine.start()
         capture = _visual_capture(engine.registry)
         assert capture.implemented is True
-        assert capture.operational is True
-        assert capture.state == "ACTIVE"
+        assert capture.operational is False
+        assert capture.state == "INACTIVE"
         assert capture.priority == TaskPriority.P2
-        assert capture.granted_ram_mb == 50.0
+        assert capture.requested_ram_mb == 0.0
+        assert capture.granted_ram_mb == 0.0
+        assert capture.requested_vram_mb == 0.0
+        assert capture.granted_vram_mb == 0.0
+        # Sem sessão de captura, nada é alocado ao consumidor.
+        assert engine.registry.total_allocated_ram_mb() == 10.0  # só o Window Manager
         # O Window Manager continua registrado (Fase 07.1).
         window_manager = next(
             c for c in engine.registry.list_consumers() if c.module_id == "window_manager"

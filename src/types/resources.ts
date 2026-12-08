@@ -146,6 +146,9 @@ export interface ConsumerModuleEntry {
 export type SchedulerLifecycleState =
   "INITIALIZING" | "RUNNING" | "PAUSED" | "STOPPING" | "STOPPED";
 
+/** Fase 08.1 (item 11) — estados do ciclo de vida da captura visual. */
+export type VisualCaptureState = "INACTIVE" | "INITIALIZING" | "ACTIVE" | "SUSPENDED" | "ENDED";
+
 export interface SchedulerStatsSnapshot {
   lifecycle_state: SchedulerLifecycleState;
   max_queue_size: number;

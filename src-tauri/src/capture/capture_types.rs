@@ -18,8 +18,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Versão do contrato de captura (padronizada com a versão do app, 0.8.0).
-pub const CAPTURE_CONTRACT_VERSION: &str = "0.8.0";
+/// Versão do contrato de captura (padronizada com a versão do app, 0.8.1).
+pub const CAPTURE_CONTRACT_VERSION: &str = "0.8.1";
 
 /// Buffers de aplicação por padrão (item 24: até 3 por padrão).
 pub const DEFAULT_BUFFER_SLOTS: usize = 3;
@@ -30,11 +30,23 @@ pub const MAX_BUFFER_SLOTS: usize = 8;
 /// Prévia visual: dimensões máximas do transporte binário limitado
 /// (item 19). A prévia é reduzida (sem distorção — proporção preservada)
 /// e servida sob demanda, nunca como fluxo contínuo de quadros completos.
-pub const PREVIEW_MAX_WIDTH: u32 = 320;
-pub const PREVIEW_MAX_HEIGHT: u32 = 180;
+///
+/// Fase 08.1 (item 8 + pedido do Miguel): a prévia de 320×180 borrava o
+/// texto da janela capturada. O teto sobe para 640×360 — a mesma
+/// proporção da prévia 640×344 vista no print do Windows — com redução
+/// por média de área (preserva texto e detalhes) em vez de amostragem de
+/// um único pixel por posição.
+pub const PREVIEW_MAX_WIDTH: u32 = 640;
+pub const PREVIEW_MAX_HEIGHT: u32 = 360;
 
-/// Teto de bytes de uma prévia (320 × 180 BGRA8).
+/// Teto de bytes de uma prévia (640 × 360 BGRA8).
 pub const MAX_PREVIEW_BYTES: usize = (PREVIEW_MAX_WIDTH as usize) * (PREVIEW_MAX_HEIGHT as usize) * 4;
+
+/// Orçamento total de uma sessão de captura (Fase 08.1, item 12):
+/// quadro nativo + textura de staging + buffers processados + prévia.
+/// Uma sessão cujo custo estimado exceda este teto é recusada antes de
+/// qualquer alocação (`ResourceExhausted`).
+pub const MAX_CAPTURE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Taxa máxima da prévia (quadros por segundo servidos ao frontend).
 pub const PREVIEW_MAX_FPS: u32 = 10;
@@ -81,6 +93,9 @@ pub fn can_transition(from: CaptureState, to: CaptureState) -> bool {
         | (Capturing, Stopping)
         | (Capturing, Error) => true,
         (Paused, Capturing) | (Paused, Stopping) | (Paused, Error) => true,
+        // Fase 08.1 (item 9): redimensionamento durante a pausa reconfigura
+        // o frame pool ANTES da retomada — Paused ↔ Reconfiguring existe.
+        (Paused, Reconfiguring) | (Reconfiguring, Paused) => true,
         (Suspended, Capturing)
         | (Suspended, Reconfiguring)
         | (Suspended, Stopping)
@@ -137,6 +152,12 @@ pub enum FrameAvailability {
 }
 
 /// Pressão operacional do Resource Management Engine (item 16).
+///
+/// Fase 08.1 (item 11): o contrato aceita TODOS os estados do motor —
+/// incluindo `INITIALIZING`, `PAUSED` e `ERROR`, que antes eram
+/// rejeitados. `INITIALIZING` e `PAUSED` não suspendem a captura por si
+/// (o motor está iniciando ou pausou cargas opcionais P3/P4; a captura é
+/// P2); `ERROR` é tratado com a política conservadora (como `CRITICAL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ResourcePressure {
@@ -145,12 +166,16 @@ pub enum ResourcePressure {
     Degraded,
     Critical,
     Recovering,
+    Initializing,
+    Paused,
+    Error,
 }
 
 impl ResourcePressure {
     /// Converte o estado operacional do backend (`NORMAL`, `CONSTRAINED`,
-    /// `DEGRADED`, `CRITICAL`, `RECOVERING`) — qualquer outro valor é
-    /// rejeitado pelo chamador, nunca presumido como `NORMAL`.
+    /// `DEGRADED`, `CRITICAL`, `RECOVERING`, `INITIALIZING`, `PAUSED`,
+    /// `ERROR`) — qualquer outro valor é rejeitado pelo chamador, nunca
+    /// presumido como `NORMAL`.
     pub fn from_operational_state(value: &str) -> Option<Self> {
         match value {
             "NORMAL" => Some(ResourcePressure::Normal),
@@ -158,7 +183,61 @@ impl ResourcePressure {
             "DEGRADED" => Some(ResourcePressure::Degraded),
             "CRITICAL" => Some(ResourcePressure::Critical),
             "RECOVERING" => Some(ResourcePressure::Recovering),
+            "INITIALIZING" => Some(ResourcePressure::Initializing),
+            "PAUSED" => Some(ResourcePressure::Paused),
+            "ERROR" => Some(ResourcePressure::Error),
             _ => None,
+        }
+    }
+
+    /// Estados que suspendem a captura com política conservadora.
+    pub fn suspends_capture(self) -> bool {
+        matches!(self, ResourcePressure::Critical | ResourcePressure::Error)
+    }
+}
+
+/// Motivo de suspensão de uma sessão (Fase 08.1, item 6).
+///
+/// Uma sessão pode ter VÁRIOS motivos simultâneos; a retomada só ocorre
+/// quando NENHUM motivo permanece. Cada motivo tem sua própria condição
+/// de liberação — a pausa manual só é liberada por ação explícita do
+/// usuário, a pressão crítica só pela recuperação autorizada do Resource
+/// Engine, e assim por diante. A suspensão automática de um motivo NUNCA
+/// anula outro motivo (ex.: a recuperação de recursos não libera uma
+/// pausa manual feita durante a recuperação).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SuspensionReason {
+    /// Pausa solicitada pelo usuário (só ação explícita do usuário libera).
+    ManualPause,
+    /// Janela minimizada (restauração + revalidação liberam).
+    WindowMinimized,
+    /// Janela oculta/indisponível (disponibilidade confirmada libera).
+    WindowUnavailable,
+    /// Pressão crítica de recursos (recuperação autorizada pelo Resource
+    /// Engine libera).
+    CriticalPressure,
+    /// Backend desconectado (reconexão + telemetria válida liberam).
+    BackendUnavailable,
+    /// Autorização revogada (nova autorização explícita libera — na
+    /// prática, a sessão é encerrada; o motivo fica registrado).
+    AuthorizationRevoked,
+    /// Falha do dispositivo gráfico (recuperação controlada ou nova sessão).
+    DeviceFailure,
+    /// Falha de reconfiguração do frame pool (nova tentativa com sucesso).
+    ReconfigureFailed,
+}
+
+impl SuspensionReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            SuspensionReason::ManualPause => "pausa manual",
+            SuspensionReason::WindowMinimized => "janela minimizada",
+            SuspensionReason::WindowUnavailable => "janela indisponível",
+            SuspensionReason::CriticalPressure => "pressão crítica de recursos",
+            SuspensionReason::BackendUnavailable => "backend indisponível",
+            SuspensionReason::AuthorizationRevoked => "autorização revogada",
+            SuspensionReason::DeviceFailure => "falha do dispositivo gráfico",
+            SuspensionReason::ReconfigureFailed => "falha de reconfiguração",
         }
     }
 }
@@ -186,7 +265,18 @@ pub struct CaptureFrameMetadata {
     pub row_pitch: u32,
     pub buffer_size: u64,
     /// Latência observável da captura (provedor → recebimento).
+    ///
+    /// Fase 08.1 (item 13): o WGC não expõe o timestamp de produção
+    /// nativa (T0), então esta latência NÃO é observável e permanece
+    /// `None` — nunca zero como substituto. A latência observável da
+    /// transferência GPU→CPU é `transfer_latency_ms`.
     pub capture_latency_ms: Option<f64>,
+    /// Latência da chamada ao provedor (leitura da textura GPU→CPU, T1→T2).
+    pub transfer_latency_ms: Option<f64>,
+    /// Quadros recebidos do provedor nesta sessão (contagem real).
+    pub received_frames: u64,
+    /// Quadros apresentados na prévia nesta sessão (contagem real).
+    pub presented_frames: u64,
     pub geometry_revision: u64,
     pub availability: FrameAvailability,
 }
@@ -286,6 +376,97 @@ pub fn frame_buffer_bytes(width: u32, height: u32) -> u64 {
     width as u64 * height as u64 * 4
 }
 
+/// Redução por média de área (Fase 08.1 — nitidez da prévia).
+///
+/// Cada pixel de saída é a média de TODOS os pixels de origem do bloco
+/// correspondente (não a amostragem de um único pixel, que borra e cria
+/// aliasing em texto e detalhes). Lê cada linha pelo `row_pitch` real da
+/// origem. A saída tem `row_pitch = dst_w × 4` (sem padding). Preserva a
+/// proporção quando combinada com `scale_to_limit` — o chamador calcula
+/// as dimensões de destino.
+///
+/// Retorna `None` quando as dimensões são inválidas ou a origem não tem
+/// bytes suficientes para o `row_pitch` declarado.
+pub fn downscale_area_average(
+    src_width: u32,
+    src_height: u32,
+    src_row_pitch: u32,
+    src_bytes: &[u8],
+    dst_width: u32,
+    dst_height: u32,
+) -> Option<Vec<u8>> {
+    if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
+        return None;
+    }
+    if (src_row_pitch as u64) < (src_width as u64) * 4 {
+        return None;
+    }
+    let needed = (src_row_pitch as u64).checked_mul(src_height as u64)?;
+    if (src_bytes.len() as u64) < needed {
+        return None;
+    }
+    let src_w = src_width as usize;
+    let src_h = src_height as usize;
+    let dst_w = dst_width as usize;
+    let dst_h = dst_height as usize;
+    let pitch = src_row_pitch as usize;
+    let mut out = vec![0u8; dst_w * dst_h * 4];
+    for y in 0..dst_h {
+        let y0 = (y * src_h) / dst_h;
+        let y1 = (((y + 1) * src_h) / dst_h).max(y0 + 1).min(src_h);
+        for x in 0..dst_w {
+            let x0 = (x * src_w) / dst_w;
+            let x1 = (((x + 1) * src_w) / dst_w).max(x0 + 1).min(src_w);
+            let mut b_sum: u32 = 0;
+            let mut g_sum: u32 = 0;
+            let mut r_sum: u32 = 0;
+            let mut a_sum: u32 = 0;
+            let mut count: u32 = 0;
+            for sy in y0..y1 {
+                let row_off = sy * pitch;
+                for sx in x0..x1 {
+                    let idx = row_off + sx * 4;
+                    if idx + 3 < src_bytes.len() {
+                        b_sum += src_bytes[idx] as u32;
+                        g_sum += src_bytes[idx + 1] as u32;
+                        r_sum += src_bytes[idx + 2] as u32;
+                        a_sum += src_bytes[idx + 3] as u32;
+                        count += 1;
+                    }
+                }
+            }
+            let dst = (y * dst_w + x) * 4;
+            if count > 0 {
+                out[dst] = (b_sum / count) as u8;
+                out[dst + 1] = (g_sum / count) as u8;
+                out[dst + 2] = (r_sum / count) as u8;
+                out[dst + 3] = (a_sum / count) as u8;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Estima o custo de memória de uma sessão de captura (Fase 08.1,
+/// item 12): quadro nativo + textura de staging (mesmo tamanho) +
+/// buffers processados + prévia. Retorna `None` em overflow (a sessão é
+/// recusada) ou quando o total excede `MAX_CAPTURE_BYTES`.
+pub fn estimate_session_bytes(source_width: u32, source_height: u32, effective: &CaptureConfig) -> Option<u64> {
+    let native = frame_buffer_bytes(source_width, source_height);
+    let staging = native;
+    let processed = (effective.max_buffers as u64)
+        .checked_mul(frame_buffer_bytes(effective.max_width, effective.max_height))?;
+    let total = native
+        .checked_add(staging)?
+        .checked_add(processed)?
+        .checked_add(MAX_PREVIEW_BYTES as u64)?;
+    if total > MAX_CAPTURE_BYTES {
+        None
+    } else {
+        Some(total)
+    }
+}
+
 /// Informações de uma sessão de captura (item 11).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptureSessionInfo {
@@ -313,6 +494,12 @@ pub struct CaptureStatistics {
     pub invalid_frames: u64,
     pub capture_latency_ms: Option<f64>,
     pub processing_latency_ms: Option<f64>,
+    /// Latência média da chamada ao provedor (GPU→CPU, T1→T2).
+    pub transfer_latency_ms: Option<f64>,
+    /// Quadros recebidos do provedor (produção observável).
+    pub received_frames: u64,
+    /// Quadros apresentados na prévia (T4, confirmados pelo frontend).
+    pub presented_frames: u64,
     /// Idade do último quadro válido recebido.
     pub frame_age_ms: Option<u64>,
     pub buffer_usage: u32,
@@ -334,6 +521,9 @@ impl Default for CaptureStatistics {
             invalid_frames: 0,
             capture_latency_ms: None,
             processing_latency_ms: None,
+            transfer_latency_ms: None,
+            received_frames: 0,
+            presented_frames: 0,
             frame_age_ms: None,
             buffer_usage: 0,
             buffer_capacity: DEFAULT_BUFFER_SLOTS as u32,
@@ -422,6 +612,52 @@ pub struct CaptureEventPayload {
     pub at: String,
 }
 
+/// Metadados do cabeçalho da prévia binária (Fase 08.1, item 8).
+///
+/// É o que trafega no cabeçalho JSON da resposta binária de
+/// `capture_get_preview_frame` (`[u32 LE tamanho][header JSON][pixels]`),
+/// espelhando `PreviewFrameMetadataSchema` do frontend
+/// (`src/shared/captureContracts.ts`). Diferente de
+/// `CaptureFrameMetadata` (identidade do quadro no buffer), o cabeçalho
+/// carrega a geração da sessão e da configuração (para o frontend validar
+/// sessão e configuração antes de apresentar) e as métricas vivas no
+/// momento da publicação (FPS, descartes, latências, memória). Os
+/// timestamps são os do quadro servido; `presented_at` é preenchido
+/// quando a prévia é servida.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreviewHeaderMetadata {
+    pub sequence: u64,
+    pub session_id: String,
+    pub session_generation: u64,
+    pub config_generation: u64,
+    pub captured_at: String,
+    pub received_at: String,
+    pub processed_at: Option<String>,
+    pub presented_at: Option<String>,
+    pub dropped_frames: u64,
+    pub invalid_frames: u64,
+    pub capture_fps: Option<f64>,
+    pub processing_fps: Option<f64>,
+    pub capture_latency_ms: Option<f64>,
+    pub processing_latency_ms: Option<f64>,
+    pub allocated_memory_bytes: u64,
+    pub transfer_latency_ms: Option<f64>,
+    pub received_frames: u64,
+    pub presented_frames: u64,
+}
+
+/// Cabeçalho JSON completo da prévia binária (Fase 08.1, item 8):
+/// `{ metadata, width, height, row_pitch }` — os pixels seguem o
+/// cabeçalho no mesmo corpo, sem JSON. Espelha
+/// `PreviewFrameHeaderSchema` do frontend.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreviewFrameHeader {
+    pub metadata: PreviewHeaderMetadata,
+    pub width: u32,
+    pub height: u32,
+    pub row_pitch: u32,
+}
+
 /// Quadro de prévia do transporte binário limitado (item 19).
 ///
 /// Servido sob demanda por `capture_get_preview_frame`, já reduzido aos
@@ -429,11 +665,24 @@ pub struct CaptureEventPayload {
 /// `row_pitch = width × 4` (sem padding na prévia). Não é fluxo contínuo.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PreviewFrame {
-    pub metadata: CaptureFrameMetadata,
+    pub metadata: PreviewHeaderMetadata,
     pub width: u32,
     pub height: u32,
     pub row_pitch: u32,
     pub bytes: Vec<u8>,
+}
+
+impl PreviewFrame {
+    /// Cabeçalho JSON da resposta binária (metadados + dimensões, sem
+    /// os pixels) — o que `capture_get_preview_frame` serializa.
+    pub fn header(&self) -> PreviewFrameHeader {
+        PreviewFrameHeader {
+            metadata: self.metadata.clone(),
+            width: self.width,
+            height: self.height,
+            row_pitch: self.row_pitch,
+        }
+    }
 }
 
 /// Formata um `SystemTime` como RFC 3339 (UTC).
@@ -523,5 +772,65 @@ mod tests {
         assert!(can_transition(CaptureState::Paused, CaptureState::Capturing));
         assert!(can_transition(CaptureState::Capturing, CaptureState::Error));
         assert!(can_transition(CaptureState::Error, CaptureState::Idle));
+    }
+
+    #[test]
+    fn paused_state_can_reconfigure_for_resize() {
+        // Fase 08.1 (item 9): redimensionamento durante a pausa reconfigura
+        // o frame pool antes da retomada.
+        assert!(can_transition(CaptureState::Paused, CaptureState::Reconfiguring));
+        assert!(can_transition(CaptureState::Reconfiguring, CaptureState::Paused));
+    }
+
+    #[test]
+    fn resource_pressure_accepts_all_engine_states() {
+        // Fase 08.1 (item 11): INITIALIZING, PAUSED e ERROR são aceitos.
+        assert_eq!(ResourcePressure::from_operational_state("INITIALIZING"), Some(ResourcePressure::Initializing));
+        assert_eq!(ResourcePressure::from_operational_state("PAUSED"), Some(ResourcePressure::Paused));
+        assert_eq!(ResourcePressure::from_operational_state("ERROR"), Some(ResourcePressure::Error));
+        assert_eq!(ResourcePressure::from_operational_state("DESCONHECIDO"), None);
+        assert!(ResourcePressure::Error.suspends_capture());
+        assert!(ResourcePressure::Critical.suspends_capture());
+        assert!(!ResourcePressure::Paused.suspends_capture());
+        assert!(!ResourcePressure::Initializing.suspends_capture());
+    }
+
+    #[test]
+    fn area_average_preserves_sharp_edges_instead_of_aliasing() {
+        // Fase 08.1 (nitidez): um bloco 2×2 com borda nítida (0/255) vira
+        // cinza médio (127), não um único pixel amostrado (0 ou 255).
+        // Origem 4×2, BGRA8, row_pitch = 16.
+        let mut src = vec![0u8; 4 * 2 * 4];
+        for y in 0..2 {
+            for x in 0..4 {
+                let idx = (y * 4 + x) * 4;
+                // Borda vertical: x ímpar = branco, x par = preto.
+                let v = if x % 2 == 1 { 255 } else { 0 };
+                src[idx] = v;
+                src[idx + 1] = v;
+                src[idx + 2] = v;
+                src[idx + 3] = 255;
+            }
+        }
+        let out = downscale_area_average(4, 2, 16, &src, 2, 1).expect("downscale");
+        assert_eq!(out.len(), 2 * 1 * 4);
+        // Cada pixel de saída cobre 2×1 pixels de origem (0 e 255) → 127.
+        assert_eq!(out[0], 127);
+        assert_eq!(out[4], 127);
+    }
+
+    #[test]
+    fn area_average_rejects_short_source() {
+        let src = vec![0u8; 10];
+        assert!(downscale_area_average(4, 2, 16, &src, 2, 1).is_none());
+        assert!(downscale_area_average(0, 2, 16, &vec![0u8; 32], 2, 1).is_none());
+    }
+
+    #[test]
+    fn session_cost_estimate_rejects_huge_sources() {
+        // Fase 08.1 (item 12): fonte 8K excede o orçamento de 256 MiB.
+        let effective = CaptureConfig::default();
+        assert!(estimate_session_bytes(1920, 1080, &effective).is_some());
+        assert!(estimate_session_bytes(7680, 4320, &effective).is_none());
     }
 }

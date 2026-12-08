@@ -52,6 +52,9 @@ pub fn probe_device() -> CaptureDeviceInfo {
 pub use windows_impl::create_d3d11_device;
 
 #[cfg(target_os = "windows")]
+pub use windows_impl::{ensure_com_initialized, probe_wgc};
+
+#[cfg(target_os = "windows")]
 mod windows_impl {
     use super::{CaptureError, CaptureResult};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
@@ -59,6 +62,37 @@ mod windows_impl {
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         D3D11_SDK_VERSION,
     };
+
+    /// Inicializa o COM/WinRT na thread atual (Fase 08.1, item 15).
+    ///
+    /// As APIs WinRT (WGC) exigem COM inicializado na thread que as usa.
+    /// O Capture Manager chama isto no início da thread de fundo e na
+    /// criação da sessão WGC. `S_FALSE` (já inicializado nesta thread) é
+    /// aceito — só falha de fato é erro. É idempotente por thread.
+    ///
+    /// PENDENTE DE HOMOLOGAÇÃO: o comportamento em threads do Tauri só é
+    /// confirmado no Windows (`cargo test`/build — ver
+    /// `docs/relatorio-fase-08.md`).
+    pub fn ensure_com_initialized() -> CaptureResult<()> {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).map_err(|err| {
+                CaptureError::device_failed(format!("falha ao inicializar COM/WinRT: {err}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Sonda a disponibilidade do Windows Graphics Capture (Fase 08.1,
+    /// item 15): cria a fábrica de `GraphicsCaptureItem`. Antes, a
+    /// disponibilidade do D3D11 era usada como indicação do WGC — agora
+    /// as duas são validadas explicitamente e separadamente.
+    pub fn probe_wgc() -> bool {
+        use windows::core::factory;
+        use windows::Graphics::Capture::GraphicsCaptureItem;
+        use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+        factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().is_ok()
+    }
 
     /// Cria o dispositivo D3D11 com suporte a BGRA (exigido pelo WGC).
     ///

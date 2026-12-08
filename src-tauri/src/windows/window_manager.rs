@@ -697,7 +697,11 @@ impl WindowManager {
                         }))
                     }
                     None => {
-                        self.mark_selected_lost(&identity, "Janela encerrada ou fora do inventário.");
+                        self.mark_selected_lost(
+                            &identity,
+                            self.selection_generation.load(Ordering::SeqCst),
+                            "Janela encerrada ou fora do inventário.",
+                        );
                         Ok(None)
                     }
                 }
@@ -1122,10 +1126,18 @@ impl WindowManager {
                 }
             }
             Outcome::Lost(reason) => {
-                self.mark_selected_lost(&identity, &reason);
+                self.mark_selected_lost(&identity, generation, &reason);
             }
             Outcome::Done => {}
         }
+    }
+
+    /// Geração atual da seleção (Fase 08.1, item 10): incrementada em
+    /// cada `select()`/`deselect()`. O Capture Manager vincula a
+    /// autorização a esta geração — remover a seleção e selecionar
+    /// novamente a mesma janela invalida a autorização anterior.
+    pub fn selection_generation(&self) -> u64 {
+        self.selection_generation.load(Ordering::SeqCst)
     }
 
     /// Verifica se a seleção capturada no início de uma releitura continua
@@ -1142,17 +1154,24 @@ impl WindowManager {
     }
 
     /// Marca a seleção como perdida — SÓ se a identidade esperada ainda
-    /// for a selecionada (item 8, Fase 07.2): uma validação que começou
-    /// antes de uma troca de seleção nunca invalida a seleção atual.
+    /// for a selecionada E a geração de seleção for a mesma (item 8,
+    /// Fase 07.2; Fase 08.1, item 10): uma validação que começou antes
+    /// de uma troca de seleção nunca invalida a seleção atual — nem
+    /// mesmo quando a seleção foi refeita na mesma janela.
     ///
     /// Item 4.1 (Fase 08): a checagem da identidade e a marcação ocorrem
     /// sob a proteção da seleção — nenhuma troca de seleção pode se
     /// intercalar entre as duas.
-    fn mark_selected_lost(&self, identity: &WindowIdentity, reason: &str) {
+    fn mark_selected_lost(&self, identity: &WindowIdentity, generation: u64, reason: &str) {
         let _selection_guard = match self.selection_guard.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
+        // A geração também é verificada aqui (não só a identidade): se a
+        // seleção foi refeita desde a captura, a invalidação é descartada.
+        if !self.selection_still_current(identity, generation) {
+            return;
+        }
         let transition = {
             let mut tracker = match self.tracker.lock() {
                 Ok(g) => g,
@@ -1350,7 +1369,7 @@ mod tests {
         ]);
         let list = mgr.list_windows(WindowFilter::default()).expect("list");
         assert_eq!(list.total, 2);
-        assert_eq!(list.contract_version, "0.8.0");
+        assert_eq!(list.contract_version, "0.8.1");
         // Monitor associado pelo centro da janela (100..900 x 100..700 → DISPLAY1).
         assert_eq!(list.windows[0].monitor_id.as_deref(), Some("DISPLAY1"));
     }

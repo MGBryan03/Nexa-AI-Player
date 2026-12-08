@@ -68,9 +68,7 @@ export function CapturePage() {
         </Status>
       </PageHeading>
 
-      {captureError && (
-        <Notice variant="error">{captureError}</Notice>
-      )}
+      {captureError && <Notice>{captureError}</Notice>}
 
       {!isDesktop && (
         <Notice>

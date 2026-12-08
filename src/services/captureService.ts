@@ -11,6 +11,7 @@ import {
   CaptureSessionInfoSchema,
   CaptureStatisticsSchema,
   CaptureStatusSchema,
+  PreviewFrameHeaderSchema,
   PreviewFrameSchema,
 } from "@/shared/captureContracts";
 import type {
@@ -27,13 +28,14 @@ import type {
 } from "@/types/capture";
 
 /**
- * Fase 08 — sem fallback HTTP e sem comando genérico.
+ * Fase 08.1 — sem fallback HTTP e sem comando genérico.
  *
- * Os doze comandos IPC (`capture_get_capabilities`, `capture_start`,
+ * Os quatorze comandos IPC (`capture_get_capabilities`, `capture_start`,
  * `capture_stop`, `capture_pause`, `capture_resume`, `capture_get_status`,
  * `capture_get_statistics`, `capture_get_config`, `capture_update_config`,
  * `capture_get_diagnostics`, `capture_get_preview_frame`,
- * `capture_apply_resource_state`) são os únicos pontos de entrada do
+ * `capture_apply_resource_state`, `capture_note_preview_presented`,
+ * `capture_report_backend_unavailable`) são os únicos pontos de entrada do
  * Capture Manager. No ambiente web o backend nativo não existe: as
  * chamadas falham explicitamente com `CaptureUnavailableError` em vez de
  * tentar um HTTP sem autenticação. Todas as respostas passam por
@@ -41,7 +43,9 @@ import type {
  * cast genérico (`as T`).
  *
  * Nenhum quadro trafega por eventos JSON: a prévia é servida sob demanda
- * por `capture_get_preview_frame`, já reduzida e limitada (item 19).
+ * por `capture_get_preview_frame` como bytes brutos (`tauri::ipc::Response`,
+ * sem Base64 nem JSON — item 19), já reduzida e limitada (no máximo
+ * 640×360, BGRA8, `row_pitch = width × 4`).
  */
 export class CaptureUnavailableError extends Error {
   constructor() {
@@ -81,6 +85,120 @@ function assertWindowId(windowId: string): void {
   if (typeof windowId !== "string" || windowId.trim() === "") {
     throw new CaptureContractError("capture_start", "identificador da janela não pode estar vazio");
   }
+}
+
+/**
+ * Resposta de comando nativo sem conteúdo: `NativeResult<()>` chega como
+ * `null` e `NativeResult<Ack>` como `{ ok: true }`. Aceita os dois, para o
+ * frontend não depender de qual das duas formas o Rust usa.
+ */
+const NativeAckSchema = z
+  .union([z.object({ ok: z.boolean() }), z.null()])
+  .transform(() => undefined);
+
+/** Teto do cabeçalho JSON da prévia binária (16 KiB — folga ampla). */
+const MAX_PREVIEW_METADATA_LEN = 65536;
+
+/**
+ * Normaliza o retorno binário de `capture_get_preview_frame` para
+ * `Uint8Array`. O `invoke` resolve com os bytes brutos (`Uint8Array` ou
+ * `ArrayBuffer`); qualquer outro tipo é erro de contrato.
+ */
+function toPreviewBytes(raw: unknown): Uint8Array {
+  if (raw instanceof Uint8Array) return raw;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (ArrayBuffer.isView(raw)) {
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  throw new CaptureContractError(
+    "capture_get_preview_frame",
+    "resposta binária esperada (Uint8Array/ArrayBuffer)",
+  );
+}
+
+/**
+ * Fase 08.1 — decodifica a resposta binária de `capture_get_preview_frame`.
+ *
+ * Layout exato do corpo: `[u32 little-endian metadata_len][metadata JSON
+ * UTF-8][pixels BGRA8]`. Corpo vazio (0 bytes) significa que não há quadro
+ * disponível e retorna `null`. Qualquer divergência — cabeçalho curto,
+ * `metadata_len` acima do teto, JSON inválido, metadados fora do contrato,
+ * `row_pitch` diferente de `width × 4` ou comprimento total diferente de
+ * `4 + metadata_len + width × height × 4` — lança `CaptureContractError`:
+ * um quadro corrompido nunca é apresentado.
+ */
+export function parsePreviewResponse(raw: unknown): PreviewFrame | null {
+  const bytes = toPreviewBytes(raw);
+  if (bytes.byteLength === 0) return null;
+  if (bytes.byteLength < 4) {
+    throw new CaptureContractError(
+      "capture_get_preview_frame",
+      `resposta binária com ${bytes.byteLength} bytes, menor que o cabeçalho de 4 bytes`,
+    );
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const metadataLen = view.getUint32(0, true);
+  if (metadataLen > MAX_PREVIEW_METADATA_LEN) {
+    throw new CaptureContractError(
+      "capture_get_preview_frame",
+      `metadata_len ${metadataLen} acima do teto de ${MAX_PREVIEW_METADATA_LEN} bytes`,
+    );
+  }
+  if (bytes.byteLength < 4 + metadataLen) {
+    throw new CaptureContractError(
+      "capture_get_preview_frame",
+      `resposta truncada: ${bytes.byteLength} bytes para metadata_len ${metadataLen}`,
+    );
+  }
+  const headerText = new TextDecoder("utf-8", { fatal: true }).decode(
+    bytes.subarray(4, 4 + metadataLen),
+  );
+  let headerJson: unknown;
+  try {
+    headerJson = JSON.parse(headerText);
+  } catch {
+    throw new CaptureContractError(
+      "capture_get_preview_frame",
+      "metadata JSON inválido no cabeçalho da prévia",
+    );
+  }
+  const header = PreviewFrameHeaderSchema.safeParse(headerJson);
+  if (!header.success) {
+    throw new CaptureContractError(
+      "capture_get_preview_frame",
+      `cabeçalho da prévia fora do contrato: ${header.error.issues.map((i) => i.message).join("; ")}`,
+    );
+  }
+  const { metadata, width, height, row_pitch } = header.data;
+  if (row_pitch !== width * 4) {
+    throw new CaptureContractError(
+      "capture_get_preview_frame",
+      `row_pitch ${row_pitch} diferente de width × 4 (${width * 4})`,
+    );
+  }
+  const pixelsLen = width * height * 4;
+  if (bytes.byteLength !== 4 + metadataLen + pixelsLen) {
+    throw new CaptureContractError(
+      "capture_get_preview_frame",
+      `comprimento ${bytes.byteLength} diferente do esperado ${4 + metadataLen + pixelsLen} ` +
+        `(quadro ${width}×${height})`,
+    );
+  }
+  const frame: PreviewFrame = {
+    metadata,
+    width,
+    height,
+    row_pitch,
+    bytes: bytes.subarray(4 + metadataLen),
+  };
+  const checked = PreviewFrameSchema.safeParse(frame);
+  if (!checked.success) {
+    throw new CaptureContractError(
+      "capture_get_preview_frame",
+      `prévia fora do contrato: ${checked.error.issues.map((i) => i.message).join("; ")}`,
+    );
+  }
+  return checked.data;
 }
 
 /**
@@ -164,8 +282,28 @@ export const captureService = {
   getDiagnostics: (): Promise<CaptureDiagnostics> =>
     invokeCaptureCommand("capture_get_diagnostics", {}, CaptureDiagnosticsSchema),
 
-  getPreviewFrame: (): Promise<PreviewFrame | null> =>
-    invokeCaptureCommand("capture_get_preview_frame", {}, PreviewFrameSchema.nullable()),
+  getPreviewFrame: async (): Promise<PreviewFrame | null> => {
+    if (!isTauriRuntime()) throw new CaptureUnavailableError();
+    const raw = await invoke<unknown>("capture_get_preview_frame", {});
+    return parsePreviewResponse(raw);
+  },
+
+  /**
+   * Fase 08.1 — confirma ao Rust que o quadro `sequence` foi desenhado, para
+   * as métricas de apresentação (`presented_frames`, latência fim a fim).
+   * Retorna `NativeResult<null>` no Rust.
+   */
+  notePreviewPresented: (sequence: number): Promise<void> =>
+    invokeCaptureCommand("capture_note_preview_presented", { sequence }, NativeAckSchema),
+
+  /**
+   * Fase 08.1 — avisa o Capture Manager que o backend Python está
+   * indisponível (`unavailable: true`) ou voltou (`false`), para ele aplicar
+   * a política conservadora enquanto a telemetria não chega. Retorna
+   * `NativeResult<null>` no Rust.
+   */
+  reportBackendUnavailable: (unavailable: boolean): Promise<void> =>
+    invokeCaptureCommand("capture_report_backend_unavailable", { unavailable }, NativeAckSchema),
 
   applyResourceState: (state: ResourcePressure): Promise<CaptureStatus> =>
     invokeCaptureCommand("capture_apply_resource_state", { state }, CaptureStatusSchema),
@@ -176,20 +314,31 @@ export const captureService = {
  *
  * Uma única chamada registra os seis listeners; o retorno remove todos.
  * Payloads inválidos são descartados (nunca quebram a assinatura). O
- * chamador deve chamar o retorno exatamente uma vez ao desmontar.
+ * chamador deve chamar o retorno exatamente uma vez ao desmontar. Se a
+ * inicialização falhar no meio, os listeners já criados são removidos
+ * antes de propagar o erro (nunca fica assinatura parcial).
  */
 export async function subscribeCaptureEvents(
   handler: (payload: CaptureEventPayload) => void,
 ): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   const unlisteners: UnlistenFn[] = [];
-  for (const name of CAPTURE_EVENT_NAMES) {
-    unlisteners.push(
-      await listen<unknown>(name, (event) => {
-        const parsed = CaptureEventPayloadSchema.safeParse(event.payload);
-        if (parsed.success) handler(parsed.data);
-      }),
-    );
+  try {
+    for (const name of CAPTURE_EVENT_NAMES) {
+      unlisteners.push(
+        await listen<unknown>(name, (event) => {
+          const parsed = CaptureEventPayloadSchema.safeParse(event.payload);
+          if (parsed.success) handler(parsed.data);
+        }),
+      );
+    }
+  } catch (err) {
+    // Falha no meio da assinatura: remove os listeners já criados para não
+    // deixar assinatura parcial vazando eventos para um handler órfão.
+    for (const unlisten of unlisteners) {
+      unlisten();
+    }
+    throw err;
   }
   return () => {
     for (const unlisten of unlisteners) {

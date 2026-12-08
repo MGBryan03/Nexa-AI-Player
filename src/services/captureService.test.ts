@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { captureService } from "@/services/captureService";
+import {
+  captureService,
+  parsePreviewResponse,
+  subscribeCaptureEvents,
+} from "@/services/captureService";
 
-const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen }));
 
 function native() {
   Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
@@ -12,10 +16,57 @@ function native() {
 afterEach(() => {
   Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
   invoke.mockReset();
+  listen.mockReset();
 });
 
+/** Metadados do cabeçalho JSON da prévia binária (Fase 08.1). */
+function previewMetadata(overrides: Record<string, unknown> = {}) {
+  return {
+    sequence: 1,
+    session_id: "cap-1",
+    session_generation: 1,
+    config_generation: 1,
+    captured_at: "2026-12-08T00:00:00Z",
+    received_at: "2026-12-08T00:00:00Z",
+    processed_at: "2026-12-08T00:00:00Z",
+    presented_at: null,
+    dropped_frames: 0,
+    invalid_frames: 0,
+    capture_fps: 30,
+    processing_fps: 30,
+    capture_latency_ms: 12,
+    processing_latency_ms: 2,
+    allocated_memory_bytes: 2457600,
+    transfer_latency_ms: 3,
+    received_frames: 10,
+    presented_frames: 9,
+    ...overrides,
+  };
+}
+
+/**
+ * Monta uma resposta binária no layout do contrato:
+ * `[u32 LE metadata_len][metadata JSON UTF-8][pixels BGRA8]`.
+ */
+function buildPreviewResponse(
+  metadata: Record<string, unknown> = previewMetadata(),
+  width = 2,
+  height = 2,
+  pixels?: Uint8Array,
+): Uint8Array {
+  const header = new TextEncoder().encode(
+    JSON.stringify({ metadata, width, height, row_pitch: width * 4 }),
+  );
+  const body = pixels ?? new Uint8Array(width * height * 4).fill(255);
+  const out = new Uint8Array(4 + header.length + body.length);
+  new DataView(out.buffer).setUint32(0, header.length, true);
+  out.set(header, 4);
+  out.set(body, 4 + header.length);
+  return out;
+}
+
 const statusPayload = {
-  contract_version: "0.8.0",
+  contract_version: "0.8.1",
   state: "CAPTURING",
   session: {
     session_id: "cap-1",
@@ -87,7 +138,7 @@ describe("captureService — IPC tipado da Fase 08", () => {
     await expect(captureService.getStatus()).rejects.toThrow(/Resposta inválida/);
   });
 
-  it("invoca capture_pause/capture_stop e valida a prévia", async () => {
+  it("invoca capture_pause/capture_stop e valida a prévia binária", async () => {
     native();
     invoke.mockResolvedValueOnce(statusPayload.session);
     const paused = await captureService.pauseCapture();
@@ -98,9 +149,84 @@ describe("captureService — IPC tipado da Fase 08", () => {
     await captureService.stopCapture();
     expect(invoke).toHaveBeenCalledWith("capture_stop", {});
 
-    invoke.mockResolvedValueOnce(null);
+    // Corpo vazio (0 bytes) = nenhum quadro disponível.
+    invoke.mockResolvedValueOnce(new Uint8Array(0));
     await expect(captureService.getPreviewFrame()).resolves.toBeNull();
     expect(invoke).toHaveBeenCalledWith("capture_get_preview_frame", {});
+  });
+
+  it("decodifica a prévia binária (Uint8Array e ArrayBuffer) com bytes BGRA8", async () => {
+    native();
+    const bytes = buildPreviewResponse();
+    invoke.mockResolvedValueOnce(bytes);
+    const frame = await captureService.getPreviewFrame();
+    expect(frame).not.toBeNull();
+    expect(frame?.metadata.sequence).toBe(1);
+    expect(frame?.metadata.session_id).toBe("cap-1");
+    expect(frame?.metadata.config_generation).toBe(1);
+    expect(frame?.width).toBe(2);
+    expect(frame?.height).toBe(2);
+    expect(frame?.row_pitch).toBe(8);
+    expect(frame?.bytes).toBeInstanceOf(Uint8Array);
+    expect(frame?.bytes.byteLength).toBe(16);
+
+    // ArrayBuffer também é aceito (o invoke pode resolver com ele).
+    invoke.mockResolvedValueOnce(bytes.buffer.slice(0) as ArrayBuffer);
+    const fromBuffer = await captureService.getPreviewFrame();
+    expect(fromBuffer?.bytes).toBeInstanceOf(Uint8Array);
+    expect(fromBuffer?.bytes.byteLength).toBe(16);
+  });
+
+  it("rejeita prévia binária corrompida em vez de apresentar quadro inválido", async () => {
+    native();
+    const valid = buildPreviewResponse();
+    // Cabeçalho menor que 4 bytes.
+    expect(() => parsePreviewResponse(new Uint8Array([1, 2]))).toThrow(/menor que o cabeçalho/);
+    // metadata_len acima do teto.
+    const hugeLen = new Uint8Array(4);
+    new DataView(hugeLen.buffer).setUint32(0, 70000, true);
+    expect(() => parsePreviewResponse(hugeLen)).toThrow(/acima do teto/);
+    // Resposta truncada (cabeçalho promete mais bytes do que vieram).
+    expect(() => parsePreviewResponse(valid.slice(0, 6))).toThrow(/truncada/);
+    // JSON do cabeçalho inválido.
+    const badJson = new Uint8Array(4 + 5 + 16);
+    new DataView(badJson.buffer).setUint32(0, 5, true);
+    badJson.set(new TextEncoder().encode("xxxxx"), 4);
+    expect(() => parsePreviewResponse(badJson)).toThrow(/JSON inválido/);
+    // Metadados fora do contrato (falta config_generation).
+    const withoutGeneration: Record<string, unknown> = previewMetadata();
+    delete withoutGeneration["config_generation"];
+    expect(() => parsePreviewResponse(buildPreviewResponse(withoutGeneration))).toThrow(
+      /cabeçalho da prévia fora do contrato/,
+    );
+    // Comprimento total divergente (pixels a menos).
+    const short = new Uint8Array(valid.length - 4);
+    short.set(valid.subarray(0, valid.length - 4));
+    expect(() => parsePreviewResponse(short)).toThrow(/comprimento/);
+    // Tipo inesperado (não-binário).
+    expect(() => parsePreviewResponse({ bytes: [0] })).toThrow(/resposta binária esperada/);
+    // Pelo serviço, o erro também vira rejeição (nunca null silencioso).
+    invoke.mockResolvedValueOnce(valid.slice(0, 6));
+    await expect(captureService.getPreviewFrame()).rejects.toThrow(/truncada/);
+  });
+
+  it("invoca capture_note_preview_presented e capture_report_backend_unavailable", async () => {
+    native();
+    invoke.mockResolvedValueOnce(null);
+    await captureService.notePreviewPresented(7);
+    expect(invoke).toHaveBeenCalledWith("capture_note_preview_presented", { sequence: 7 });
+
+    invoke.mockResolvedValueOnce({ ok: true });
+    await captureService.reportBackendUnavailable(true);
+    expect(invoke).toHaveBeenCalledWith("capture_report_backend_unavailable", {
+      unavailable: true,
+    });
+
+    invoke.mockResolvedValueOnce(null);
+    await captureService.reportBackendUnavailable(false);
+    expect(invoke).toHaveBeenCalledWith("capture_report_backend_unavailable", {
+      unavailable: false,
+    });
   });
 
   it("rejeita configuração inválida antes de invocar o Rust", async () => {
@@ -124,5 +250,16 @@ describe("captureService — IPC tipado da Fase 08", () => {
     await expect(captureService.startCapture("w-100-111-0", null, true)).rejects.toMatchObject({
       message: "sem autorização",
     });
+  });
+
+  it("remove listeners parciais se a assinatura falhar no meio", async () => {
+    native();
+    const firstUnlisten = vi.fn();
+    listen
+      .mockResolvedValueOnce(firstUnlisten)
+      .mockRejectedValueOnce(new Error("falha no segundo evento"));
+    await expect(subscribeCaptureEvents(() => {})).rejects.toThrow(/falha no segundo evento/);
+    expect(listen).toHaveBeenCalledTimes(2);
+    expect(firstUnlisten).toHaveBeenCalledTimes(1);
   });
 });

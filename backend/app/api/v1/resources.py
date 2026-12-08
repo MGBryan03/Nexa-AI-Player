@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
+from app.core.security import require_session_token
 from app.schemas.resources import (
+    ConsumerModuleEntry,
     ProfileSelectRequest,
     ResourceBudgetResponse,
     ResourceDecisionsResponse,
@@ -11,6 +13,7 @@ from app.schemas.resources import (
     ResourceProfilesResponse,
     ResourceStatusResponse,
     ResourceWorkloadsResponse,
+    VisualCaptureStateRequest,
 )
 from app.services.resources import resource_manager
 
@@ -59,3 +62,23 @@ async def resume_resource_operation() -> ResourceStatusResponse:
 @router.get("/diagnostics", response_model=ResourceDiagnosticsResponse)
 async def get_resources_diagnostics() -> ResourceDiagnosticsResponse:
     return await resource_manager.get_diagnostics()
+
+@router.post(
+    "/consumers/visual_capture/state",
+    response_model=ConsumerModuleEntry,
+    dependencies=[Depends(require_session_token)],
+)
+async def update_visual_capture_state(payload: VisualCaptureStateRequest) -> ConsumerModuleEntry:
+    """Atualiza o estado do consumidor ``visual_capture`` no Resource
+    Registry (Fase 08.1, item 11).
+
+    Chamado pelo hook do frontend quando o estado da sessão de captura
+    muda. Estado inválido retorna 422 (validação Pydantic); sem o token
+    de sessão local (``X-Nexa-Token``) retorna 401.
+    """
+    return await resource_manager.update_visual_capture(
+        state=payload.state.value,
+        ram_mb=payload.ram_mb,
+        vram_mb=payload.vram_mb,
+        session_id=payload.session_id,
+    )

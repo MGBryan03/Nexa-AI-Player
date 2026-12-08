@@ -35,5 +35,7 @@ commands.allow = [
   "capture_update_config",
   "capture_get_diagnostics",
   "capture_get_preview_frame",
+  "capture_note_preview_presented",
+  "capture_report_backend_unavailable",
   "capture_apply_resource_state"
 ]

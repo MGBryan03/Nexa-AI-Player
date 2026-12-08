@@ -9,6 +9,8 @@ import {
   ResourceStatusResponseSchema,
   ResourceWorkloadsResponseSchema,
   ProfileSelectRequestSchema,
+  ConsumerModuleEntrySchema,
+  VisualCaptureStateRequestSchema,
   isTauriRuntime,
 } from "@/shared/backendBridge";
 import type { z } from "zod";
@@ -23,6 +25,8 @@ import type {
   ResourceProfilesResponse,
   ResourceStatusResponse,
   ResourceWorkloadsResponse,
+  VisualCaptureState,
+  ConsumerModuleEntry,
 } from "../types/resources";
 
 /**
@@ -137,4 +141,30 @@ export const resourcesApi = {
 
   resumeOperation: (): Promise<ResourceStatusResponse> =>
     requestPost(`${R}/resume`, null, null, ResourceStatusResponseSchema),
+
+  /**
+   * Fase 08.1 (item 11) — informa ao Resource Registry o estado real da
+   * sessão de captura visual, para o registro acompanhar a sessão
+   * (inativa, inicializando, ativa, suspensa, encerrada) em vez de ficar
+   * fixo em ACTIVE/50 MB. O token de sessão nunca sai do Rust: a chamada
+   * passa pelo `backend_post` autenticado. Falha aqui nunca quebra a
+   * captura — quem chama ignora o erro.
+   */
+  reportVisualCaptureState: (payload: {
+    state: VisualCaptureState;
+    ram_mb?: number;
+    vram_mb?: number;
+    session_id?: string | null;
+  }): Promise<ConsumerModuleEntry> =>
+    requestPost(
+      `${R}/consumers/visual_capture/state`,
+      {
+        state: payload.state,
+        ram_mb: payload.ram_mb ?? 0,
+        vram_mb: payload.vram_mb ?? 0,
+        session_id: payload.session_id ?? null,
+      },
+      VisualCaptureStateRequestSchema,
+      ConsumerModuleEntrySchema,
+    ),
 };

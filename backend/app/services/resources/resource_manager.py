@@ -10,6 +10,7 @@ from app.core.config import settings
 from app.core.logger import log_event
 from app.schemas.hardware import HardwareInfoResponse, HardwareMetricsResponse
 from app.schemas.resources import (
+    ConsumerModuleEntry,
     DecisionOutcomeStatus,
     ProfileSelectionMode,
     ProfileSelectRequest,
@@ -22,6 +23,7 @@ from app.schemas.resources import (
     ResourceStatusResponse,
     ResourceStreamSummary,
     ResourceWorkloadsResponse,
+    VisualCaptureState,
 )
 from app.schemas.system import ServiceStatus
 from app.services.hardware_monitor import hardware_monitor
@@ -72,6 +74,10 @@ class ResourceManagementEngine:
         self._controller = AdaptiveResourceController(clock=self._clock)
         self._last_analysis: ResourcePressureAnalysis | None = None
         self._last_budget: ResourceBudgetResponse | None = None
+        # Fase 08.1 (item 11): sessão de captura visual que originou a
+        # transição corrente do consumidor ``visual_capture`` (informativo;
+        # não é persistido na entrada do registro).
+        self._visual_capture_session_id: str | None = None
         self._hardware_tier: str = "Balanced"
         self._eval_durations_ms: deque[float] = deque(maxlen=100)
         self._eval_count: int = 0
@@ -115,20 +121,24 @@ class ResourceManagementEngine:
             requested_ram_mb=10.0,
             granted_ram_mb=10.0,
         )
-        # Fase 08 (item 16): o Capture Manager (Rust, desktop) é um
-        # consumidor efetivo de recursos durante todo o ciclo de vida do
-        # app, com prioridade P2, estado operacional e orçamento de 50 MB
-        # de RAM (meta do item 24 para o perfil Low). A suspensão em
-        # estado CRÍTICO e a retomada gradual são aplicadas pelo lado
-        # Rust; o registro aqui torna o consumidor visível no diagnóstico
-        # de recursos. O Python nunca faz uma segunda captura independente.
+        # Fase 08.1 (item 11): o Capture Manager (Rust, desktop) é um
+        # consumidor efetivo de recursos, com prioridade P2, mas o registro
+        # nasce INATIVO (operational=False, 0 MB): sem nenhuma sessão de
+        # captura ativa não há captura consumindo RAM/VRAM. O registro só
+        # passa a ACTIVE quando uma sessão real começa, via
+        # ``update_visual_capture`` (endpoint POST
+        # /api/v1/resources/consumers/visual_capture/state, chamado pelo
+        # hook do frontend quando o estado da sessão muda). O Python nunca
+        # faz uma segunda captura independente.
         self._registry.update_consumer(
             "visual_capture",
             implemented=True,
-            operational=True,
-            state="ACTIVE",
-            requested_ram_mb=50.0,
-            granted_ram_mb=50.0,
+            operational=False,
+            state="INACTIVE",
+            requested_ram_mb=0.0,
+            granted_ram_mb=0.0,
+            requested_vram_mb=0.0,
+            granted_vram_mb=0.0,
         )
         self._decisions.reset(max_history=self._policy.max_decision_history)
 
@@ -345,6 +355,126 @@ class ResourceManagementEngine:
                 recovery_condition="Monitoramento contínuo",
             )
         return await self.evaluate_once()
+    @property
+    def visual_capture_session_id(self) -> str | None:
+        """Sessão de captura visual corrente (None sem sessão ativa)."""
+        return self._visual_capture_session_id
+
+    def _cap_visual_capture_grant(
+        self, requested_mb: float, current_granted_mb: float, remaining_budget_mb: float | None
+    ) -> float:
+        """Limita a concessão ao orçamento interno restante.
+
+        O ``remaining_internal_budget_mb`` do último orçamento já desconta
+        tudo o que está alocado (inclusive a concessão corrente deste
+        consumidor), por isso o teto soma a concessão atual de volta. Sem
+        orçamento calculado ainda (motor sem nenhuma avaliação), concede o
+        valor pedido — o teto efetivo de RAM/VRAM, o limite de FPS e a
+        suspensão em estado CRÍTICO são aplicados pelo lado Rust.
+        """
+        if remaining_budget_mb is None:
+            return round(max(0.0, requested_mb), 2)
+        return round(min(max(0.0, requested_mb), max(0.0, remaining_budget_mb + current_granted_mb)), 2)
+
+    async def update_visual_capture(
+        self,
+        state: str,
+        ram_mb: float = 0.0,
+        vram_mb: float = 0.0,
+        session_id: str | None = None,
+    ) -> ConsumerModuleEntry:
+        """Atualiza o registro do consumidor ``visual_capture`` conforme o
+        estado real da sessão de captura (Fase 08.1, item 11).
+
+        Estados aceitos: ``INACTIVE``, ``INITIALIZING``, ``ACTIVE``,
+        ``SUSPENDED`` e ``ENDED`` (``ENDED`` volta o registro para
+        ``INACTIVE`` com 0 MB). Qualquer outro estado levanta
+        ``ValueError``; valores negativos de RAM/VRAM também.
+
+        - ``ACTIVE``: operacional, concede a RAM/VRAM informada, limitada
+          ao orçamento interno restante do último ``evaluate_once``.
+        - ``SUSPENDED``: mantém o registro visível com operational=False,
+          mas RETÉM a RAM/VRAM concedida (buffers e sessão seguem alocados
+          enquanto a captura está pausada; a retomada não realoca).
+        - ``INITIALIZING``/``INACTIVE``/``ENDED``: operational=False e
+          0 MB concedidos (em ``INITIALIZING`` o pedido é registrado, sem
+          concessão, até a sessão ficar ativa).
+        """
+        try:
+            parsed_state = VisualCaptureState(state)
+        except ValueError:
+            raise ValueError(
+                f"estado de captura visual inválido: {state!r} "
+                f"(esperado um de: {', '.join(s.value for s in VisualCaptureState)})"
+            ) from None
+        if ram_mb < 0 or vram_mb < 0:
+            raise ValueError("ram_mb e vram_mb devem ser maiores ou iguais a zero.")
+
+        async with self._lock:
+            current = next(
+                c for c in self._registry.list_consumers() if c.module_id == "visual_capture"
+            )
+            if parsed_state is VisualCaptureState.ACTIVE:
+                last_budget = self._last_budget
+                granted_ram = self._cap_visual_capture_grant(
+                    ram_mb,
+                    current.granted_ram_mb,
+                    last_budget.ram.remaining_internal_budget_mb if last_budget else None,
+                )
+                granted_vram = self._cap_visual_capture_grant(
+                    vram_mb,
+                    current.granted_vram_mb,
+                    last_budget.vram.remaining_internal_budget_mb if last_budget else None,
+                )
+                self._visual_capture_session_id = session_id
+                return self._registry.update_consumer(
+                    "visual_capture",
+                    implemented=True,
+                    operational=True,
+                    state="ACTIVE",
+                    requested_ram_mb=round(max(0.0, ram_mb), 2),
+                    granted_ram_mb=granted_ram,
+                    requested_vram_mb=round(max(0.0, vram_mb), 2),
+                    granted_vram_mb=granted_vram,
+                )
+            if parsed_state is VisualCaptureState.SUSPENDED:
+                # RAM/VRAM retidas: a sessão pausada segue alocada.
+                self._visual_capture_session_id = session_id
+                return self._registry.update_consumer(
+                    "visual_capture",
+                    implemented=True,
+                    operational=False,
+                    state="SUSPENDED",
+                    requested_ram_mb=current.requested_ram_mb,
+                    granted_ram_mb=current.granted_ram_mb,
+                    requested_vram_mb=current.requested_vram_mb,
+                    granted_vram_mb=current.granted_vram_mb,
+                )
+            if parsed_state is VisualCaptureState.INITIALIZING:
+                self._visual_capture_session_id = session_id
+                return self._registry.update_consumer(
+                    "visual_capture",
+                    implemented=True,
+                    operational=False,
+                    state="INITIALIZING",
+                    requested_ram_mb=round(max(0.0, ram_mb), 2),
+                    granted_ram_mb=0.0,
+                    requested_vram_mb=round(max(0.0, vram_mb), 2),
+                    granted_vram_mb=0.0,
+                )
+            # INACTIVE e ENDED: sem sessão ativa, sem concessão.
+            self._visual_capture_session_id = None
+            return self._registry.update_consumer(
+                "visual_capture",
+                implemented=True,
+                operational=False,
+                state="INACTIVE",
+                requested_ram_mb=0.0,
+                granted_ram_mb=0.0,
+                requested_vram_mb=0.0,
+                granted_vram_mb=0.0,
+            )
+
     def _build_status_unlocked(self) -> ResourceStatusResponse:
         assert self._last_analysis is not None and self._last_budget is not None
         a = self._last_analysis

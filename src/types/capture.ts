@@ -25,7 +25,16 @@ export type PixelFormat = "bgra8" | "rgba8" | "unknown";
 
 export type FrameAvailability = "AVAILABLE" | "UNAVAILABLE";
 
-export type ResourcePressure = "NORMAL" | "CONSTRAINED" | "DEGRADED" | "CRITICAL" | "RECOVERING";
+export type ResourcePressure =
+  | "NORMAL"
+  | "CONSTRAINED"
+  | "DEGRADED"
+  | "CRITICAL"
+  | "RECOVERING"
+  // Fase 08.1 — estados do Resource Engine aceitos pelo Rust.
+  | "INITIALIZING"
+  | "PAUSED"
+  | "ERROR";
 
 export interface CaptureFrameMetadata {
   frame_id: number;
@@ -45,6 +54,47 @@ export interface CaptureFrameMetadata {
   capture_latency_ms: number | null;
   geometry_revision: number;
   availability: FrameAvailability;
+  /** Fase 08.1 — latência do transporte da prévia (nulo quando indisponível). */
+  transfer_latency_ms: number | null;
+  /** Fase 08.1 — quadros recebidos pelo transporte até este quadro. */
+  received_frames: number;
+  /** Fase 08.1 — quadros apresentados (desenhados) até este quadro. */
+  presented_frames: number;
+}
+
+/**
+ * Fase 08.1 — metadados do cabeçalho JSON do transporte binário da prévia.
+ *
+ * É o objeto `metadata` de `[u32 LE metadata_len][metadata JSON][pixels
+ * BGRA8]` servido por `capture_get_preview_frame`. Ao contrário do
+ * `CaptureFrameMetadata` completo, carrega só o necessário para validar e
+ * ordenar a prévia: sequência, sessão, gerações e as métricas de
+ * latência/contagem do transporte.
+ */
+export interface PreviewFrameMetadata {
+  sequence: number;
+  session_id: string;
+  /** Geração da sessão ativa no Rust no momento da captura. */
+  session_generation: number;
+  /** Geração da configuração efetiva no momento da captura. */
+  config_generation: number;
+  captured_at: string;
+  received_at: string;
+  processed_at: string | null;
+  presented_at: string | null;
+  dropped_frames: number;
+  invalid_frames: number;
+  capture_fps: number | null;
+  processing_fps: number | null;
+  capture_latency_ms: number | null;
+  processing_latency_ms: number | null;
+  allocated_memory_bytes: number;
+  /** Latência do transporte da prévia (nulo quando indisponível). */
+  transfer_latency_ms: number | null;
+  /** Quadros recebidos pelo transporte até este quadro. */
+  received_frames: number;
+  /** Quadros apresentados (desenhados) até este quadro. */
+  presented_frames: number;
 }
 
 export interface CaptureConfig {
@@ -142,12 +192,12 @@ export interface CaptureEventPayload {
 }
 
 export interface PreviewFrame {
-  metadata: CaptureFrameMetadata;
+  metadata: PreviewFrameMetadata;
   width: number;
   height: number;
   row_pitch: number;
   /** Bytes BGRA8 (`row_pitch = width × 4`, sem padding na prévia). */
-  bytes: number[];
+  bytes: Uint8Array;
 }
 
 export interface CaptureConfigPair {

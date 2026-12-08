@@ -53,7 +53,7 @@ function makeWindow(overrides: Partial<WindowInfo> = {}): WindowInfo {
 }
 
 const listPayload = (windows: WindowInfo[], revision = 2) => ({
-  contract_version: "0.8.0",
+  contract_version: "0.8.1",
   revision,
   timestamp: "2026-12-07T19:00:00Z",
   windows,
@@ -62,7 +62,7 @@ const listPayload = (windows: WindowInfo[], revision = 2) => ({
 });
 
 const statusPayload = {
-  contract_version: "0.8.0",
+  contract_version: "0.8.1",
   state: "UNSELECTED",
   revision: 2,
   tracked_window_id: null,
@@ -211,7 +211,7 @@ describe("useWindowStore — Fase 07", () => {
       if (cmd === "window_get_monitors") return [];
       if (cmd === "window_get_diagnostics")
         return {
-          contract_version: "0.8.0",
+          contract_version: "0.8.1",
           status: statusPayload,
           event_history: [],
           recent_errors: [],
@@ -337,7 +337,7 @@ describe("useWindowStore — Fase 07.1", () => {
   it("diagnósticos antigos não sobrescrevem estados recentes (item 11)", async () => {
     useWindowStore.setState({ inventoryRevision: 10, diagnostics: null, status: null });
     invoke.mockResolvedValue({
-      contract_version: "0.8.0",
+      contract_version: "0.8.1",
       status: { ...statusPayload, revision: 5 },
       event_history: [],
       recent_errors: [],

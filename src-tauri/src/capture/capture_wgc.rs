@@ -24,7 +24,67 @@
 use super::capture_device::probe_device;
 use super::capture_engine::{CaptureProvider, CaptureSessionHandle, CaptureSessionRequest, RawCaptureFrame};
 use super::capture_errors::{CaptureError, CaptureResult};
-use super::capture_types::{CaptureCapabilities, CaptureProfile, PixelFormat};
+use super::capture_types::{CaptureCapabilities, CaptureProfile, PixelFormat, MAX_CAPTURE_BYTES};
+
+/// Validação pura de um quadro mapeado (Fase 08.1, item 5) — testável
+/// fora do Windows.
+///
+/// Valida TUDO antes de qualquer cópia de memória: largura compatível
+/// com a textura real, altura sem exceder a textura mapeada, row pitch
+/// compatível com o formato, ponteiro mapeado não nulo, tamanho da
+/// alocação dentro do orçamento e multiplicações protegidas contra
+/// overflow. Dimensões incompatíveis → `InvalidFrame` (o quadro é
+/// descartado com segurança e a reconfiguração é solicitada — nunca uma
+/// leitura fora dos limites).
+pub fn validate_mapped_frame(
+    texture_width: u32,
+    texture_height: u32,
+    width: u32,
+    height: u32,
+    row_pitch: u32,
+    mapped_ptr_null: bool,
+    max_bytes: u64,
+) -> CaptureResult<()> {
+    if width == 0 || height == 0 {
+        return Err(CaptureError::invalid_frame("quadro com dimensão zero."));
+    }
+    if width > texture_width {
+        return Err(CaptureError::invalid_frame(format!(
+            "largura do ContentSize ({width}) maior que a textura real ({texture_width}) — redimensionamento em andamento; quadro descartado.",
+        )));
+    }
+    if height > texture_height {
+        return Err(CaptureError::invalid_frame(format!(
+            "altura do ContentSize ({height}) maior que a textura real ({texture_height}) — redimensionamento em andamento; quadro descartado.",
+        )));
+    }
+    if mapped_ptr_null {
+        return Err(CaptureError::invalid_frame("ponteiro da textura mapeada inválido (nulo)."));
+    }
+    let min_pitch = match width.checked_mul(4) {
+        Some(p) => p,
+        None => return Err(CaptureError::invalid_frame("largura com overflow no cálculo do row pitch.")),
+    };
+    if row_pitch < min_pitch {
+        return Err(CaptureError::invalid_frame(format!(
+            "row pitch {row_pitch} menor que largura × 4 ({min_pitch}).",
+        )));
+    }
+    let allocation = match (row_pitch as u64).checked_mul(height as u64) {
+        Some(bytes) => bytes,
+        None => {
+            return Err(CaptureError::invalid_frame(
+                "dimensões com overflow no cálculo da alocação — alocação rejeitada.",
+            ))
+        }
+    };
+    if allocation > max_bytes {
+        return Err(CaptureError::invalid_frame(format!(
+            "alocação de {allocation} bytes acima do orçamento ({max_bytes}) — quadro descartado.",
+        )));
+    }
+    Ok(())
+}
 
 /// Provedor Windows Graphics Capture.
 pub struct WgcCaptureProvider;
@@ -44,19 +104,31 @@ impl Default for WgcCaptureProvider {
 impl CaptureProvider for WgcCaptureProvider {
     fn capabilities(&self) -> CaptureCapabilities {
         let device = probe_device();
-        let supported = device.available;
+        // Fase 08.1 (item 15): a disponibilidade do WGC é validada
+        // explicitamente — a disponibilidade do D3D11 não é mais usada
+        // como indicação do WGC.
+        #[cfg(target_os = "windows")]
+        let wgc_available = super::capture_device::probe_wgc();
+        #[cfg(not(target_os = "windows"))]
+        let wgc_available = false;
+        let supported = device.available && wgc_available;
         CaptureCapabilities {
             supported,
             platform: "windows".to_string(),
             reason: if supported {
                 None
-            } else {
+            } else if !device.available {
                 Some(format!(
                     "Captura visual indisponível: {}. O Windows Graphics Capture exige Windows 10 (1803+) com Direct3D 11.",
                     device.description
                 ))
+            } else {
+                Some(
+                    "Captura visual indisponível: Windows Graphics Capture não disponível neste sistema."
+                        .to_string(),
+                )
             },
-            wgc_available: supported,
+            wgc_available,
             d3d11_available: device.available,
             profiles: vec![
                 CaptureProfile::Minimal,
@@ -89,7 +161,7 @@ impl CaptureProvider for WgcCaptureProvider {
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
-    use super::{CaptureError, CaptureResult, CaptureSessionRequest, PixelFormat, RawCaptureFrame};
+    use super::{CaptureError, CaptureResult, CaptureSessionRequest, PixelFormat, RawCaptureFrame, MAX_CAPTURE_BYTES};
     use super::CaptureSessionHandle;
     use windows::core::Interface;
     use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
@@ -100,6 +172,7 @@ mod windows_impl {
         ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
         D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
     use windows::Win32::Graphics::Dxgi::IDXGIDevice;
     use windows::Win32::System::WinRT::Direct3D11::{
@@ -107,6 +180,22 @@ mod windows_impl {
     };
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
     use std::time::SystemTime;
+
+    /// Garante `Unmap` após um `Map` bem-sucedido (Fase 08.1, item 5):
+    /// o `Drop` chama `Unmap` mesmo em retorno antecipado por erro —
+    /// nenhuma textura mapeada fica sem `Unmap`.
+    struct UnmapGuard<'a> {
+        context: &'a ID3D11DeviceContext,
+        texture: &'a ID3D11Texture2D,
+    }
+
+    impl Drop for UnmapGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                self.context.Unmap(self.texture, 0);
+            }
+        }
+    }
 
     /// Sessão WGC: item + frame pool + sessão de captura + dispositivo D3D11.
     ///
@@ -124,11 +213,17 @@ mod windows_impl {
         geometry_revision: u64,
         started: bool,
         alive: bool,
+        /// Textura de staging REUTILIZADA enquanto formato e dimensões
+        /// forem compatíveis (Fase 08.1, item 12): criar uma nova por
+        /// quadro era alocação desnecessária. Invalidada na reconfiguração.
+        staging: Option<(D3D11_TEXTURE2D_DESC, ID3D11Texture2D)>,
     }
 
     impl WgcCaptureSession {
         pub fn new(request: &CaptureSessionRequest) -> CaptureResult<Self> {
             unsafe {
+                // 0. COM/WinRT na thread de criação (Fase 08.1, item 15).
+                super::super::capture_device::ensure_com_initialized()?;
                 // 1. Dispositivo D3D11 com suporte a BGRA.
                 let (device, context) = super::super::capture_device::create_d3d11_device()?;
                 // 2. Dispositivo Direct3D (WinRT) a partir do DXGI.
@@ -190,40 +285,97 @@ mod windows_impl {
 
         /// Copia um quadro da textura da GPU para a CPU, respeitando o
         /// `RowPitch` real da textura de staging (item 12).
-        fn read_frame_pixels(
-            &self,
-            texture: &ID3D11Texture2D,
-            _width: u32,
-            height: u32,
-        ) -> CaptureResult<(u32, Vec<u8>)> {
-            unsafe {
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                texture.GetDesc(&mut desc);
-                let mut staging_desc = desc;
+        /// Textura de staging reutilizada enquanto formato e dimensões
+        /// forem compatíveis (Fase 08.1, item 12). Quando incompatível, a
+        /// antiga é descartada e uma nova é criada.
+        fn staging_texture(&mut self, desc: &D3D11_TEXTURE2D_DESC) -> CaptureResult<&ID3D11Texture2D> {
+            let compatible = self.staging.as_ref().is_some_and(|(cached, _)| {
+                cached.Width == desc.Width && cached.Height == desc.Height && cached.Format == desc.Format
+            });
+            if !compatible {
+                let mut staging_desc = *desc;
                 staging_desc.Usage = D3D11_USAGE_STAGING;
                 staging_desc.BindFlags = 0;
                 staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
                 staging_desc.MiscFlags = 0;
                 let mut staging: Option<ID3D11Texture2D> = None;
-                self.device
-                    .CreateTexture2D(&staging_desc, None, Some(&mut staging))
-                    .map_err(|err| {
-                        CaptureError::device_failed(format!("falha ao criar textura de staging: {err}"))
-                    })?;
+                unsafe {
+                    self.device
+                        .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                        .map_err(|err| {
+                            CaptureError::device_failed(format!("falha ao criar textura de staging: {err}"))
+                        })?;
+                }
                 let staging = staging.ok_or_else(|| {
                     CaptureError::device_failed("textura de staging não devolvida.")
                 })?;
-                self.context.CopyResource(&staging, texture);
+                self.staging = Some((staging_desc, staging));
+            }
+            Ok(&self.staging.as_ref().expect("textura de staging criada").1)
+        }
+
+        /// Copia um quadro da textura da GPU para a CPU, respeitando o
+        /// `RowPitch` real da textura de staging (item 12).
+        ///
+        /// Fase 08.1 (item 5): TODA a validação acontece ANTES da cópia —
+        /// o parâmetro `width` (antes `_width`, não usado) agora participa
+        /// da validação contra a textura real; a altura do ContentSize é
+        /// validada contra a textura mapeada; o formato DXGI é verificado;
+        /// o ponteiro mapeado é validado; a alocação é limitada e as
+        /// multiplicações são protegidas contra overflow; e o `Unmap` é
+        /// garantido pelo `UnmapGuard` após um mapeamento bem-sucedido.
+        /// Dimensões incompatíveis → `InvalidFrame` (descarte seguro +
+        /// reconfiguração), nunca leitura fora dos limites.
+        fn read_frame_pixels(
+            &mut self,
+            texture: &ID3D11Texture2D,
+            width: u32,
+            height: u32,
+        ) -> CaptureResult<(u32, Vec<u8>)> {
+            unsafe {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                texture.GetDesc(&mut desc);
+                if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                    return Err(CaptureError::invalid_frame(format!(
+                        "formato DXGI incompatível: {:?} (esperado B8G8R8A8_UNORM).",
+                        desc.Format
+                    )));
+                }
+                // Validação de dimensões ANTES do mapeamento: o ContentSize
+                // pode divergir da textura real durante o redimensionamento
+                // (ex.: textura 1280×720 com ContentSize maior).
+                super::validate_mapped_frame(
+                    desc.Width,
+                    desc.Height,
+                    width,
+                    height,
+                    width * 4,
+                    false,
+                    MAX_CAPTURE_BYTES,
+                )?;
+                let staging = self.staging_texture(&desc)?;
+                self.context.CopyResource(staging, texture);
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
-                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     .map_err(|err| {
                         CaptureError::device_failed(format!("falha ao mapear textura: {err}"))
                     })?;
+                // `Unmap` garantido pelo guarda, mesmo em erro abaixo.
+                let _unmap = UnmapGuard { context: &self.context, texture: staging };
                 // `RowPitch` REAL da textura (item 12): pode ser maior que
-                // `width × 4` por alinhamento — as linhas são copiadas uma
-                // a uma pelo pitch real.
+                // `width × 4` por alinhamento — a validação completa (pitch
+                // real, ponteiro, alocação) ocorre ANTES de copiar linhas.
                 let row_pitch = mapped.RowPitch;
+                super::validate_mapped_frame(
+                    desc.Width,
+                    desc.Height,
+                    width,
+                    height,
+                    row_pitch,
+                    mapped.pData.is_null(),
+                    MAX_CAPTURE_BYTES,
+                )?;
                 let mut bytes = vec![0u8; row_pitch as usize * height as usize];
                 let src = mapped.pData as *const u8;
                 for y in 0..height as usize {
@@ -231,9 +383,15 @@ mod windows_impl {
                     let dst_row = &mut bytes[y * row_pitch as usize..(y + 1) * row_pitch as usize];
                     std::ptr::copy_nonoverlapping(src_row, dst_row.as_mut_ptr(), row_pitch as usize);
                 }
-                self.context.Unmap(&staging, 0);
                 Ok((row_pitch, bytes))
             }
+        }
+
+        /// `true` quando o dispositivo gráfico foi removido (item 15):
+        /// distingue falha real do dispositivo de ausência temporária de
+        /// quadro.
+        fn device_removed(&self) -> bool {
+            unsafe { self.device.GetDeviceRemovedReason().is_err() }
         }
     }
 
@@ -250,13 +408,29 @@ mod windows_impl {
         }
 
         fn stop(&mut self) -> CaptureResult<()> {
+            // Fase 08.1 (item 15): os resultados de `Close` NÃO são mais
+            // descartados — a falha de encerramento vira diagnóstico
+            // verificável (ambos os `Close` são tentados, mesmo que o
+            // primeiro falhe).
+            let mut failures: Vec<String> = Vec::new();
             if self.started {
-                let _ = self.session.Close();
+                if let Err(err) = self.session.Close() {
+                    failures.push(format!("GraphicsCaptureSession.Close: {err}"));
+                }
                 self.started = false;
             }
-            let _ = self.pool.Close();
+            if let Err(err) = self.pool.Close() {
+                failures.push(format!("Direct3D11CaptureFramePool.Close: {err}"));
+            }
             self.alive = false;
-            Ok(())
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(CaptureError::device_failed(format!(
+                    "falha no encerramento gráfico (diagnóstico verificável): {}.",
+                    failures.join("; ")
+                )))
+            }
         }
 
         fn try_next_frame(&mut self) -> CaptureResult<Option<RawCaptureFrame>> {
@@ -266,8 +440,16 @@ mod windows_impl {
             let frame = match self.pool.TryGetNextFrame() {
                 Ok(frame) => frame,
                 Err(err) => {
-                    // Sem quadro disponível no momento: não é erro.
-                    let _ = err;
+                    // Fase 08.1 (item 15): distingue ausência temporária de
+                    // quadro de falha real do dispositivo — dispositivo
+                    // removido é erro controlado (a sessão é encerrada);
+                    // qualquer outro erro do pool significa "sem quadro
+                    // disponível no momento" (aguardar, não encerrar).
+                    if self.device_removed() {
+                        return Err(CaptureError::device_failed(format!(
+                            "dispositivo gráfico removido durante a captura: {err}"
+                        )));
+                    }
                     return Ok(None);
                 }
             };
@@ -329,6 +511,8 @@ mod windows_impl {
                 })?;
             self.width = width;
             self.height = height;
+            // A textura de staging é invalidada: as dimensões mudaram.
+            self.staging = None;
             self.geometry_revision += 1;
             Ok(())
         }
@@ -336,12 +520,49 @@ mod windows_impl {
         fn is_alive(&self) -> bool {
             self.alive
         }
+
+        fn native_bytes(&self) -> u64 {
+            // Textura de staging em cache (0 antes do primeiro quadro).
+            self.staging
+                .as_ref()
+                .map(|(desc, _)| desc.Width as u64 * desc.Height as u64 * 4)
+                .unwrap_or(0)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_frame_validation_rejects_oversized_content_size() {
+        // Fase 08.1 (item 5/17): ContentSize maior que a textura real →
+        // descarte ANTES da cópia (nunca leitura fora dos limites).
+        // Textura real 1280×720, ContentSize 1600×900.
+        let err = validate_mapped_frame(1280, 720, 1600, 900, 1600 * 4, false, MAX_CAPTURE_BYTES)
+            .expect_err("ContentSize maior que a textura");
+        assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::InvalidFrame);
+        // Altura maior que a textura, largura compatível.
+        assert!(validate_mapped_frame(1280, 720, 1280, 721, 1280 * 4, false, MAX_CAPTURE_BYTES).is_err());
+        // Dimensões compatíveis passam.
+        assert!(validate_mapped_frame(1280, 720, 1280, 720, 1280 * 4, false, MAX_CAPTURE_BYTES).is_ok());
+        // Row pitch menor que largura × 4.
+        assert!(validate_mapped_frame(1280, 720, 1280, 720, 1280 * 4 - 4, false, MAX_CAPTURE_BYTES).is_err());
+    }
+
+    #[test]
+    fn mapped_frame_validation_rejects_null_pointer_and_overflow() {
+        // Fase 08.1 (item 5/17): ponteiro mapeado inválido → erro controlado.
+        assert!(validate_mapped_frame(640, 480, 640, 480, 640 * 4, true, MAX_CAPTURE_BYTES).is_err());
+        // Dimensões com overflow → alocação rejeitada.
+        assert!(validate_mapped_frame(u32::MAX, u32::MAX, u32::MAX, u32::MAX, u32::MAX, false, MAX_CAPTURE_BYTES)
+            .is_err());
+        // Alocação acima do orçamento → rejeitada.
+        assert!(validate_mapped_frame(7680, 4320, 7680, 4320, 7680 * 4, false, 1024).is_err());
+        // Dimensão zero.
+        assert!(validate_mapped_frame(640, 480, 0, 480, 0, false, MAX_CAPTURE_BYTES).is_err());
+    }
 
     #[test]
     fn wgc_capabilities_report_support_explicitly() {

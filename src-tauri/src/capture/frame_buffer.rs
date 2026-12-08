@@ -21,17 +21,36 @@ pub struct FrameSlot {
     pub bytes: Vec<u8>,
 }
 
-/// Buffer circular de quadros com descarte controlado.
+/// Resultado da inserção de um quadro no buffer (Fase 08.1, item 12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushOutcome {
+    /// Quadro aceito; `dropped_old` indica se algum quadro antigo foi
+    /// descartado (saturação ou teto de bytes).
+    Accepted { dropped_old: bool },
+    /// Quadro recusado: ele sozinho excede o teto de bytes do buffer.
+    Rejected,
+}
 #[derive(Debug)]
 pub struct FrameBuffer {
     slots: VecDeque<FrameSlot>,
     capacity: usize,
+    /// Teto de bytes do buffer (Fase 08.1, item 12): além da quantidade
+    /// de posições, a memória é limitada em bytes. `u64::MAX` = sem teto
+    /// (comportamento anterior).
+    max_bytes: u64,
     dropped: u64,
     allocated_bytes: u64,
 }
 
 impl FrameBuffer {
     pub fn new(capacity: usize) -> CaptureResult<Self> {
+        Self::with_budget(capacity, u64::MAX)
+    }
+
+    /// Buffer com teto de bytes: um quadro que sozinho excede o teto é
+    /// recusado (contado como descarte); caso contrário, os quadros mais
+    /// antigos são removidos até caber.
+    pub fn with_budget(capacity: usize, max_bytes: u64) -> CaptureResult<Self> {
         if capacity == 0 || capacity > MAX_BUFFER_SLOTS {
             return Err(CaptureError::invalid_argument(format!(
                 "capacidade do buffer fora do intervalo 1..={MAX_BUFFER_SLOTS}: {capacity}."
@@ -40,6 +59,7 @@ impl FrameBuffer {
         Ok(Self {
             slots: VecDeque::with_capacity(capacity),
             capacity,
+            max_bytes,
             dropped: 0,
             allocated_bytes: 0,
         })
@@ -47,6 +67,26 @@ impl FrameBuffer {
 
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Teto de bytes configurado.
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    /// Ajusta o teto de bytes, removendo os quadros mais antigos até
+    /// caber (reconfiguração — item 12).
+    pub fn set_max_bytes(&mut self, max_bytes: u64) {
+        self.max_bytes = max_bytes;
+        while self.allocated_bytes > self.max_bytes {
+            match self.slots.pop_front() {
+                Some(old) => {
+                    self.allocated_bytes = self.allocated_bytes.saturating_sub(old.bytes.len() as u64);
+                    self.dropped += 1;
+                }
+                None => break,
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -68,19 +108,33 @@ impl FrameBuffer {
     }
 
     /// Insere um quadro; quando cheio, descarta o mais antigo (e conta).
-    /// Retorna `true` quando algum quadro antigo foi descartado.
-    pub fn push(&mut self, metadata: CaptureFrameMetadata, bytes: Vec<u8>) -> bool {
+    /// Retorna `Accepted` quando o quadro entrou (com `dropped_old`
+    /// indicando descarte de quadros antigos por saturação/teto de
+    /// bytes) ou `Rejected` quando o próprio quadro excede o teto de
+    /// bytes (a alocação acima do orçamento é impedida).
+    pub fn push(&mut self, metadata: CaptureFrameMetadata, bytes: Vec<u8>) -> PushOutcome {
+        // Fase 08.1 (item 12): quadro que sozinho excede o teto de bytes
+        // é recusado — a alocação acima do orçamento é impedida.
+        if (bytes.len() as u64) > self.max_bytes {
+            self.dropped += 1;
+            return PushOutcome::Rejected;
+        }
         let mut dropped_old = false;
-        if self.slots.len() >= self.capacity {
-            if let Some(old) = self.slots.pop_front() {
-                self.allocated_bytes = self.allocated_bytes.saturating_sub(old.bytes.len() as u64);
-                self.dropped += 1;
-                dropped_old = true;
+        while self.slots.len() >= self.capacity
+            || self.allocated_bytes + bytes.len() as u64 > self.max_bytes
+        {
+            match self.slots.pop_front() {
+                Some(old) => {
+                    self.allocated_bytes = self.allocated_bytes.saturating_sub(old.bytes.len() as u64);
+                    self.dropped += 1;
+                    dropped_old = true;
+                }
+                None => break,
             }
         }
         self.allocated_bytes += bytes.len() as u64;
         self.slots.push_back(FrameSlot { metadata, bytes });
-        dropped_old
+        PushOutcome::Accepted { dropped_old }
     }
 
     /// Quadro mais recente, sem removê-lo.
@@ -146,6 +200,9 @@ mod tests {
             row_pitch: 8,
             buffer_size: 16,
             capture_latency_ms: None,
+            transfer_latency_ms: None,
+            received_frames: 0,
+            presented_frames: 0,
             geometry_revision: 1,
             availability: FrameAvailability::Available,
         }
@@ -190,5 +247,28 @@ mod tests {
     fn invalid_capacity_is_rejected() {
         assert!(FrameBuffer::new(0).is_err());
         assert!(FrameBuffer::new(MAX_BUFFER_SLOTS + 1).is_err());
+    }
+
+    #[test]
+    fn byte_budget_prevents_allocation_above_budget() {
+        // Fase 08.1 (item 12/17): teto de bytes além da contagem de slots.
+        let mut buffer = FrameBuffer::with_budget(3, 32).expect("buffer");
+        buffer.push(metadata(1), vec![0u8; 16]);
+        buffer.push(metadata(2), vec![0u8; 16]);
+        assert_eq!(buffer.len(), 2);
+        // Terceiro quadro de 16 bytes excederia 32 → o mais antigo sai.
+        buffer.push(metadata(3), vec![0u8; 16]);
+        assert_eq!(buffer.len(), 2);
+        assert_eq!(buffer.allocated_bytes(), 32);
+        assert_eq!(buffer.dropped_frames(), 1);
+        // Quadro que sozinho excede o teto é recusado (não entra).
+        assert_eq!(buffer.push(metadata(4), vec![0u8; 64]), PushOutcome::Rejected);
+        assert_eq!(buffer.len(), 2);
+        assert_eq!(buffer.allocated_bytes(), 32);
+        assert_eq!(buffer.dropped_frames(), 2);
+        // Reduzir o teto remove os mais antigos até caber.
+        buffer.set_max_bytes(16);
+        assert_eq!(buffer.len(), 1);
+        assert_eq!(buffer.allocated_bytes(), 16);
     }
 }

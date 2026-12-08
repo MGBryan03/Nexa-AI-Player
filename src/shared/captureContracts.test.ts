@@ -9,11 +9,13 @@ import {
   CaptureSessionInfoSchema,
   CaptureStatisticsSchema,
   CaptureStatusSchema,
+  PreviewFrameHeaderSchema,
+  PreviewFrameMetadataSchema,
   PreviewFrameSchema,
 } from "@/shared/captureContracts";
 
 const status = {
-  contract_version: "0.8.0",
+  contract_version: "0.8.1",
   state: "CAPTURING",
   session: {
     session_id: "cap-1",
@@ -63,8 +65,8 @@ const statistics = {
 };
 
 describe("captureContracts (Fase 08)", () => {
-  it("usa a versão do contrato 0.8.0", () => {
-    expect(CAPTURE_CONTRACT_VERSION).toBe("0.8.0");
+  it("usa a versão do contrato 0.8.1", () => {
+    expect(CAPTURE_CONTRACT_VERSION).toBe("0.8.1");
   });
 
   it("aceita status válido", () => {
@@ -124,6 +126,9 @@ describe("captureContracts (Fase 08)", () => {
       capture_latency_ms: null,
       geometry_revision: 1,
       availability: "AVAILABLE",
+      transfer_latency_ms: null,
+      received_frames: 0,
+      presented_frames: 0,
     };
     expect(CaptureFrameMetadataSchema.safeParse(frame).success).toBe(true);
   });
@@ -143,7 +148,7 @@ describe("captureContracts (Fase 08)", () => {
     ).toBe(true);
     expect(
       CaptureDiagnosticsSchema.safeParse({
-        contract_version: "0.8.0",
+        contract_version: "0.8.1",
         status,
         statistics,
         event_history: [],
@@ -170,32 +175,47 @@ describe("captureContracts (Fase 08)", () => {
     ).toBe(false);
   });
 
-  it("valida prévia com bytes BGRA8 limitados", () => {
+  it("valida prévia binária: metadados do cabeçalho e bytes BGRA8 (Fase 08.1)", () => {
+    const metadata = {
+      sequence: 1,
+      session_id: "cap-1",
+      session_generation: 1,
+      config_generation: 1,
+      captured_at: "2026-12-08T00:00:00Z",
+      received_at: "2026-12-08T00:00:00Z",
+      processed_at: "2026-12-08T00:00:00Z",
+      presented_at: null,
+      dropped_frames: 0,
+      invalid_frames: 0,
+      capture_fps: 30,
+      processing_fps: 30,
+      capture_latency_ms: 1.0,
+      processing_latency_ms: 2.0,
+      allocated_memory_bytes: 2457600,
+      transfer_latency_ms: 3,
+      received_frames: 10,
+      presented_frames: 9,
+    };
+    // Cabeçalho JSON do transporte binário: `{ metadata, width, height, row_pitch }`.
+    expect(PreviewFrameMetadataSchema.safeParse(metadata).success).toBe(true);
+    expect(
+      PreviewFrameMetadataSchema.safeParse({ ...metadata, config_generation: -1 }).success,
+    ).toBe(false);
+    expect(
+      PreviewFrameHeaderSchema.safeParse({ metadata, width: 2, height: 2, row_pitch: 8 }).success,
+    ).toBe(true);
+    expect(PreviewFrameHeaderSchema.safeParse({ metadata, width: 2, height: 2 }).success).toBe(
+      false,
+    );
+    // Quadro decodificado: `bytes` é Uint8Array (nunca `number[]`).
     const preview = {
-      metadata: {
-        frame_id: 1,
-        session_id: "cap-1",
-        sequence: 1,
-        window_id: "w-100-111-0",
-        captured_at: "2026-12-08T00:00:00Z",
-        received_at: "2026-12-08T00:00:00Z",
-        processed_at: "2026-12-08T00:00:00Z",
-        presented_at: null,
-        width: 2,
-        height: 2,
-        pixel_format: "bgra8",
-        row_pitch: 8,
-        buffer_size: 16,
-        capture_latency_ms: 1.0,
-        geometry_revision: 1,
-        availability: "AVAILABLE",
-      },
+      metadata,
       width: 2,
       height: 2,
       row_pitch: 8,
-      bytes: [0, 0, 0, 255, 10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255],
+      bytes: new Uint8Array([0, 0, 0, 255, 10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255]),
     };
     expect(PreviewFrameSchema.safeParse(preview).success).toBe(true);
-    expect(PreviewFrameSchema.safeParse({ ...preview, bytes: [256] }).success).toBe(false);
+    expect(PreviewFrameSchema.safeParse({ ...preview, bytes: [0, 0, 0, 255] }).success).toBe(false);
   });
 });
