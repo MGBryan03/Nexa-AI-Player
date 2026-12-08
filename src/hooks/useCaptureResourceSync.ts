@@ -21,6 +21,20 @@ import type { ResourcePressure } from "@/types/capture";
  * (`unavailable: true`) e NÃO aplica NORMAL — um NORMAL inventado
  * esconderia a falta de telemetria. Quando a telemetria volta, reporta
  * `unavailable: false` e aplica o `operational_state` real.
+ *
+ * v0.8.2 (modo degradado): o aviso acima continua verdadeiro, mas o
+ * Capture Manager NÃO bloqueia mais o início da captura nem suspende a
+ * sessão ativa só por falta de telemetria — o espelhamento é nativo
+ * (WGC) e funciona sem o backend Python. O bloqueio continua valendo
+ * apenas para pressão crítica confirmada. A interface exibe o aviso a
+ * partir de `CaptureStatus.telemetry_unavailable`.
+ *
+ * v0.8.2 (carga do status): a Central de captura nunca carregava o
+ * status de recursos — `refreshResources()` só era chamado pela
+ * ResourcesPage — então `resourcesStatus` ficava `null` para sempre
+ * nesta página e o hook reportava "backend indisponível" mesmo com o
+ * backend conectado. Com o backend conectado e sem status, este hook
+ * dispara uma carga HTTP (uma vez por sessão de backend).
  */
 
 /**
@@ -58,11 +72,27 @@ export function mapOperationalStateToPressure(
 }
 
 export function useCaptureResourceSync(): void {
+  const snapshot = useBackendStore((state) => state.snapshot);
   const resourcesStatus = useBackendStore((state) => state.resourcesStatus);
+  const resourcesLoading = useBackendStore((state) => state.resourcesLoading);
+  const refreshResources = useBackendStore((state) => state.refreshResources);
   const backendStale = useBackendStore((state) => state.isResourcesStale());
   const applyResourceState = useCaptureStore((state) => state.applyResourceState);
   const lastApplied = useRef<ResourcePressure | null>(null);
   const lastReportedUnavailable = useRef<boolean | null>(null);
+  const lastRefreshForSession = useRef<string | null>(null);
+
+  // v0.8.2: com o backend conectado e sem status de recursos, carrega o
+  // status via HTTP (uma vez por sessão de backend). Sem isso, a Central
+  // de captura ficava presa em `resourcesStatus === null` e o hook
+  // reportava o backend como indisponível para sempre.
+  useEffect(() => {
+    if (snapshot.state !== "CONNECTED" || resourcesStatus !== null || resourcesLoading) return;
+    const sessionKey = `${snapshot.instanceId ?? "?"}/${snapshot.managedPid ?? "?"}`;
+    if (lastRefreshForSession.current === sessionKey) return;
+    lastRefreshForSession.current = sessionKey;
+    void refreshResources();
+  }, [snapshot, resourcesStatus, resourcesLoading, refreshResources]);
 
   useEffect(() => {
     const unavailable = resourcesStatus === null || backendStale;

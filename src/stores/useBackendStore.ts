@@ -115,7 +115,6 @@ export function bumpHardwareSessionGeneration(clearStatic = false): number {
     resourceSessionId: null,
     lastResourceTelemetryAt: null,
     resourcesLoading: false,
-          lastResourceTelemetryAt: Date.now(),
     hardwareLoading: false,
     hardwareRefreshing: false,
     hardwareInfo: clearStatic ? null : state.hardwareInfo,
@@ -151,7 +150,6 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
   resourcesWorkloads: null,
   resourcesPolicies: null,
   resourcesLoading: false,
-          lastResourceTelemetryAt: Date.now(),
   resourcesError: null,
 
   appendTelemetryPacket: (packet) => {
@@ -280,7 +278,6 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
       if (capturedGen !== hardwareSessionGen) return;
       set({
         resourcesLoading: false,
-          lastResourceTelemetryAt: Date.now(),
         resourcesError:
           err instanceof Error && err.message
             ? err.message
@@ -290,7 +287,8 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
   },
 
   isResourcesStale: () => {
-    const { snapshot, resourceTelemetry, resourcesStatus, lastResourceTelemetryAt, nowTick } = get();
+    const { snapshot, resourceTelemetry, resourcesStatus, lastResourceTelemetryAt, nowTick } =
+      get();
     if (snapshot.state !== "CONNECTED") return true;
     if (resourceTelemetry) {
       if (resourceTelemetry.is_stale) return true;
@@ -299,10 +297,12 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
     }
     if (resourcesStatus) {
       if (resourcesStatus.thermal?.is_stale) return true;
-      if (lastResourceTelemetryAt) {
-        return nowTick - lastResourceTelemetryAt > STALE_AFTER_MS;
-      }
-      return false;
+      // Sem carimbo de tempo não há evidência de frescor: o status pode
+      // ser de uma sessão anterior ao último reinício do backend (v0.8.2).
+      // Nunca inventar `Date.now()` aqui — ver `refreshResources` (o
+      // sucesso carimba) e `applyResourceTelemetry` (cada pacote carimba).
+      if (!lastResourceTelemetryAt) return true;
+      return nowTick - lastResourceTelemetryAt > STALE_AFTER_MS;
     }
     return true;
   },

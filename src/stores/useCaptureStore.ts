@@ -26,10 +26,12 @@ function extractErrorMessage(err: unknown, fallback: string): string {
   if (typeof err === "string" && err.trim()) return err;
   if (err && typeof err === "object") {
     const rec = err as Record<string, unknown>;
-    if (typeof rec.message === "string" && rec.message.trim()) {
-      return typeof rec.code === "string" ? `[${rec.code}] ${rec.message}` : rec.message;
+    if (typeof rec["message"] === "string" && rec["message"].trim()) {
+      return typeof rec["code"] === "string"
+        ? `[${rec["code"]}] ${rec["message"]}`
+        : rec["message"];
     }
-    if (typeof rec.error === "string" && rec.error.trim()) return rec.error;
+    if (typeof rec["error"] === "string" && rec["error"].trim()) return rec["error"];
   }
   return fallback;
 }

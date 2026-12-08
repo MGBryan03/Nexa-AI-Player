@@ -151,6 +151,8 @@ export interface CaptureStatus {
   config_effective: CaptureConfig;
   resource_state: ResourcePressure;
   manual_paused: boolean;
+  /** v0.8.2 — telemetria de recursos indisponível (modo degradado). */
+  telemetry_unavailable: boolean;
   revision: number;
 }
 

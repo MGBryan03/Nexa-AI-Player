@@ -546,7 +546,7 @@ export type HardwareMetricsSnapshot = z.infer<typeof HardwareMetricsSnapshotSche
 function normalizeTelemetryEnvelope(raw: unknown): unknown {
   if (!raw || typeof raw !== "object") return raw;
   const pkt = { ...(raw as Record<string, unknown>) };
-  const rawMetrics = pkt.metrics;
+  const rawMetrics = pkt["metrics"];
   const isMetricsStale =
     rawMetrics && typeof rawMetrics === "object" && "cache" in rawMetrics
       ? Boolean((rawMetrics as { cache?: { is_stale?: boolean } }).cache?.is_stale)
@@ -554,10 +554,10 @@ function normalizeTelemetryEnvelope(raw: unknown): unknown {
         ? Boolean((rawMetrics as { stale?: boolean }).stale)
         : false;
 
-  if (!pkt.health || typeof pkt.health !== "object") {
-    pkt.health = {
+  if (!pkt["health"] || typeof pkt["health"] !== "object") {
+    pkt["health"] = {
       status: "ok",
-      version: typeof pkt.protocol_version === "string" ? pkt.protocol_version : "0.8.1",
+      version: typeof pkt["protocol_version"] === "string" ? pkt["protocol_version"] : "0.8.1",
       uptime_seconds: 0,
       monitoring_enabled: true,
       stale: isMetricsStale,
@@ -565,8 +565,16 @@ function normalizeTelemetryEnvelope(raw: unknown): unknown {
   }
 
   if (rawMetrics && typeof rawMetrics === "object" && !("cpu_percent" in rawMetrics)) {
-    const m = rawMetrics as Record<string, any>;
-    pkt.metrics = {
+    // Formato aninhado do backend Python (SystemMetricsResponse): cpu /
+    // ram / disk / gpu aninhados. Tipado explicitamente — sem `any`.
+    type NestedMetrics = {
+      cpu?: { usage_percent?: unknown; per_core_percent?: unknown };
+      ram?: { usage_percent?: unknown; used_mb?: unknown; total_mb?: unknown };
+      disk?: { usage_percent?: unknown; used_gb?: unknown; total_gb?: unknown };
+      gpu?: { status?: unknown; state?: unknown; [key: string]: unknown };
+    };
+    const m = rawMetrics as NestedMetrics;
+    pkt["metrics"] = {
       cpu_percent: Number(m.cpu?.usage_percent ?? 0),
       cpu_per_core: Array.isArray(m.cpu?.per_core_percent) ? m.cpu.per_core_percent : [],
       ram_percent: Number(m.ram?.usage_percent ?? 0),
@@ -579,7 +587,7 @@ function normalizeTelemetryEnvelope(raw: unknown): unknown {
         m.gpu && typeof m.gpu === "object"
           ? { status: String(m.gpu.status ?? m.gpu.state ?? "unknown"), ...m.gpu }
           : { status: "unavailable" },
-      timestamp: typeof pkt.timestamp === "string" ? pkt.timestamp : new Date().toISOString(),
+      timestamp: typeof pkt["timestamp"] === "string" ? pkt["timestamp"] : new Date().toISOString(),
       stale: isMetricsStale,
     };
   }
@@ -773,7 +781,7 @@ export function buildSanitizedDiagnosticsReport(params: {
 }): string {
   const report = {
     generatedAt: new Date().toISOString(),
-    appVersion: "0.8.1",
+    appVersion: "0.8.2",
     runtime: isTauriRuntime() ? "tauri-desktop" : "browser-preview",
     connection: {
       state: params.snapshot.state,

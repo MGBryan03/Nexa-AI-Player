@@ -22,7 +22,7 @@ import type {
   PreviewFrameMetadata,
 } from "@/types/capture";
 
-export const CAPTURE_CONTRACT_VERSION = "0.8.1" as const;
+export const CAPTURE_CONTRACT_VERSION = "0.8.2" as const;
 
 export const CaptureContractVersionSchema = z.literal(CAPTURE_CONTRACT_VERSION);
 
@@ -144,6 +144,8 @@ export const CaptureStatusSchema = z.object({
   config_effective: CaptureConfigSchema,
   resource_state: ResourcePressureSchema,
   manual_paused: z.boolean(),
+  /** v0.8.2 — telemetria de recursos indisponível (modo degradado). */
+  telemetry_unavailable: z.boolean(),
   revision: z.number().int().nonnegative(),
 });
 

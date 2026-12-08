@@ -1,8 +1,8 @@
-# Nexa AI Player · v0.8.1 (Fase 08 — Motor de captura visual em tempo real)
+# Nexa AI Player · v0.8.2 (Fase 08 — Motor de captura visual em tempo real)
 
 Aplicação desktop nativa (**Tauri 2 + Rust + React 19**) integrada ao backend local de processamento (**Python 3.11 + FastAPI + Uvicorn**) exclusivamente via loopback IPv4 (`127.0.0.1:8765`).
 
-## Arquitetura de Comunicação & Segurança (v0.8.1)
+## Arquitetura de Comunicação & Segurança (v0.8.2)
 
 - **Supervisor único de processo**: O runtime nativo **Rust** é o único responsável por iniciar, monitorar e encerrar o processo filho Python (`backend/run.py`), garantindo desligamento gracioso sem processos órfãos.
 - **Autenticação efêmera por instância**: A cada inicialização, o Rust gera um `NEXA_SESSION_TOKEN` criptograficamente aleatório (32 bytes / 64 hex) injetado apenas via variável de ambiente ao processo filho, exigido via cabeçalho `X-Nexa-Token` em todas as rotas HTTP protegidas e no handshake WebSocket.
@@ -36,5 +36,5 @@ bun run test
 
 ## Escopo Atual & Próximas Fases
 
-- **Implementado e validado (v0.8.1)**: Orquestração Rust <-> Python, autenticação local por token efêmero, telemetria real de CPU/RAM/Disco em tempo real via WebSocket, detecção de conflito de porta/instância, Central de Diagnóstico com logs sanitizados e persistência JSON atômica nativa, gerenciamento inteligente de janelas externas no Windows (inventário, seleção, acompanhamento, monitores e DPI) e captura visual em tempo real da janela autorizada (Windows Graphics Capture / Direct3D 11 — Fase 08).
+- **Implementado e validado (v0.8.2)**: Orquestração Rust <-> Python, autenticação local por token efêmero, telemetria real de CPU/RAM/Disco em tempo real via WebSocket, detecção de conflito de porta/instância, Central de Diagnóstico com logs sanitizados e persistência JSON atômica nativa, gerenciamento inteligente de janelas externas no Windows (inventário, seleção, acompanhamento, monitores e DPI) e captura visual em tempo real da janela autorizada (Windows Graphics Capture / Direct3D 11 — Fase 08).
 - **Ainda não implementado**: Overlay, inferência GPU/visão computacional, ambiente de simulação e execução autônoma de agentes.

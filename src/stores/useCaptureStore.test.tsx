@@ -15,7 +15,7 @@ function native() {
 
 function makeStatus(overrides: Partial<CaptureStatus> = {}): CaptureStatus {
   return {
-    contract_version: "0.8.1",
+    contract_version: "0.8.2",
     state: "IDLE",
     session: null,
     config_requested: {
@@ -36,6 +36,7 @@ function makeStatus(overrides: Partial<CaptureStatus> = {}): CaptureStatus {
     },
     resource_state: "NORMAL",
     manual_paused: false,
+    telemetry_unavailable: false,
     revision: 1,
     ...overrides,
   };
@@ -512,7 +513,7 @@ describe("useCaptureStore — Fase 08", () => {
     const newSession = activeSession({ session_id: "cap-2", generation: 1 });
     invoke.mockResolvedValueOnce(newSession);
     invoke.mockResolvedValueOnce({
-      contract_version: "0.8.1",
+      contract_version: "0.8.2",
       status: makeStatus({ state: "CAPTURING", revision: 7, session: newSession }),
       statistics: statisticsPayload(),
       event_history: [],

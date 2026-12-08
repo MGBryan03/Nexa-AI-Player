@@ -42,6 +42,7 @@ export function CapturePage() {
   const captureState = useCaptureStore((s) => s.captureState);
   const session = useCaptureStore((s) => s.session);
   const captureError = useCaptureStore((s) => s.error);
+  const telemetryUnavailable = useCaptureStore((s) => s.status?.telemetry_unavailable ?? false);
   const [tab, setTab] = useState<CaptureTab>("native");
   const [recording, setRecording] = useState<{ url: string; name: string } | null>(null);
   const input = useRef<HTMLInputElement>(null);
@@ -69,6 +70,15 @@ export function CapturePage() {
       </PageHeading>
 
       {captureError && <Notice>{captureError}</Notice>}
+
+      {telemetryUnavailable && (
+        <Notice>
+          Telemetria de recursos indisponível — a captura continua em modo degradado, sem
+          monitoramento de pressão de recursos. O espelhamento não está bloqueado, mas verifique o
+          backend na Central de Diagnóstico: sem telemetria, a proteção contra pressão crítica não
+          consegue avaliar o momento certo de suspender.
+        </Notice>
+      )}
 
       {!isDesktop && (
         <Notice>

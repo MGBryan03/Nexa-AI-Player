@@ -133,10 +133,14 @@ struct CaptureInner {
     active: Option<ActiveSession>,
     config_requested: CaptureConfig,
     resource_state: ResourcePressure,
-    /// Backend Python desconectado (Fase 08.1, item 11): política
-    /// conservadora — novas capturas são bloqueadas e a sessão ativa é
-    /// suspensa até a reconexão.
-    backend_unavailable: bool,
+    /// Telemetria de recursos indisponível (v0.8.2, modo degradado): o
+    /// frontend avisou que o backend Python não envia telemetria fresca
+    /// (ou que o status de recursos nunca foi carregado). NÃO bloqueia
+    /// novas capturas nem suspende a sessão ativa — o espelhamento
+    /// continua com aviso visível na interface. O bloqueio continua
+    /// valendo apenas para pressão crítica confirmada
+    /// (`resource_state.suspends_capture()`).
+    telemetry_unavailable: bool,
     transitions: VecDeque<CaptureTransition>,
     recent_errors: VecDeque<String>,
     last_ended: Option<CaptureSessionInfo>,
@@ -257,7 +261,7 @@ impl CaptureManager {
                 active: None,
                 config_requested: CaptureConfig::default(),
                 resource_state: ResourcePressure::Normal,
-                backend_unavailable: false,
+                telemetry_unavailable: false,
                 transitions: VecDeque::new(),
                 recent_errors: VecDeque::new(),
                 last_ended: None,
@@ -545,8 +549,8 @@ impl CaptureManager {
             CaptureError::initialization_failed("estado do Capture Manager indisponível.")
         })?;
         // Fase 08.1 (item 6/11): o orçamento não permite iniciar novas
-        // capturas sob pressão crítica, com o motor de recursos em erro
-        // ou com o backend desconectado — política conservadora.
+        // capturas sob pressão crítica ou com o motor de recursos em erro
+        // — política conservadora.
         if inner.resource_state.suspends_capture() {
             return Err(CaptureError::new(
                 CaptureErrorKind::ResourceExhausted,
@@ -556,12 +560,11 @@ impl CaptureManager {
                 ),
             ));
         }
-        if inner.backend_unavailable {
-            return Err(CaptureError::new(
-                CaptureErrorKind::ResourceExhausted,
-                "backend indisponível: novas capturas são bloqueadas até a reconexão.",
-            ));
-        }
+        // v0.8.2 (modo degradado): a falta de telemetria
+        // (`telemetry_unavailable`) NÃO bloqueia o início — o espelhamento
+        // é nativo (WGC) e funciona sem o backend Python; a interface
+        // exibe o aviso. O bloqueio acima continua valendo para pressão
+        // crítica confirmada.
         if let Some(active) = inner.active.as_ref() {
             if !active.session.is_terminal() {
                 return Err(CaptureError::already_active(&active.session.session_id));
@@ -700,13 +703,12 @@ impl CaptureManager {
             )));
         }
         // Fase 08.1 (item 6): a retomada manual é bloqueada quando o
-        // orçamento não permite (pressão crítica ou backend indisponível)
-        // — a pausa manual não fura a política conservadora.
-        if active.session.has_suspension(SuspensionReason::CriticalPressure)
-            || active.session.has_suspension(SuspensionReason::BackendUnavailable)
-        {
+        // orçamento não permite (pressão crítica confirmada) — a pausa
+        // manual não fura a política conservadora. v0.8.2: a falta de
+        // telemetria NÃO bloqueia a retomada (modo degradado).
+        if active.session.has_suspension(SuspensionReason::CriticalPressure) {
             return Err(CaptureError::invalid_state(
-                "retomada bloqueada: pressão crítica de recursos ou backend indisponível.",
+                "retomada bloqueada: pressão crítica de recursos.",
             ));
         }
         // Retomada autorizada (item 25): a origem é revalidada — uma
@@ -799,6 +801,7 @@ impl CaptureManager {
                     config_effective: CaptureConfig::default(),
                     resource_state: ResourcePressure::Normal,
                     manual_paused: false,
+                    telemetry_unavailable: true,
                     revision: self.revision(),
                 };
             }
@@ -825,6 +828,7 @@ impl CaptureManager {
             config_effective: effective,
             resource_state: inner.resource_state,
             manual_paused,
+            telemetry_unavailable: inner.telemetry_unavailable,
             revision: self.revision(),
         }
     }
@@ -1007,38 +1011,25 @@ impl CaptureManager {
         Ok(self.get_status())
     }
 
-    /// Informa que o backend Python está desconectado (ou reconectado)
-    /// (Fase 08.1, item 11): política conservadora — sem telemetria, a
-    /// captura é suspensa (motivo `BackendUnavailable`) e novas capturas
-    /// são bloqueadas até a reconexão. A ausência de telemetria NUNCA é
-    /// convertida em NORMAL.
+    /// Informa que o backend Python está sem telemetria fresca (ou que a
+    /// telemetria voltou) (Fase 08.1, item 11; v0.8.2, modo degradado).
+    ///
+    /// A ausência de telemetria NUNCA é convertida em NORMAL — o estado
+    /// real continua visível no `CaptureStatus.telemetry_unavailable`
+    /// para a interface exibir o aviso. Mas a falta de telemetria, por si
+    /// só, NÃO bloqueia novas capturas nem suspende a sessão ativa: o
+    /// espelhamento é nativo (WGC) e funciona sem o backend Python. O
+    /// bloqueio continua valendo apenas para pressão crítica confirmada
+    /// (`apply_resource_state` com CRITICAL/ERROR) e autorização inválida.
+    /// Quando a telemetria volta, o sinal é limpo e uma retomada pendente
+    /// pode ocorrer (`resume_if_recovered`).
     pub fn report_backend_unavailable(&self, unavailable: bool) -> CaptureResult<CaptureStatus> {
         let mut inner = self.inner.lock().map_err(|_| {
             CaptureError::initialization_failed("estado do Capture Manager indisponível.")
         })?;
-        inner.backend_unavailable = unavailable;
-        let mut events = Vec::new();
-        if let Some(active) = inner.active.as_mut() {
-            if unavailable {
-                active.session.add_suspension(SuspensionReason::BackendUnavailable);
-                if matches!(
-                    active.session.state,
-                    CaptureState::Capturing | CaptureState::Reconfiguring
-                ) {
-                    self.apply_active_transition(
-                        &mut inner,
-                        CaptureState::Suspended,
-                        "backend indisponível (política conservadora).",
-                        &mut events,
-                    );
-                }
-            } else {
-                active.session.clear_suspension(SuspensionReason::BackendUnavailable);
-            }
-        }
+        inner.telemetry_unavailable = unavailable;
         let try_resume = !unavailable;
         drop(inner);
-        self.emit_all(events);
         if try_resume {
             self.resume_if_recovered();
         }
@@ -2036,21 +2027,26 @@ mod tests {
     }
 
     #[test]
-    fn backend_disconnected_uses_conservative_policy() {
-        // Item 6/11/17: backend desconectado → política conservadora
-        // (suspensão + bloqueio de novas capturas); reconexão → retomada.
+    fn backend_telemetry_loss_is_degraded_not_blocking() {
+        // v0.8.2 (modo degradado): a falta de telemetria NÃO suspende a
+        // sessão ativa nem bloqueia novas capturas — o espelhamento é
+        // nativo (WGC) e continua com aviso visível
+        // (`telemetry_unavailable` no status). A reconexão limpa o sinal.
+        // O bloqueio continua valendo apenas para pressão crítica
+        // confirmada (ver `start_under_critical_pressure_is_rejected`).
         let (_wm, mgr, id) = started_manager();
         mgr.start(&id, None, true).expect("start");
         mgr.report_backend_unavailable(true).expect("backend off");
-        assert_eq!(mgr.get_status().state, CaptureState::Suspended);
+        assert!(mgr.get_status().telemetry_unavailable);
+        assert_eq!(mgr.get_status().state, CaptureState::Capturing);
         mgr.tick();
-        assert_eq!(mgr.get_status().state, CaptureState::Suspended);
-        // Novas capturas bloqueadas enquanto o backend está fora.
-        let err = mgr.start(&id, None, true).expect_err("start com backend fora");
-        assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::ResourceExhausted);
-        mgr.report_backend_unavailable(false).expect("backend on");
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
         mgr.stop().expect("stop");
+        // Novas capturas NÃO são bloqueadas pela falta de telemetria.
+        mgr.start(&id, None, true).expect("start sem telemetria");
+        mgr.stop().expect("stop");
+        mgr.report_backend_unavailable(false).expect("backend on");
+        assert!(!mgr.get_status().telemetry_unavailable);
     }
 
     #[test]

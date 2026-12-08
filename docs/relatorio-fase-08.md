@@ -328,3 +328,63 @@ Sem medições reais nesta etapa (só Windows). Referências de projeto, não me
 ## 14.15 Arquivos alterados/criados (Fase 08.1)
 
 Ver o commit de release v0.8.1 (SHA no relatório final da fase). Resumo: rework do núcleo Rust `src-tauri/src/capture/` (tipos, sessão, estatísticas, buffer, transporte, scheduler, engine, validador, dispositivo, WGC, manager), 2 comandos novos em `src-tauri/src/main.rs` + ACL, `window_manager.rs` (geração de seleção), frontend de captura (serviço binário, contratos, store com gerações, prévia nítida, hook conservador, ligação ao Resource Registry, rodapé), integração Python (registro INACTIVE, `update_visual_capture`, endpoint de estado, 2 arquivos de teste), versão 0.8.1, `docs/relatorio-fase-08.md` (este adendo), `RELEASE_NOTES_v0.8.1.md` e READMEs.
+
+---
+
+# Adendo — Hotfix v0.8.2: modo degradado da Central de captura (telemetria indisponível)
+
+**Versão:** 0.8.2
+**Data:** 2026-12-08
+**Base:** commit `3eaf027` ("central de captura", commit do Miguel, 16 arquivos)
+**Motivo:** hotfix urgente — depois da v0.8.1 o Miguel não conseguia abrir a Central de captura nem rodar o espelhamento: o banner `[IO] backend indisponível: novas capturas são bloqueadas até a reconexão.` travava a prévia em "Sem sessão" / IDLE, mesmo com "Backend Conectado 1028ms" no topo.
+**Ambiente de implementação:** VM Linux sem `cargo` nem toolchain Windows — o código Rust/Windows foi escrito com cuidado, seguindo os padrões dos módulos `capture/` e `windows/` existentes, com provedores simulados para os testes, mas **não foi compilado nem executado aqui**. Ver seção 15.7 (pendências).
+
+## 15.0 Diagnóstico (causa raiz)
+
+A cadeia do bloqueio, do sintoma à origem:
+
+1. **Onde a mensagem nasce:** `CaptureManager::start()` (`src-tauri/src/capture/capture_manager.rs`, antigo trecho do `if inner.backend_unavailable`) retornava `ResourceExhausted` com "backend indisponível: novas capturas são bloqueadas até a reconexão.". O prefixo `[IO]` vem do frontend: `capture_error` (`src-tauri/src/main.rs`) mapeia qualquer erro não-validacional para `NativeError::io` (código `IO`), e `extractErrorMessage` (`src/stores/useCaptureStore.ts`, alterado no commit `3eaf027`) formata `[código] mensagem`. `[IO]` é só o código genérico do erro — não um subsistema de IO separado.
+2. **Quem ligava o bloqueio:** o hook `useCaptureResourceSync` (`src/hooks/useCaptureResourceSync.ts`) chama `capture_report_backend_unavailable(true)` sempre que `resourcesStatus === null || isResourcesStale()`.
+3. **Por que `resourcesStatus` era sempre `null` na Central de captura:** `refreshResources()` — a única carga HTTP de `resourcesStatus` — só era chamado pela `ResourcesPage.tsx`. A Central de captura nunca carregava esse dado.
+4. **Por que a telemetria estava defasada:** no computador do Miguel os pacotes de telemetria já não chegavam frescos desde a Fase 08 — o print anterior já mostrava "Amostra atrasada" (`computeIsTelemetryStale()` verdadeiro). O cabeçalho "Backend Conectado 1028ms" mostra a latência do heartbeat HTTP (`httpLatencyMs`): processo no ar e HTTP respondendo. São dois sinais diferentes — backend conectado (processo+HTTP) e telemetria de recursos indisponível — e a interface mostrava os dois ao mesmo tempo. A política conservadora da 08.1 transformou a condição pré-existente em bloqueio total.
+5. **Por que o commit `3eaf027` não resolveu:** o Miguel tentou corrigir aumentando os limiares de defasagem (`stale_sample_multiplier` 2,5→6,0 em `config.py`; `STALE_AFTER_MS` 7 s→15 s; `DEFAULT_TELEMETRY_STALE_SECS` 6→15 em `backend_bridge.rs`), mas limiares não resolvem "sem pacote nenhum" nem "status nunca carregado". O mesmo commit adicionou os três `lastResourceTelemetryAt: Date.now()` (estado inicial, `bumpHardwareSessionGeneration` e `catch` do `refreshResources`) — uma falha de refresh fingia telemetria fresca por 15 s — e quebrou o `tsc --noEmit` (acesso por ponto em `Record<string, unknown>`, TS4111, em `normalizeTelemetryEnvelope` e `extractErrorMessage`).
+6. **O que foi descartado como causa:** o contrato do pacote de telemetria. Um envelope real foi gerado pelos modelos Pydantic reais do backend (`SystemMetricsResponse`, `HardwareMetricsResponse`, `ResourceStreamSummary` com orçamento e agendador) e faz parse corretamente no `TelemetryPacketSchema` do frontend. O envelope virou teste de regressão permanente (`src/shared/telemetryEnvelope.real.test.ts` + `src/shared/__fixtures__/telemetry-envelope.json`).
+
+**Decisão de projeto (v0.8.2):** distinguir falha real de conexão de política excessivamente rígida. A falta de telemetria, por si só, vira **modo degradado** (aviso visível, espelhamento liberado); o bloqueio fica só para os casos em que a segurança realmente exige (pressão crítica confirmada, autorização inválida). A ausência de telemetria nunca é convertida em NORMAL.
+
+## 15.1 Modo degradado no Capture Manager (Rust)
+
+- `capture_manager.rs`: o campo `backend_unavailable` virou `telemetry_unavailable` (sinal, não bloqueio). `start()` não rejeita mais por falta de telemetria — o bloqueio por `resource_state.suspends_capture()` (CRITICAL/ERROR) continua. `resume()` não é mais bloqueado por falta de telemetria (só por `CriticalPressure`). `report_backend_unavailable()` só registra o sinal e tenta `resume_if_recovered()` na volta; não suspende mais a sessão ativa por falta de telemetria.
+- `capture_types.rs`: `CaptureStatus` ganha `telemetry_unavailable: bool` (documentado); `CAPTURE_CONTRACT_VERSION` 0.8.1 → 0.8.2. O variant `SuspensionReason::BackendUnavailable` continua declarado e rotulado (compatibilidade/diagnóstico), mas nada mais o adiciona como suspensão.
+- Teste Rust reescrito: `backend_telemetry_loss_is_degraded_not_blocking` substitui `backend_disconnected_uses_conservative_policy` (sessão ativa continua CAPTURING sem telemetria; novas capturas permitidas; o sinal limpa na reconexão). O bloqueio sob pressão crítica continua coberto por `start_under_critical_pressure_is_rejected` e `critical_pressure_over_several_ticks_stays_suspended`.
+
+## 15.2 A Central de captura carrega o status de recursos (frontend)
+
+- `useCaptureResourceSync.ts`: com o backend conectado (`snapshot.state === "CONNECTED"`) e `resourcesStatus === null`, dispara `refreshResources()` — uma única carga por sessão de backend (chave `instanceId/managedPid`, sem polling). O aviso ao Rust continua verdadeiro (sem telemetria → `reportBackendUnavailable(true)`, sem inventar NORMAL).
+- `useBackendStore.ts`: `isResourcesStale()` — status sem carimbo de tempo agora é defasado (antes retornava `false` sem evidência; o status podia ser de uma sessão anterior ao reinício). Removidos os três `lastResourceTelemetryAt: Date.now()` do commit `3eaf027`; o carimbo só vem de dados reais (sucesso do `refreshResources` ou pacote WebSocket em `applyResourceTelemetry`).
+- `CapturePage.tsx`: aviso âmbar quando `status.telemetry_unavailable` — "Telemetria de recursos indisponível — a captura continua em modo degradado, sem monitoramento de pressão de recursos." (o banner de erro de `start()` não ocorre mais para este caso).
+- `captureContracts.ts` + `src/types/capture.ts`: `telemetry_unavailable` no schema Zod e na interface `CaptureStatus`; `CAPTURE_CONTRACT_VERSION` 0.8.2. Fixtures de teste atualizadas (`captureService.test.ts`, `captureContracts.test.ts`, `useCaptureStore.test.tsx`).
+- `backendBridge.ts` / `useCaptureStore.ts`: correção do `tsc` quebrado no `3eaf027` — acesso por colchetes em `Record<string, unknown>` (`normalizeTelemetryEnvelope`, `extractErrorMessage`) e tipo explícito `NestedMetrics` no lugar de `Record<string, any>` (resolve também o `no-explicit-any` do eslint).
+
+## 15.3 Testes — resultados reais desta etapa
+
+- **vitest 162/162** (eram 157; +5 novos): `useCaptureResourceSync.test.tsx` (carga HTTP do status quando conectado e sem status — uma vez por sessão; aplicação do `operational_state` real com telemetria fresca; `isResourcesStale` sem carimbo → defasado, com carimbo recente → fresco) e `telemetryEnvelope.real.test.ts` (parse do envelope real do backend Python com `resources`).
+- **pytest 73/73** (backend, sem mudança de comportamento; a suíte agora também roda neste ambiente Linux).
+- **`tsc --noEmit` limpo; eslint limpo nos arquivos alterados.** O `eslint src` completo aponta 176 erros de formatação prettier pré-existentes em 18 arquivos não tocados por esta etapa — não introduzidos aqui.
+- **`bun run desktop:frontend` com build OK.**
+- **Rust — testes atualizados, não executados aqui** (sem `cargo` nesta VM). Rodar `cargo test` e `cargo check --locked` no Windows antes do release.
+
+## 15.4 Versão padronizada (0.8.2)
+
+App: `src-tauri/Cargo.toml`, `tauri.conf.json`, `Cargo.lock` (só a entrada do pacote `nexa-ai-player`), rodapé (`app-shell.tsx` v0.8.2), `appVersion` do relatório de diagnóstico (`backendBridge.ts`). Contrato de captura: `CAPTURE_CONTRACT_VERSION` 0.8.2 (Rust e frontend). **Não mudou:** o protocolo Python↔Rust continua `0.8.1` (`protocol_version` em `config.py`, `EXPECTED_PROTOCOL_VERSION` no Rust, `CONTRACT_VERSION`/`expectedVersion` no `backendBridge.ts`) — nenhum envelope mudou. `README.md` (título) atualizado para v0.8.2.
+
+## 15.5 Pendências
+
+- **`cargo test`, `cargo check --locked`, build Tauri Windows/NSIS + SHA-256, testes de integração no Windows e medições reais de desempenho** — pendentes da homologação do Miguel; nenhum número inventado. O artefato e o hash do `RELEASE_NOTES_v0.8.2.md` serão preenchidos após o build.
+- **Causa da telemetria defasada no Windows do Miguel ainda não determinada a partir daqui** — o envelope é válido e o parse funciona; a origem está no runtime (stream WebSocket, monitor de hardware ou sessão). A Central de Diagnóstico mostra o estado real (`telemetry_stale`, último pacote, logs) para investigar lá. O modo degradado existe para o espelhamento não depender dessa resposta.
+- Se o backend reiniciar com o WebSocket fora do ar, o `resourcesStatus` antigo permanece visível até a próxima carga ou pacote — o hook reporta indisponível (degradado, não bloqueado) até lá.
+- O checklist de homologação está em `docs/windows.md`.
+
+## 15.6 Arquivos alterados/criados (v0.8.2)
+
+Ver o commit de release v0.8.2 (SHA no relatório final da fase). Resumo: Rust `src-tauri/src/capture/capture_manager.rs` (modo degradado) e `capture_types.rs` (campo + versão do contrato); frontend `src/hooks/useCaptureResourceSync.ts` (carga do status), `src/stores/useBackendStore.ts` (frescor honesto), `src/pages/CapturePage.tsx` (aviso degradado), `src/shared/captureContracts.ts` + `src/types/capture.ts` (campo + versão), `src/shared/backendBridge.ts` + `src/stores/useCaptureStore.ts` (correção do `tsc` do `3eaf027`); testes novos (`useCaptureResourceSync.test.tsx`, `telemetryEnvelope.real.test.ts` + fixture `src/shared/__fixtures__/telemetry-envelope.json`); versão 0.8.2 (`Cargo.toml`, `tauri.conf.json`, `Cargo.lock`, `app-shell.tsx`); `docs/relatorio-fase-08.md` (este adendo), `RELEASE_NOTES_v0.8.2.md` e `README.md`.

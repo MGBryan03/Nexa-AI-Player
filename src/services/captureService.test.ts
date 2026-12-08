@@ -66,7 +66,7 @@ function buildPreviewResponse(
 }
 
 const statusPayload = {
-  contract_version: "0.8.1",
+  contract_version: "0.8.2",
   state: "CAPTURING",
   session: {
     session_id: "cap-1",
@@ -95,6 +95,7 @@ const statusPayload = {
   },
   resource_state: "NORMAL",
   manual_paused: false,
+  telemetry_unavailable: false,
   revision: 5,
 };
 

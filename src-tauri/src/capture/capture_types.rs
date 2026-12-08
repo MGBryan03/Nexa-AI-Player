@@ -18,8 +18,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Versão do contrato de captura (padronizada com a versão do app, 0.8.1).
-pub const CAPTURE_CONTRACT_VERSION: &str = "0.8.1";
+/// Versão do contrato de captura (padronizada com a versão do app, 0.8.2).
+pub const CAPTURE_CONTRACT_VERSION: &str = "0.8.2";
 
 /// Buffers de aplicação por padrão (item 24: até 3 por padrão).
 pub const DEFAULT_BUFFER_SLOTS: usize = 3;
@@ -559,6 +559,14 @@ pub struct CaptureStatus {
     pub resource_state: ResourcePressure,
     /// Pausa manual ativa (item 16): nunca é anulada automaticamente.
     pub manual_paused: bool,
+    /// Telemetria de recursos indisponível (v0.8.2, modo degradado): o
+    /// backend Python não envia telemetria fresca (ou a página nunca
+    /// carregou o status de recursos). A captura NÃO é bloqueada por
+    /// isso — o espelhamento continua, mas sem monitoramento de pressão
+    /// de recursos; a interface deve exibir o aviso. O bloqueio de novas
+    /// capturas continua valendo apenas para pressão crítica confirmada
+    /// (`resource_state`) e autorização inválida.
+    pub telemetry_unavailable: bool,
     pub revision: u64,
 }
 

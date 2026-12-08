@@ -1,0 +1,296 @@
+{
+  "type": "telemetry",
+  "timestamp": "2026-12-08T15:15:18.613066+00:00",
+  "sequence": 1,
+  "instance_id": "test-instance-id",
+  "pid": 7494,
+  "protocol_version": "0.8.1",
+  "metrics": {
+    "timestamp": "2026-12-08T15:15:18.613066Z",
+    "cache": {
+      "sample_sequence": 1,
+      "collected_at": "2026-12-08T15:15:18.613066Z",
+      "sample_age_seconds": 0.1,
+      "sampling_interval_seconds": 2.0,
+      "is_stale": false
+    },
+    "cpu": {
+      "usage_percent": 25.0,
+      "current_freq_mhz": null,
+      "min_freq_mhz": null,
+      "max_freq_mhz": null,
+      "per_core_percent": [
+        25.0,
+        25.0,
+        25.0,
+        25.0,
+        25.0,
+        25.0,
+        25.0,
+        25.0
+      ]
+    },
+    "ram": {
+      "total_bytes": 8589934592,
+      "used_bytes": 3347054592,
+      "available_bytes": 5242880000,
+      "total_mb": 8192.0,
+      "used_mb": 3192.0,
+      "available_mb": 5000.0,
+      "usage_percent": 39.0
+    },
+    "process": {
+      "pid": 7494,
+      "memory_rss_bytes": 188743680,
+      "memory_rss_mb": 180.0,
+      "threads_count": 12,
+      "cpu_percent": 2.5
+    },
+    "backend": {
+      "status": "RUNNING",
+      "uptime_seconds": 120.0,
+      "within_limits": true,
+      "warnings": []
+    },
+    "gpu": {
+      "implemented": false,
+      "monitored": false,
+      "status": "NOT_IMPLEMENTED",
+      "target_phase": "Fase 05",
+      "message": "GPU (GTX 1650) n\u00c3\u00a3o monitorada nesta fase; implementa\u00c3\u00a7\u00c3\u00a3o planejada para a Fase 05."
+    }
+  },
+  "hardware": {
+    "contract_version": "0.5.2",
+    "timestamp": "2026-12-08T15:15:18.615020Z",
+    "sample_sequence": 1,
+    "sample_age_seconds": 0.1,
+    "is_stale": false,
+    "cpu": {
+      "usage_percent": 25.0,
+      "per_core_percent": [
+        25.0
+      ],
+      "current_freq_mhz": 3200.0,
+      "max_freq_mhz": 3600.0,
+      "temperature_celsius": null,
+      "temperature_state": "UNAVAILABLE",
+      "power_watts": null,
+      "throttling": false,
+      "throttling_state": "AVAILABLE"
+    },
+    "gpus": [
+      {
+        "adapter_id": "gpu-0",
+        "name": "Test RTX",
+        "vendor": "NVIDIA",
+        "adapter_type": "dedicated",
+        "provider": "nvml",
+        "state": "AVAILABLE",
+        "state_reason": null,
+        "vram_total_bytes": null,
+        "vram_used_bytes": null,
+        "vram_available_bytes": null,
+        "vram_total_mb": 8192.0,
+        "vram_used_mb": 2048.0,
+        "vram_available_mb": 6144.0,
+        "vram_usage_percent": null,
+        "gpu_utilization_percent": 30.0,
+        "temperature_celsius": 55.0,
+        "graphics_clock_mhz": null,
+        "memory_clock_mhz": null,
+        "power_watts": null,
+        "fan_speed_percent": null,
+        "throttling": false,
+        "throttle_reasons": [],
+        "metric_states": {
+          "vram": "AVAILABLE"
+        }
+      }
+    ],
+    "primary_gpu_id": "gpu-0",
+    "ram": {
+      "total_bytes": 8589934592,
+      "available_bytes": 5242880000,
+      "used_bytes": 3347054592,
+      "usage_percent": 38.96,
+      "total_mb": 8192.0,
+      "available_mb": 5000.0,
+      "used_mb": 3192.0,
+      "virtual_total_bytes": null,
+      "virtual_used_bytes": null,
+      "virtual_usage_percent": null,
+      "swap_total_bytes": 0,
+      "swap_used_bytes": 0,
+      "swap_usage_percent": 0.0,
+      "memory_pressure": "low",
+      "nexa_processes": {
+        "python_backend_rss_bytes": 188743680,
+        "python_backend_rss_mb": 180.0,
+        "rust_host_rss_bytes": null,
+        "rust_host_rss_mb": null,
+        "webview_processes_count": 1,
+        "webview_rss_bytes": null,
+        "webview_rss_mb": null,
+        "nexa_aggregate_rss_bytes": 230686720,
+        "nexa_aggregate_rss_mb": 220.0,
+        "attribution_note": "test"
+      }
+    },
+    "storage": {
+      "volumes": [],
+      "read_bytes_per_sec": null,
+      "write_bytes_per_sec": null,
+      "io_state": "UNAVAILABLE"
+    },
+    "thermal": {
+      "sampled_at": "2026-12-08T15:15:18.615020Z",
+      "sampling_interval_seconds": 1.0,
+      "is_stale": false,
+      "sensors": [
+        {
+          "sensor_id": "gpu-0-temp",
+          "label": "GPU Core",
+          "component": "gpu",
+          "source_type": "gpu_core",
+          "state": "AVAILABLE",
+          "temperature_celsius": 55.0,
+          "throttle_limit_celsius": null,
+          "throttling": null,
+          "throttle_reasons": [],
+          "provider": "nvml",
+          "reason": null
+        }
+      ],
+      "throttling_detected": false
+    },
+    "power": {
+      "state": "AVAILABLE",
+      "on_ac_power": true,
+      "battery_present": true,
+      "battery_percent": 95.0,
+      "estimated_minutes_remaining": null,
+      "power_plan": "Equilibrado",
+      "provider": "windows_power",
+      "reason": null
+    },
+    "profile": {
+      "tier": "Balanced",
+      "ram_total_gb": 8.0,
+      "dedicated_vram_gb": 8.0,
+      "primary_gpu_name": "Test RTX",
+      "bottlenecks": [],
+      "guidance": "Test",
+      "advisory_only": true
+    }
+  },
+  "services": {
+    "services": [],
+    "summary": {}
+  },
+  "resources": {
+    "contract_version": "0.8.1",
+    "operational_state": "NORMAL",
+    "selection_mode": "Automatic",
+    "hardware_tier": "Balanced",
+    "requested_profile": "Balanced",
+    "effective_profile": "Balanced",
+    "target_fps": 30,
+    "processing_resolution": "640 \u00d7 640",
+    "allowed_workers": 4,
+    "optional_workloads_paused": false,
+    "cpu_moving_average_percent": 25.0,
+    "cpu_pressure": "Normal",
+    "ram_available_mb": 5000.0,
+    "nexa_ram_budget_mb": 3464.0,
+    "ram_pressure": "low",
+    "vram_available": true,
+    "vram_free_mb": 6144.0,
+    "nexa_vram_budget_mb": 5632.0,
+    "vram_pressure": "Normal",
+    "thermal_state": "Normal",
+    "highest_temp_celsius": 55.0,
+    "power_mode": "ac_full",
+    "session_id": "a760faacda7b4aa6b5d6dc1be194b872",
+    "evaluation_sequence": 1,
+    "is_stale": false,
+    "restriction_reasons": [],
+    "recent_decisions": [],
+    "budget": {
+      "contract_version": "0.8.1",
+      "timestamp": "2026-12-08T15:15:18.614375+00:00",
+      "operational_state": "NORMAL",
+      "effective_profile": "Balanced",
+      "cpu": {
+        "logical_cores": 8,
+        "physical_cores": 4,
+        "instant_usage_percent": 25.0,
+        "moving_average_percent": 25.0,
+        "process_usage_percent": 0.0,
+        "pressure": "Normal",
+        "recommended_max_workers": 4,
+        "throttle_non_essential": false,
+        "reason": "M\u00e9dia m\u00f3vel de CPU em 25.0% (< 50%): opera\u00e7\u00e3o normal."
+      },
+      "ram": {
+        "total_mb": 8192.0,
+        "os_available_mb": 5000.0,
+        "used_total_mb": 3192.0,
+        "nexa_rss_mb": 220.0,
+        "windows_reserve_mb": 1536.0,
+        "nexa_additional_budget_mb": 3464.0,
+        "allocated_internal_mb": 10.0,
+        "remaining_internal_budget_mb": 3454.0,
+        "usage_percent": 38.96,
+        "pressure": "low",
+        "can_allocate_heavy": true,
+        "reason": "RAM saud\u00e1vel: 3454 MB dispon\u00edveis para o Nexa preservando 1536 MB."
+      },
+      "vram": {
+        "available": true,
+        "provider": "nvml",
+        "adapter_name": "Test RTX",
+        "total_dedicated_mb": 8192.0,
+        "used_mb": 2048.0,
+        "free_mb": 6144.0,
+        "reserve_mb": 512.0,
+        "nexa_additional_budget_mb": 5632.0,
+        "allocated_internal_mb": 0.0,
+        "remaining_internal_budget_mb": 5632.0,
+        "pressure": "Normal",
+        "recommended_behavior": "Opera\u00e7\u00e3o conforme perfil",
+        "conservative_policy_active": false,
+        "reason": "VRAM dedicada normal (5632 MB dispon\u00edveis para o Nexa)."
+      },
+      "target_fps": 30,
+      "processing_resolution": "640 \u00d7 640",
+      "allowed_workers": 4,
+      "optional_workloads_paused": false
+    },
+    "scheduler": {
+      "lifecycle_state": "RUNNING",
+      "max_queue_size": 64,
+      "max_concurrency": 4,
+      "max_p0_concurrency": 1,
+      "queued_tasks": 0,
+      "running_tasks": 0,
+      "active_p0_tasks": 0,
+      "completed_tasks": 0,
+      "cancelled_tasks": 0,
+      "rejected_backpressure_tasks": 0,
+      "admission_denied_tasks": 0,
+      "timed_out_tasks": 0,
+      "reserved_ram_mb": 0.0,
+      "reserved_vram_mb": 0.0,
+      "last_admission_reason": null,
+      "queue_by_priority": {
+        "P0": 0,
+        "P1": 0,
+        "P2": 0,
+        "P3": 0,
+        "P4": 0
+      },
+      "accepting_optional_workloads": true
+    }
+  }
+}
