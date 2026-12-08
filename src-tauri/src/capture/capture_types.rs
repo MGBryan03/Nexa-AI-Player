@@ -435,7 +435,11 @@ pub fn scale_to_limit(width: u32, height: u32, max_width: u32, max_height: u32) 
 /// Bytes de um quadro BGRA8 (item 14): 4 bytes/pixel, sem contar
 /// alinhamento, texturas auxiliares ou outras estruturas.
 pub fn frame_buffer_bytes(width: u32, height: u32) -> u64 {
-    width as u64 * height as u64 * 4
+    checked_frame_buffer_bytes(width, height).unwrap_or(u64::MAX)
+}
+
+pub fn checked_frame_buffer_bytes(width: u32, height: u32) -> Option<u64> {
+    (width as u64).checked_mul(height as u64)?.checked_mul(4)
 }
 
 /// Redução por média de área (Fase 08.1 — nitidez da prévia).
@@ -516,8 +520,9 @@ pub fn downscale_area_average(
 pub fn estimate_session_bytes(source_width: u32, source_height: u32, effective: &CaptureConfig) -> Option<u64> {
     let native = frame_buffer_bytes(source_width, source_height);
     let staging = native;
-    let processed = (effective.max_buffers as u64)
-        .checked_mul(frame_buffer_bytes(effective.max_width, effective.max_height))?;
+    let (out_w, out_h) = scale_to_limit(source_width, source_height, effective.max_width, effective.max_height);
+    let processed_frame = checked_frame_buffer_bytes(out_w, out_h)?;
+    let processed = (effective.max_buffers as u64).checked_mul(processed_frame)?;
     let total = native
         .checked_add(staging)?
         .checked_add(processed)?
@@ -542,13 +547,13 @@ pub fn estimate_session_cost(
     source_height: u32,
     effective: &CaptureConfig,
 ) -> Option<SessionCostEstimate> {
-    let native = frame_buffer_bytes(source_width, source_height);
+    let native = checked_frame_buffer_bytes(source_width, source_height)?;
     // Frame pool do provedor: 2 buffers nativos (WGC `CreateFreeThreaded`
     // com 2; o mock usa o mesmo tamanho).
     let frame_pool = native.checked_mul(2)?;
     let staging = native;
-    let processed = (effective.max_buffers as u64)
-        .checked_mul(frame_buffer_bytes(effective.max_width, effective.max_height))?;
+    let (out_w, out_h) = scale_to_limit(source_width, source_height, effective.max_width, effective.max_height);
+    let processed = (effective.max_buffers as u64).checked_mul(checked_frame_buffer_bytes(out_w, out_h)?)?;
     let preview = MAX_PREVIEW_BYTES as u64;
     let ram = processed.checked_add(preview)?;
     let vram = frame_pool.checked_add(staging)?;

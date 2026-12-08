@@ -699,7 +699,7 @@ impl CaptureManager {
             Ok(g) => g,
             Err(_) => return false,
         };
-        let Some(active) = inner.active.as_mut() else {
+        let Some(active) = inner.active.as_ref() else {
             return false;
         };
         if active.session.session_id != session_id || active.session.generation != generation {
@@ -1518,6 +1518,11 @@ impl CaptureManager {
         } else if was_unavailable {
             // Telemetria de volta: inicia a janela de recuperação gradual.
             inner.telemetry_recovered_at = Some(Instant::now());
+            let requested = inner.config_requested.clone();
+            let effective = self.resolved_effective_config(&inner, &requested);
+            if let Some(active) = inner.active.as_mut() {
+                Self::apply_effective_config(active, effective);
+            }
         }
         let try_resume = !unavailable;
         drop(inner);
@@ -2096,7 +2101,7 @@ impl CaptureManager {
         active.session.add_suspension(SuspensionReason::ReconfigureFailed);
         active.next_reconfigure_retry = Some(now + Duration::from_millis(RECONFIGURE_RETRY_MS));
         let previous_state = active.session.state;
-        let target = if previous_state == CaptureState::Capturing {
+        let target = if matches!(previous_state, CaptureState::Capturing | CaptureState::Reconfiguring) {
             CaptureState::Suspended
         } else {
             previous_state
@@ -2439,7 +2444,7 @@ impl CaptureManager {
             }
             Err(err) => {
                 if let Ok(mut inner) = self.inner.lock() {
-                    self.record_error(inner, format!("falha no encerramento da sessão: {err}"));
+                    self.record_error(&mut inner, format!("falha no encerramento da sessão: {err}"));
                 }
                 self.set_shutdown_state(ShutdownState::StopFailed);
             }
@@ -3259,7 +3264,7 @@ mod tests {
                 .collect();
             wm.select(&ids[0]).expect("select A");
             let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
-            (wm, mgr, ids[0])
+            (wm, mgr, ids[0].clone())
         };
         mgr.start(&id, None, true).expect("start");
         // Troca de seleção SEM tick: o poll encerra a sessão.
@@ -3306,7 +3311,7 @@ mod tests {
                 .collect();
             wm.select(&ids[0]).expect("select A");
             let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
-            (wm, mgr, ids[0])
+            (wm, mgr, ids[0].clone())
         };
         mgr.start(&id, None, true).expect("start");
         mgr.tick();
