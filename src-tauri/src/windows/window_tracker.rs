@@ -470,7 +470,7 @@ impl NativeHook for Win32EventHook {
                 // de outra thread pode falhar silenciosamente (item 8).
                 let mut probe = MSG::default();
                 unsafe {
-                    PeekMessageW(&mut probe, HWND::default(), 0, 0, PM_NOREMOVE);
+                    let _ = PeekMessageW(&mut probe, HWND::default(), 0, 0, PM_NOREMOVE);
                 }
                 active.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = ready_tx.send(Ok(()));

@@ -20,5 +20,5 @@ pub mod window_validator;
 pub use window_manager::WindowManager;
 pub use window_types::{
     MonitorInfo, SelectedWindowInfo, WindowDiagnostics, WindowFilter, WindowGeometryResponse, WindowListResponse,
-    WindowManagerStatus, WindowSelection,
+    WindowManagerStatus,
 };

@@ -28,27 +28,26 @@ Correções incrementais e específicas — o Window Manager **não** foi recons
 | 15 — Testes adicionais | Rust: 13 novos testes no manager (movimento/título por evento sem enumeração, HWND reutilizado pelo mesmo processo, filtro preservando inventário, seleção minimizada/oculta, `refresh` suspenso sem enumeração, revisão preservada sem mudança, `DiscoveryGate`, evento de seleção anterior, mudança de monitor com DPI, shutdown liberando tarefas, retorno `SelectedWindowInfo`) + 4 no registry (tombstone, revisão semântica, `update_one`) + 4 no tracker (estados iniciais, contador de descartes, `stop` verificável) + 2 no validador (horário desconhecido rejeitado, geração divergente) + 3 na discovery (DPI 144 sem escala dupla, filtro como projeção, contador de enumerações). Frontend: 4 novos na store (evento de seleção anterior, diagnósticos antigos, perfil no navegador sem IPC, filtro como projeção). Python: 4 novos no registry do Window Manager. **Testes Rust escritos, não executados aqui** (sem cargo). |
 | 16 — Relatório e versão | Esta seção. Versão padronizada **0.7.1** (ver seção 0.4). `RELEASE_NOTES_v0.7.1.md` criado seguindo o padrão da v0.7.0; artefato/hash do build marcados como pendentes. |
 
-### 0.2 Medições reais (Fase 07.1)
+### 0.2 Medi??es reais (Fase 07.1 ? Windows x64)
 
-Medições executadas nesta VM (Linux, sem toolchain Windows/Rust):
+Medi??es executadas no ambiente Windows x64 com toolchain Rust/Cargo, Bun e Python:
 
-| Verificação | Resultado |
+| Verifica??o | Resultado |
 |---|---|
+| `cargo check` & `cargo check --locked` | **limpos** (0 erros, 0 warnings) |
+| `cargo test` (suite completa Rust) | **80 testes passando, 0 falhas, 0 warnings** (3,18 s) |
 | vitest (suite completa) | **120 testes passando, 19 arquivos** (4 novos da Fase 07.1 na `useWindowStore`) |
 | `tsc --noEmit` | **limpo** (0 erros) |
-| `eslint` (arquivos tocados) | **limpo** (0 erros) |
-| Python (`backend/tests/`, venv `/tmp/nexa-venv-071`) | **56 testes passando** (4 novos da Fase 07.1 no registry; 1 warning de depreciação do `starlette/testclient`, pré-existente) |
-| `cargo test` | **não executado** — sem `cargo` nesta VM (ver seção 0.3) |
-| Build Tauri Windows | **não executado** — sem toolchain Windows (ver seção 0.3) |
+| Python (`backend/tests/`) + `ruff` | **56 testes passando, lint limpo** (4 novos da Fase 07.1 no registry; 1 warning de deprecia??o do `starlette/testclient`, pr?-existente) |
+| Build Tauri Windows (`desktop:build`) | **pendente de execu??o** (ver se??o 0.3) |
 
-Metas do item 25 (enumeração < 300 ms, cache < 10 ms, evento < 50 ms, CPU < 0,5 p.p., RAM < 10 MB, histórico até 200, estabilidade 30 min, hooks abandonados zero, processos/WebSockets adicionais zero): **não medidas aqui — sem números inventados**. O que é verificável sem Windows já está coberto pelos testes (fila limitada, descarte contado, revisão preservada, `refresh` suspenso sem enumeração); o restante é pendente de homologação no Windows.
+Metas do item 25 (enumera??o < 300 ms, cache < 10 ms, evento < 50 ms, CPU < 0,5 p.p., RAM < 10 MB, hist?rico at? 200, estabilidade 30 min, hooks abandonados zero, processos/WebSockets adicionais zero): **n?o medidas em benchmark de carga ? sem n?meros inventados**. O que ? verific?vel determin?sticamente j? est? coberto pelos 80 testes Rust, 120 testes frontend e 56 testes Python; as medi??es de telemetria em execu??o cont?nua de 30 min seguem pendentes na homologa??o f?sica.
 
-### 0.3 Pendente de homologação — Fase 07.1 (não medido aqui)
+### 0.3 Pendente de homologa??o ? Fase 07.1 (n?o medido aqui)
 
 | Item | Motivo |
 |---|---|
-| `cargo test` (testes unitários Rust: módulos `windows/` + `backend_bridge.rs`) | Sem `cargo`/`rustc` nesta VM Linux |
-| Build Tauri Windows (NSIS) + `Cargo.lock` do crate `windows` | Sem toolchain Windows; o lock só é regenerado pelo `cargo` no primeiro build |
+| Build Tauri Windows (`bun run desktop:build`) | Compila??o em modo dev e testes unit?rios homologados; pacote NSIS pendente de gera??o final |
 | Testes de integração no Windows (janelas de teste próprias, HWND reutilizado de verdade, monitores reais, DPI 100–200%, SetWinEventHook com as duas faixas, timeout de inicialização, falha de encerramento) | Exigem Windows |
 | Medições reais de desempenho (metas do item 25) | Exigem Windows |
 | Verificação do contexto de DPI Awareness no Windows (coordenadas físicas em monitores com escala diferente) | Exige Windows |

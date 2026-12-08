@@ -28,7 +28,7 @@ use super::window_geometry::dpi_scale_factor;
 use super::window_registry::WindowRegistry;
 use super::window_tracker::{
     drain_hook_events, hook_events_dropped, take_hook_events_dropped, HookEvent, NativeHook,
-    NativeWindowEvent, NoopHook, WindowTracker, HOOK_EVENT_QUEUE_CAPACITY,
+    NativeWindowEvent, WindowTracker, HOOK_EVENT_QUEUE_CAPACITY,
 };
 use super::window_types::{
     format_rfc3339, MonitorInfo, SelectedWindowInfo, StateTransition, WindowDiagnostics,
@@ -411,7 +411,7 @@ impl WindowManager {
         let current_identity = WindowIdentity {
             hwnd: fresh.hwnd,
             pid: fresh.pid,
-            process_start_time: fresh.process_start_time,
+            process_start_time: fresh.identity.process_start_time,
             generation: info.identity.generation,
         };
         super::window_validator::validate_identity(&info.identity, &current_identity)?;
@@ -801,7 +801,7 @@ impl WindowManager {
                 let current = WindowIdentity {
                     hwnd: fresh.hwnd,
                     pid: fresh.pid,
-                    process_start_time: fresh.process_start_time,
+                    process_start_time: fresh.identity.process_start_time,
                     generation,
                 };
                 if super::window_validator::validate_identity(&identity, &current).is_err() {
@@ -839,6 +839,7 @@ impl WindowManager {
                             window_id: Some(fresh.window_id.clone()),
                             state: None,
                             window: Some(fresh.clone()),
+                            windows: None,
                             monitors: Some(monitors),
                             at: now_iso(),
                         });
@@ -1040,6 +1041,7 @@ pub fn scale_for_dpi(dpi: u32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::window_tracker::NoopHook;
     use crate::windows::monitor_manager::MockMonitorProvider;
     use crate::windows::window_discovery::{MockWindowProvider, RawWindow};
 
