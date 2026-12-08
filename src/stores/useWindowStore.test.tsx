@@ -53,7 +53,7 @@ function makeWindow(overrides: Partial<WindowInfo> = {}): WindowInfo {
 }
 
 const listPayload = (windows: WindowInfo[], revision = 2) => ({
-  contract_version: "0.7.1",
+  contract_version: "0.7.2",
   revision,
   timestamp: "2026-12-07T19:00:00Z",
   windows,
@@ -62,7 +62,7 @@ const listPayload = (windows: WindowInfo[], revision = 2) => ({
 });
 
 const statusPayload = {
-  contract_version: "0.7.1",
+  contract_version: "0.7.2",
   state: "UNSELECTED",
   revision: 2,
   tracked_window_id: null,
@@ -71,6 +71,8 @@ const statusPayload = {
   reconciliation_interval_ms: 2000,
   optional_discovery_suspended: false,
   hook_active: true,
+  // Fase 07.2 (item 10): estado de encerramento do hook — exigido pelo schema.
+  hook_shutdown_state: "idle",
   provider: "mock",
   last_error: null,
   dpi_awareness: "mock",
@@ -209,7 +211,7 @@ describe("useWindowStore — Fase 07", () => {
       if (cmd === "window_get_monitors") return [];
       if (cmd === "window_get_diagnostics")
         return {
-          contract_version: "0.7.1",
+          contract_version: "0.7.2",
           status: statusPayload,
           event_history: [],
           recent_errors: [],
@@ -335,7 +337,7 @@ describe("useWindowStore — Fase 07.1", () => {
   it("diagnósticos antigos não sobrescrevem estados recentes (item 11)", async () => {
     useWindowStore.setState({ inventoryRevision: 10, diagnostics: null, status: null });
     invoke.mockResolvedValue({
-      contract_version: "0.7.1",
+      contract_version: "0.7.2",
       status: { ...statusPayload, revision: 5 },
       event_history: [],
       recent_errors: [],

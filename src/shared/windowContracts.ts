@@ -18,7 +18,7 @@ import type {
   WindowManagerStatus,
 } from "@/types/windows";
 
-export const WINDOW_CONTRACT_VERSION = "0.7.1" as const;
+export const WINDOW_CONTRACT_VERSION = "0.7.2" as const;
 
 export const WindowContractVersionSchema = z.literal(WINDOW_CONTRACT_VERSION);
 
@@ -153,6 +153,10 @@ export const WindowManagerStatusSchema = z.object({
   reconciliation_interval_ms: z.number().int().nonnegative(),
   optional_discovery_suspended: z.boolean(),
   hook_active: z.boolean(),
+  // Fase 07.2 (item 10): estado de encerramento do hook — "idle" (nunca
+  // iniciado ou encerramento confirmado), "active", "stopping"
+  // (encerramento solicitado, não confirmado) ou "failed".
+  hook_shutdown_state: z.string(),
   provider: z.string(),
   last_error: z.string().nullable(),
   // Fase 07.1: contexto de DPI Awareness (item 13) e eventos descartados

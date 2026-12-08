@@ -140,6 +140,7 @@ describe("Fase 07 — contratos de janelas (Zod)", () => {
       reconciliation_interval_ms: 2000,
       optional_discovery_suspended: false,
       hook_active: true,
+      hook_shutdown_state: "idle",
       provider: "win32",
       last_error: null,
       dpi_awareness: "per_monitor_v2",

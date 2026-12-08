@@ -1,5 +1,5 @@
 //! Native Window Manager — Fase 07 (itens 8, 17–21), revisão Fase 07.1
-//! (itens 5–13).
+//! (itens 5–13), revisão Fase 07.2 (itens 5–11).
 //!
 //! Orquestrador Rust: é o proprietário das operações nativas (Win32/DWM/
 //! DPI). O Python não consulta o Windows; o frontend consome apenas os
@@ -19,6 +19,21 @@
 //! - Filtros atuam sobre uma projeção do inventário central (item 7).
 //! - Descobertas concorrentes são serializadas por sequência (item 11) e
 //!   a revisão corresponde exatamente ao snapshot devolvido.
+//!
+//! Fase 07.2:
+//! - Item 5: `select` valida a identidade com o horário de criação da
+//!   releitura nativa fresca, antes de associar a identidade registrada.
+//! - Item 6: gerações do registro vêm de um contador monotônico global
+//!   (nunca reutilizado na sessão).
+//! - Item 7: descoberta + monitores + inventário aplicados numa única
+//!   seção crítica; resultado obsoleto descartado integralmente.
+//! - Item 8: geração de seleção invalida releituras em curso quando a
+//!   seleção muda durante a leitura nativa.
+//! - Item 9: `list_windows` respeita a suspensão e o evento global
+//!   `InventoryChanged` carrega o inventário canônico completo.
+//! - Item 10: o status expõe o estado de encerramento do hook.
+//! - Item 11: classificação do estado operacional centralizada
+//!   (`classify_operational_state`) e reclassificação na releitura.
 
 use super::monitor_manager::{MonitorManager, MonitorProvider};
 use super::window_discovery::{apply_window_filter, discover_windows, raw_to_info_for_refresh, WindowProvider};
@@ -31,10 +46,10 @@ use super::window_tracker::{
     NativeWindowEvent, WindowTracker, HOOK_EVENT_QUEUE_CAPACITY,
 };
 use super::window_types::{
-    format_rfc3339, MonitorInfo, SelectedWindowInfo, StateTransition, WindowDiagnostics,
-    WindowEventKind, WindowEventPayload, WindowFilter, WindowGeometryResponse, WindowIdentity,
-    WindowInfo, WindowListResponse, WindowManagerStatus, WindowSelection, WindowTrackingState,
-    WINDOW_CONTRACT_VERSION,
+    classify_operational_state, format_rfc3339, MonitorInfo, SelectedWindowInfo, StateTransition,
+    WindowDiagnostics, WindowEventKind, WindowEventPayload, WindowFilter, WindowGeometryResponse,
+    WindowIdentity, WindowInfo, WindowListResponse, WindowManagerStatus, WindowSelection,
+    WindowTrackingState, WINDOW_CONTRACT_VERSION,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -118,6 +133,12 @@ pub struct WindowManager {
     stopping: AtomicBool,
     background_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     discovery_gate: Mutex<DiscoveryGate>,
+    /// Geração da operação de seleção (item 8, Fase 07.2): independente da
+    /// geração de identidade (HWND), é incrementada em `select()` e em
+    /// `deselect()`. `refresh_selected_from_native` captura (identidade,
+    /// geração) no início e descarta o resultado quando a seleção mudou
+    /// durante a leitura nativa.
+    selection_generation: AtomicU64,
 }
 
 impl WindowManager {
@@ -172,6 +193,7 @@ impl WindowManager {
             stopping: AtomicBool::new(false),
             background_thread: Mutex::new(None),
             discovery_gate: Mutex::new(DiscoveryGate::default()),
+            selection_generation: AtomicU64::new(0),
         }
     }
 
@@ -263,34 +285,52 @@ impl WindowManager {
     /// Descobertas concorrentes (thread de fundo e comandos IPC) são
     /// serializadas por sequência: um resultado antigo que termina depois
     /// de um mais recente é descartado (item 11).
+    ///
+    /// Fase 07.2 (item 7): a validação da sequência e a aplicação do
+    /// resultado (replace do inventário + atualização dos monitores +
+    /// revisão) ocorrem numa MESMA seção crítica. As leituras nativas
+    /// (enumeração de janelas e de monitores) acontecem SEM bloqueios —
+    /// nenhum lock é retido durante consultas nativas demoradas. Um
+    /// resultado obsoleto é descartado integralmente, inclusive os
+    /// monitores lidos por ele: dados recentes nunca são sobrescritos por
+    /// dados antigos. Ordem dos bloqueios na seção crítica: gate →
+    /// monitores → registro (a mesma ordem relativa monitores → registro
+    /// usada por `select`; nenhum outro caminho trava o gate, então não
+    /// há inversão de ordem de locks).
     fn discover_and_update(&self) -> WindowResult<(Vec<WindowInfo>, bool, u64)> {
         let seq = self
             .discovery_gate
             .lock()
             .map(|mut gate| gate.begin())
             .unwrap_or(0);
-        let monitors_changed = self.refresh_monitors().unwrap_or(false);
-        let monitors: Vec<MonitorInfo> = self
-            .monitors
-            .lock()
-            .map(|m| m.monitors().to_vec())
-            .unwrap_or_default();
+        // Leituras nativas SEM bloqueios: enumeração de monitores e de
+        // janelas pode demorar — nenhum lock é retido durante elas. Se a
+        // leitura de monitores falhar, a descoberta usa o cache atual e
+        // os monitores não são tocados na aplicação.
+        let (fresh_monitors, monitors_fresh) = {
+            let guard = self.monitors.lock().map_err(|_| {
+                WindowError::api_failed("MonitorManager", "estado de monitores indisponível")
+            })?;
+            match guard.read() {
+                Ok(list) => (list, true),
+                Err(_) => (guard.monitors().to_vec(), false),
+            }
+        };
         let discovered = discover_windows(
             self.provider.as_ref(),
             &WindowFilter::default(),
-            &monitors,
+            &fresh_monitors,
             self.own_pid(),
             &own_exe_name(),
         )?;
-        // Descarta resultados obsoletos (item 11): devolve o inventário
-        // atual, sem mudança e com a revisão corrente.
-        let fresh = {
-            let mut gate = self.discovery_gate.lock().map_err(|_| {
-                WindowError::api_failed("WindowManager", "controle de descoberta indisponível")
-            })?;
-            gate.try_apply(seq)
-        };
-        if !fresh {
+        // Seção crítica ÚNICA: gate + monitores + registro. Um resultado
+        // obsoleto é descartado integralmente — inventário e monitores
+        // antigos são preservados; só o mais recente aplica.
+        let mut gate = self.discovery_gate.lock().map_err(|_| {
+            WindowError::api_failed("WindowManager", "controle de descoberta indisponível")
+        })?;
+        if !gate.try_apply(seq) {
+            drop(gate);
             let snapshot = self
                 .registry
                 .lock()
@@ -298,6 +338,11 @@ impl WindowManager {
                 .unwrap_or_default();
             return Ok((snapshot, false, self.revision()));
         }
+        let mut monitors = self.monitors.lock().map_err(|_| {
+            WindowError::api_failed("MonitorManager", "estado de monitores indisponível")
+        })?;
+        let monitors_changed = if monitors_fresh { monitors.apply(fresh_monitors) } else { false };
+        drop(monitors);
         let mut registry = self.registry.lock().map_err(|_| {
             WindowError::api_failed("WindowRegistry", "registro de janelas indisponível")
         })?;
@@ -311,9 +356,12 @@ impl WindowManager {
     }
 
     /// Resposta de inventário a partir do cache, sem descoberta (usado
-    /// quando as descobertas opcionais estão suspensas, item 10).
-    fn cached_list_response(&self) -> WindowListResponse {
-        let windows = self.registry.lock().map(|r| r.snapshot()).unwrap_or_default();
+    /// quando as descobertas opcionais estão suspensas, item 10). A
+    /// projeção filtrada vale só para a resposta — o cache central não é
+    /// tocado.
+    fn cached_list_response(&self, filter: &WindowFilter) -> WindowListResponse {
+        let snapshot = self.registry.lock().map(|r| r.snapshot()).unwrap_or_default();
+        let windows = apply_window_filter(snapshot, filter);
         let total = windows.len() as u32;
         let truncated = windows.len() > MAX_LISTED_WINDOWS;
         let windows: Vec<WindowInfo> = windows.into_iter().take(MAX_LISTED_WINDOWS).collect();
@@ -330,21 +378,31 @@ impl WindowManager {
     // -- Comandos IPC (item 20) -------------------------------------------------
 
     pub fn list_windows(&self, filter: WindowFilter) -> WindowResult<WindowListResponse> {
+        // Item 9 (Fase 07.2): sob suspensão, nenhuma descoberta opcional —
+        // como `refresh`, devolve o cache (com a projeção filtrada na
+        // resposta) após revalidar a seleção.
+        if self.optional_discovery_suspended.load(Ordering::SeqCst) {
+            self.reconcile_selected();
+            return Ok(self.cached_list_response(&filter));
+        }
         let (snapshot, changed, revision) = self.discover_and_update()?;
         // Filtros atuam sobre uma projeção do inventário central (item 7):
         // uma pesquisa nunca remove janelas do registro.
-        let windows = apply_window_filter(snapshot, &filter);
+        let windows = apply_window_filter(snapshot.clone(), &filter);
         let total = windows.len() as u32;
         let truncated = windows.len() > MAX_LISTED_WINDOWS;
         let windows: Vec<WindowInfo> = windows.into_iter().take(MAX_LISTED_WINDOWS).collect();
         if changed {
+            // O evento global carrega o inventário CANÔNICO completo (item
+            // 9, Fase 07.2): outros consumidores nunca recebem visão
+            // parcial. Só a resposta IPC carrega a projeção filtrada.
             self.emit(WindowEventPayload {
                 event: WindowEventKind::InventoryChanged,
                 revision,
                 window_id: None,
                 state: None,
                 window: None,
-                windows: Some(windows.clone()),
+                windows: Some(snapshot),
                 monitors: None,
                 at: now_iso(),
             });
@@ -375,7 +433,7 @@ impl WindowManager {
         // essencial) e devolve o inventário em cache.
         if self.optional_discovery_suspended.load(Ordering::SeqCst) {
             self.reconcile_selected();
-            return Ok(self.cached_list_response());
+            return Ok(self.cached_list_response(&WindowFilter::default()));
         }
         self.list_windows(WindowFilter::default())
     }
@@ -402,12 +460,11 @@ impl WindowManager {
             .map(|m| m.monitors().to_vec())
             .unwrap_or_default();
         let mut fresh = raw_to_info_for_refresh(&fresh_raw, &monitors);
-        // A releitura traz geração 0; a identidade válida é a registrada.
-        fresh.identity = info.identity.clone();
-        fresh.window_id = info.window_id.clone();
-        // Identidade atual com a geração do registro (item 6): a geração
-        // vem do registro, nunca é copiada da identidade anterior do
-        // tracker — copiar a geração tornava a comparação vazia.
+        // Identidade atual a partir da leitura nativa FRESCA (item 5, Fase
+        // 07.2): o horário de criação do processo vem de `fresh`, ANTES de
+        // qualquer sobrescrita — construir a identidade depois de associar
+        // a identidade registrada usava o horário ANTIGO e tornava vazia a
+        // validação do processo recriado. A geração vem do registro.
         let current_identity = WindowIdentity {
             hwnd: fresh.hwnd,
             pid: fresh.pid,
@@ -415,16 +472,20 @@ impl WindowManager {
             generation: info.identity.generation,
         };
         super::window_validator::validate_identity(&info.identity, &current_identity)?;
-        // Estado inicial a partir da leitura nativa mais recente (item 9):
-        // válida e disponível → TRACKING; minimizada → MINIMIZED; oculta →
-        // HIDDEN. Identidade inválida rejeita a seleção (erro acima).
-        let initial_state = if fresh.minimized {
-            WindowTrackingState::Minimized
-        } else if !fresh.visible || fresh.cloaked {
-            WindowTrackingState::Hidden
-        } else {
-            WindowTrackingState::Tracking
-        };
+        // Somente após a validação bem-sucedida a identidade registrada é
+        // associada ao objeto atualizado (a releitura traz geração 0).
+        fresh.identity = info.identity.clone();
+        fresh.window_id = info.window_id.clone();
+        // Estado inicial pela classificação central (item 11, Fase 07.2),
+        // a partir da leitura nativa mais recente.
+        let bounds_usable = fresh.window_bounds.has_area() || fresh.client_bounds.has_area();
+        let initial_state = classify_operational_state(
+            fresh.minimized,
+            fresh.visible,
+            fresh.cloaked,
+            fresh.availability,
+            bounds_usable,
+        );
         let now = SystemTime::now();
         // Transição atômica de seleção (item 11): seleção e confirmação
         // sob um único bloqueio do tracker.
@@ -439,6 +500,10 @@ impl WindowManager {
             tracker.select(info.identity.clone(), now)?;
             tracker.confirm_with_state(initial_state, now)?;
         }
+        // Nova seleção invalida releituras em curso da seleção anterior
+        // (item 8, Fase 07.2): a geração de seleção é incrementada a cada
+        // troca — uma releitura que capturou a geração antiga é descartada.
+        self.selection_generation.fetch_add(1, Ordering::SeqCst);
         // Atualiza o inventário com a leitura fresca (item 5): a geometria
         // confirmada é a nativa, não a do inventário antigo.
         {
@@ -485,6 +550,8 @@ impl WindowManager {
             }
         };
         if had_selection {
+            // Deseleção invalida releituras em curso (item 8, Fase 07.2).
+            self.selection_generation.fetch_add(1, Ordering::SeqCst);
             self.bump_revision();
             if let Ok(mut last) = self.last_known_selected.lock() {
                 *last = None;
@@ -555,7 +622,7 @@ impl WindowManager {
                         }))
                     }
                     None => {
-                        self.mark_selected_lost("Janela encerrada ou fora do inventário.");
+                        self.mark_selected_lost(&identity, "Janela encerrada ou fora do inventário.");
                         Ok(None)
                     }
                 }
@@ -612,6 +679,11 @@ impl WindowManager {
             reconciliation_interval_ms: self.reconciliation_interval_ms.load(Ordering::SeqCst),
             optional_discovery_suspended: self.optional_discovery_suspended.load(Ordering::SeqCst),
             hook_active: self.hook.lock().map(|h| h.is_active()).unwrap_or(false),
+            hook_shutdown_state: self
+                .hook
+                .lock()
+                .map(|h| h.shutdown_state().to_string())
+                .unwrap_or_else(|_| "unknown".to_string()),
             provider: self.provider.provider_name().to_string(),
             last_error,
             dpi_awareness: self.provider.dpi_awareness().to_string(),
@@ -768,20 +840,30 @@ impl WindowManager {
     /// completa. Se a janela sumiu ou a identidade não confere, a seleção
     /// é invalidada (LOST) e o usuário precisa autorizar novamente.
     fn refresh_selected_from_native(&self, hwnd: u64) {
-        let identity = {
+        // Captura (identidade, geração) no início (item 8, Fase 07.2): a
+        // geração de seleção é incrementada em `select()`/`deselect()`.
+        let (identity, generation) = {
             let tracker = match self.tracker.lock() {
                 Ok(g) => g,
                 Err(_) => return,
             };
             match tracker.selected() {
-                Some(id) => id.clone(),
+                Some(id) => (id.clone(), self.selection_generation.load(Ordering::SeqCst)),
                 None => return,
             }
         };
         if identity.hwnd != hwnd {
             return; // Evento de outra janela: nunca afeta a seleção atual.
         }
-        match self.provider.read_window(hwnd) {
+        let read = self.provider.read_window(hwnd);
+        // Revalida após a leitura nativa (item 8, Fase 07.2): outra
+        // operação pode ter trocado a seleção durante a leitura — o
+        // resultado antigo é descartado silenciosamente, sem atualizar o
+        // cache, emitir eventos, registrar transições ou marcar como perdida.
+        if !self.selection_still_current(&identity, generation) {
+            return;
+        }
+        match read {
             Ok(Some(raw)) => {
                 let monitors: Vec<MonitorInfo> = self
                     .monitors
@@ -795,7 +877,7 @@ impl WindowManager {
                     .ok()
                     .and_then(|r| r.get_by_hwnd(hwnd).map(|w| w.identity.generation));
                 let Some(generation) = generation else {
-                    self.mark_selected_lost("Janela fora do inventário.");
+                    self.mark_selected_lost(&identity, "Janela fora do inventário.");
                     return;
                 };
                 let current = WindowIdentity {
@@ -806,6 +888,7 @@ impl WindowManager {
                 };
                 if super::window_validator::validate_identity(&identity, &current).is_err() {
                     self.mark_selected_lost(
+                        &identity,
                         "Identidade da janela não pôde ser validada (HWND reutilizado ou processo reiniciado).",
                     );
                     return;
@@ -814,6 +897,32 @@ impl WindowManager {
                 // registrada (a mesma validada acima).
                 fresh.identity = identity.clone();
                 fresh.window_id = identity.window_id();
+                // Reclassificação central (item 11, Fase 07.2): o estado
+                // operacional é derivado da releitura — se diferir do
+                // atual, aplica a transição (sem evento redundante quando
+                // igual).
+                let bounds_usable =
+                    fresh.window_bounds.has_area() || fresh.client_bounds.has_area();
+                let classified = classify_operational_state(
+                    fresh.minimized,
+                    fresh.visible,
+                    fresh.cloaked,
+                    fresh.availability,
+                    bounds_usable,
+                );
+                let reclassified = {
+                    let mut tracker = match self.tracker.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    match tracker.reclassify(classified, SystemTime::now()) {
+                        Ok(t) => t,
+                        Err(err) => {
+                            self.record_error(err.to_string());
+                            None
+                        }
+                    }
+                };
                 let prev = self.registry.lock().ok().and_then(|r| {
                     r.get(&identity.window_id())
                         .map(|w| (w.monitor_id.clone(), w.dpi, w.title.clone()))
@@ -824,45 +933,59 @@ impl WindowManager {
                     .map(|mut r| r.update_one(fresh.clone()))
                     .unwrap_or(None)
                     == Some(true);
-                if !changed {
+                if !changed && reclassified.is_none() {
                     return;
                 }
                 if let Ok(mut last) = self.last_known_selected.lock() {
                     *last = Some(fresh.clone());
                 }
                 let revision = self.bump_revision();
-                if let Some((prev_monitor, prev_dpi, _)) = prev {
-                    if fresh.monitor_id != prev_monitor || fresh.dpi != prev_dpi {
-                        self.emit(WindowEventPayload {
-                            event: WindowEventKind::MonitorChanged,
-                            revision,
-                            window_id: Some(fresh.window_id.clone()),
-                            state: None,
-                            window: Some(fresh.clone()),
-                            windows: None,
-                            monitors: Some(monitors),
-                            at: now_iso(),
-                        });
+                if changed {
+                    if let Some((prev_monitor, prev_dpi, _)) = prev {
+                        if fresh.monitor_id != prev_monitor || fresh.dpi != prev_dpi {
+                            self.emit(WindowEventPayload {
+                                event: WindowEventKind::MonitorChanged,
+                                revision,
+                                window_id: Some(fresh.window_id.clone()),
+                                state: None,
+                                window: Some(fresh.clone()),
+                                windows: None,
+                                monitors: Some(monitors),
+                                at: now_iso(),
+                            });
+                        }
                     }
+                    let state = self
+                        .tracker
+                        .lock()
+                        .map(|t| t.state())
+                        .unwrap_or(WindowTrackingState::Tracking);
+                    self.emit(WindowEventPayload {
+                        event: WindowEventKind::GeometryChanged,
+                        revision,
+                        window_id: Some(fresh.window_id.clone()),
+                        state: Some(state),
+                        window: Some(fresh),
+                        windows: None,
+                        monitors: None,
+                        at: now_iso(),
+                    });
                 }
-                let state = self
-                    .tracker
-                    .lock()
-                    .map(|t| t.state())
-                    .unwrap_or(WindowTrackingState::Tracking);
-                self.emit(WindowEventPayload {
-                    event: WindowEventKind::GeometryChanged,
-                    revision,
-                    window_id: Some(fresh.window_id.clone()),
-                    state: Some(state),
-                    window: Some(fresh),
-                    windows: None,
-                    monitors: None,
-                    at: now_iso(),
-                });
+                if let Some(transition) = reclassified {
+                    self.emit(WindowEventPayload {
+                        event: WindowEventKind::StateChanged,
+                        revision,
+                        window_id: transition.window_id.clone(),
+                        state: Some(transition.to),
+                        window: None,
+                        windows: None,
+                        monitors: None,
+                        at: now_iso(),
+                    });
+                }
             }
             Ok(None) => {
-                self.mark_selected_lost("Janela encerrada.");
+                self.mark_selected_lost(&identity, "Janela encerrada.");
             }
             Err(err) => {
                 self.record_error(err.to_string());
@@ -870,14 +993,31 @@ impl WindowManager {
         }
     }
 
-    fn mark_selected_lost(&self, reason: &str) {
+    /// Verifica se a seleção capturada no início de uma releitura continua
+    /// atual (item 8, Fase 07.2): mesma identidade E mesma geração de
+    /// seleção.
+    fn selection_still_current(&self, identity: &WindowIdentity, generation: u64) -> bool {
+        if self.selection_generation.load(Ordering::SeqCst) != generation {
+            return false;
+        }
+        self.tracker
+            .lock()
+            .map(|t| t.selected().map(|id| id == identity).unwrap_or(false))
+            .unwrap_or(false)
+    }
+
+    /// Marca a seleção como perdida — SÓ se a identidade esperada ainda
+    /// for a selecionada (item 8, Fase 07.2): uma validação que começou
+    /// antes de uma troca de seleção nunca invalida a seleção atual.
+    fn mark_selected_lost(&self, identity: &WindowIdentity, reason: &str) {
         let transition = {
             let mut tracker = match self.tracker.lock() {
                 Ok(g) => g,
                 Err(_) => return,
             };
-            if tracker.selected().is_none() {
-                return;
+            match tracker.selected() {
+                Some(current) if current == identity => {}
+                _ => return,
             }
             match tracker.mark_lost(reason, SystemTime::now()) {
                 Ok(t) => t,
@@ -1041,9 +1181,11 @@ pub fn scale_for_dpi(dpi: u32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::window_errors::WindowErrorKind;
     use super::super::window_tracker::NoopHook;
     use crate::windows::monitor_manager::MockMonitorProvider;
     use crate::windows::window_discovery::{MockWindowProvider, RawWindow};
+    use std::sync::mpsc::SyncSender;
 
     fn manager_with(windows: Vec<RawWindow>) -> Arc<WindowManager> {
         Arc::new(WindowManager::with_providers(
@@ -1065,7 +1207,7 @@ mod tests {
         ]);
         let list = mgr.list_windows(WindowFilter::default()).expect("list");
         assert_eq!(list.total, 2);
-        assert_eq!(list.contract_version, "0.7.1");
+        assert_eq!(list.contract_version, "0.7.2");
         // Monitor associado pelo centro da janela (100..900 x 100..700 → DISPLAY1).
         assert_eq!(list.windows[0].monitor_id.as_deref(), Some("DISPLAY1"));
     }
@@ -1426,5 +1568,299 @@ mod tests {
         mgr.shutdown();
         mgr.shutdown();
         assert!(mgr.background_thread.lock().unwrap().is_none());
+    }
+
+    // -- Fase 07.2 ----------------------------------------------------------
+
+    #[test]
+    fn select_rejects_recreated_process_with_same_hwnd_and_pid() {
+        // Fase 07.2 (item 5): mesmo HWND e PID, horário de criação do
+        // processo diferente na releitura → `select` rejeitado. Sem a
+        // correção, a validação usava o horário ANTIGO (sobrescrito antes
+        // de construir a identidade atual) e aceitava o processo recriado.
+        let provider = Arc::new(MockWindowProvider::new(vec![RawWindow::test_window(100, 111, "App")]));
+        let mgr = manager_with_provider(provider.clone());
+        mgr.list_windows(WindowFilter::default()).expect("list");
+        let id = first_window_id(&mgr);
+        let mut recreated = RawWindow::test_window(100, 111, "App");
+        recreated.process_start_time = 2_000_000;
+        provider.set_windows(vec![recreated]);
+        let err = mgr.select(&id).expect_err("select deve rejeitar o processo recriado");
+        assert_eq!(err.kind, WindowErrorKind::IdentityMismatch);
+        assert!(mgr.tracker.lock().unwrap().selected().is_none());
+    }
+
+    #[test]
+    fn concurrent_discoveries_discard_stale_snapshot_and_monitors() {
+        // Fase 07.2 (item 7): duas descobertas concorrentes — o snapshot
+        // antigo é descartado integralmente, inclusive os monitores: os
+        // dados recentes são preservados e a revisão aumenta uma só vez.
+        let provider = Arc::new(MockWindowProvider::new(vec![]));
+        provider.set_enumerate_script(vec![
+            (vec![RawWindow::test_window(100, 111, "Antiga")], Duration::from_millis(200)),
+            (vec![RawWindow::test_window(200, 222, "Nova")], Duration::from_millis(0)),
+        ]);
+        let monitor_provider = MockMonitorProvider::dual_different_dpi();
+        let dual = monitor_provider.monitors.clone();
+        let single = vec![dual[0].clone()];
+        monitor_provider.set_script(vec![single, dual.clone()]);
+        let mgr = Arc::new(WindowManager::with_providers(
+            provider.clone(),
+            Box::new(monitor_provider),
+            Box::new(NoopHook),
+        ));
+        std::thread::scope(|s| {
+            let first = Arc::clone(&mgr);
+            let t1 = s.spawn(move || first.list_windows(WindowFilter::default()));
+            // Espera a primeira descoberta entrar na enumeração (lenta)
+            // antes de iniciar a segunda — a ordem de início é
+            // determinística: a primeira é a antiga (seq menor).
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while provider.enumerate_calls() < 1 {
+                if Instant::now() > deadline {
+                    panic!("a primeira descoberta não iniciou a enumeração");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let second = Arc::clone(&mgr);
+            let t2 = s.spawn(move || second.list_windows(WindowFilter::default()));
+            t1.join().expect("primeira descoberta").expect("list");
+            t2.join().expect("segunda descoberta").expect("list");
+        });
+        // Só a descoberta mais recente aplicou: inventário e monitores
+        // são os dela, e a revisão aumentou uma única vez.
+        let snapshot = mgr.registry.lock().unwrap().snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].title, "Nova");
+        let monitors = mgr.monitors.lock().unwrap().monitors().to_vec();
+        assert_eq!(monitors, dual);
+        assert_eq!(mgr.revision(), 1);
+    }
+
+    #[test]
+    fn deselect_during_native_read_discards_stale_result() {
+        // Fase 07.2 (item 8): deseleção durante a leitura nativa — o
+        // resultado antigo é descartado: o cache não é atualizado.
+        let provider = Arc::new(MockWindowProvider::new(vec![RawWindow::test_window(100, 111, "App")]));
+        let mgr = manager_with_provider(provider.clone());
+        mgr.list_windows(WindowFilter::default()).expect("list");
+        let id = first_window_id(&mgr);
+        mgr.select(&id).expect("select");
+        let mut moved = RawWindow::test_window(100, 111, "App");
+        moved.outer_left = 300;
+        moved.outer_top = 200;
+        moved.outer_right = 1100;
+        moved.outer_bottom = 800;
+        moved.client_left = 300;
+        moved.client_top = 230;
+        moved.client_right = 1100;
+        moved.client_bottom = 800;
+        provider.set_windows(vec![moved]);
+        provider.set_read_delay(Duration::from_millis(300));
+        let mgr_clone = Arc::clone(&mgr);
+        let handle = std::thread::spawn(move || {
+            mgr_clone.apply_hook_event(NativeWindowEvent {
+                hwnd: 100,
+                kind: HookEvent::LocationChanged,
+                at_ms: 1,
+            });
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        mgr.deselect().expect("deselect");
+        handle.join().expect("thread de refresh");
+        let geo = mgr.get_geometry(&id).expect("geometry");
+        assert_eq!((geo.window_bounds.x, geo.window_bounds.y), (100, 100));
+        assert!(mgr.tracker.lock().unwrap().selected().is_none());
+    }
+
+    #[test]
+    fn new_selection_during_native_read_is_preserved() {
+        // Fase 07.2 (item 8): nova seleção durante a leitura anterior — a
+        // seleção atual é preservada, mesmo com a janela antiga encerrada
+        // (sem a correção, a releitura marcaria a nova seleção como LOST).
+        let provider = Arc::new(MockWindowProvider::new(vec![
+            RawWindow::test_window(100, 111, "App A"),
+            RawWindow::test_window(200, 222, "App B"),
+        ]));
+        let mgr = manager_with_provider(provider.clone());
+        mgr.list_windows(WindowFilter::default()).expect("list");
+        let ids: Vec<String> =
+            mgr.registry.lock().unwrap().snapshot().into_iter().map(|w| w.window_id).collect();
+        let (id_a, id_b) = (ids[0].clone(), ids[1].clone());
+        mgr.select(&id_a).expect("select A");
+        provider.set_read_delay(Duration::from_millis(300));
+        let mgr_clone = Arc::clone(&mgr);
+        let handle = std::thread::spawn(move || {
+            mgr_clone.apply_hook_event(NativeWindowEvent {
+                hwnd: 100,
+                kind: HookEvent::LocationChanged,
+                at_ms: 1,
+            });
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        // Durante a leitura, a janela A é encerrada e outra seleção é feita.
+        provider.set_windows(vec![RawWindow::test_window(200, 222, "App B")]);
+        provider.set_read_delay(Duration::ZERO);
+        mgr.deselect().expect("deselect");
+        mgr.select(&id_b).expect("select B");
+        handle.join().expect("thread de refresh");
+        let current = mgr.get_selected().expect("get_selected").expect("selecionada");
+        assert_eq!(current.window.hwnd, 200);
+        assert_eq!(mgr.tracker.lock().unwrap().state(), WindowTrackingState::Tracking);
+    }
+
+    #[test]
+    fn filtered_list_emits_canonical_inventory_event() {
+        // Fase 07.2 (item 9): o evento global `InventoryChanged` carrega o
+        // inventário canônico completo; só a resposta IPC carrega a
+        // projeção filtrada.
+        let mgr = manager_with(vec![
+            RawWindow::test_window(100, 111, "Visual Studio Code"),
+            RawWindow::test_window(200, 222, "Bloco de Notas"),
+        ]);
+        let filtered = mgr
+            .list_windows(WindowFilter { query: Some("code".to_string()), ..Default::default() })
+            .expect("list");
+        assert_eq!(filtered.total, 1);
+        let emitted = mgr.coalescer.lock().unwrap().emitted();
+        let inventory = emitted
+            .iter()
+            .find(|p| p.event == WindowEventKind::InventoryChanged)
+            .expect("evento de inventário");
+        let windows = inventory.windows.as_ref().expect("payload com inventário");
+        assert_eq!(windows.len(), 2);
+        assert!(windows.iter().any(|w| w.title == "Visual Studio Code"));
+        assert!(windows.iter().any(|w| w.title == "Bloco de Notas"));
+    }
+
+    #[test]
+    fn list_windows_suspended_does_no_discovery() {
+        // Fase 07.2 (item 9): sob suspensão, `list_windows` devolve o
+        // cache — nenhuma descoberta opcional, como `refresh` já fazia.
+        let provider = Arc::new(MockWindowProvider::new(vec![RawWindow::test_window(100, 111, "App")]));
+        let mgr = manager_with_provider(provider.clone());
+        mgr.list_windows(WindowFilter::default()).expect("list");
+        assert_eq!(provider.enumerate_calls(), 1);
+        mgr.apply_operational_profile("Balanced", true);
+        let listed = mgr
+            .list_windows(WindowFilter { query: Some("app".to_string()), ..Default::default() })
+            .expect("list");
+        assert_eq!(provider.enumerate_calls(), 1);
+        assert_eq!(listed.total, 1);
+        // Uma janela nova no provedor NÃO aparece: nenhuma enumeração ocorreu.
+        provider.set_windows(vec![
+            RawWindow::test_window(100, 111, "App"),
+            RawWindow::test_window(200, 222, "Outra"),
+        ]);
+        let listed = mgr.list_windows(WindowFilter::default()).expect("list");
+        assert_eq!(provider.enumerate_calls(), 1);
+        assert_eq!(listed.total, 1);
+    }
+
+    #[test]
+    fn hook_start_failure_leaves_no_receiver() {
+        // Fase 07.2 (item 10): falha de inicialização do hook não deixa
+        // `hook_rx` setado — recursos parcialmente criados são liberados
+        // (o erro é registrado, sem receptor órfão).
+        let mgr = manager_with(vec![RawWindow::test_window(100, 111, "App")]);
+        mgr.list_windows(WindowFilter::default()).expect("list");
+        let id = first_window_id(&mgr);
+        mgr.select(&id).expect("select");
+        assert!(mgr.hook_rx.lock().unwrap().is_none());
+        assert!(!mgr.recent_errors.lock().unwrap().is_empty());
+    }
+
+    /// Hook de teste com encerramento solicitado, não confirmado (item 10).
+    struct StoppingHook;
+
+    impl NativeHook for StoppingHook {
+        fn start(&mut self, _sender: SyncSender<NativeWindowEvent>) -> WindowResult<()> {
+            Ok(())
+        }
+
+        fn stop(&mut self) -> WindowResult<()> {
+            Err(WindowError::hook_failed("encerramento não confirmado (simulado)."))
+        }
+
+        fn is_active(&self) -> bool {
+            false
+        }
+
+        fn shutdown_state(&self) -> &'static str {
+            "stopping"
+        }
+    }
+
+    #[test]
+    fn status_reports_hook_shutdown_state() {
+        // Fase 07.2 (item 10): o status diferencia encerramento solicitado
+        // ("stopping") de encerramento confirmado ("idle").
+        let idle = manager_with(vec![]);
+        assert_eq!(idle.status().hook_shutdown_state, "idle");
+        let stopping = Arc::new(WindowManager::with_providers(
+            Arc::new(MockWindowProvider::new(vec![])),
+            Box::new(MockMonitorProvider::dual_different_dpi()),
+            Box::new(StoppingHook),
+        ));
+        assert_eq!(stopping.status().hook_shutdown_state, "stopping");
+    }
+
+    #[test]
+    fn select_visible_window_without_usable_geometry_is_unavailable() {
+        // Fase 07.2 (item 11): janela visível, mas sem área utilizável →
+        // UNAVAILABLE já na seleção inicial.
+        let mut raw = RawWindow::test_window(100, 111, "App");
+        raw.outer_right = 100;
+        raw.outer_bottom = 100;
+        raw.client_right = 100;
+        raw.client_bottom = 100;
+        let mgr = manager_with(vec![raw]);
+        mgr.list_windows(WindowFilter::default()).expect("list");
+        let id = first_window_id(&mgr);
+        let sel = mgr.select(&id).expect("select");
+        assert_eq!(sel.state, WindowTrackingState::Unavailable);
+        assert_eq!(mgr.tracker.lock().unwrap().state(), WindowTrackingState::Unavailable);
+    }
+
+    #[test]
+    fn reconciliation_reclassifies_to_unavailable() {
+        // Fase 07.2 (item 11): na reconciliação, a janela que perde a área
+        // utilizável é reclassificada para UNAVAILABLE (com transição).
+        let provider = Arc::new(MockWindowProvider::new(vec![RawWindow::test_window(100, 111, "App")]));
+        let mgr = manager_with_provider(provider.clone());
+        mgr.list_windows(WindowFilter::default()).expect("list");
+        let id = first_window_id(&mgr);
+        mgr.select(&id).expect("select");
+        assert_eq!(mgr.tracker.lock().unwrap().state(), WindowTrackingState::Tracking);
+        let mut zero = RawWindow::test_window(100, 111, "App");
+        zero.outer_right = 100;
+        zero.outer_bottom = 100;
+        zero.client_right = 100;
+        zero.client_bottom = 100;
+        provider.set_windows(vec![zero]);
+        mgr.tick();
+        assert_eq!(mgr.tracker.lock().unwrap().state(), WindowTrackingState::Unavailable);
+        assert!(mgr
+            .tracker
+            .lock()
+            .unwrap()
+            .history()
+            .iter()
+            .any(|t| t.to == WindowTrackingState::Unavailable));
+    }
+
+    #[test]
+    fn reconciliation_without_changes_emits_no_redundant_transition() {
+        // Fase 07.2 (item 11): reconciliação sem alterações não gera
+        // transição nem evento redundante.
+        let mgr = manager_with(vec![RawWindow::test_window(100, 111, "App")]);
+        mgr.list_windows(WindowFilter::default()).expect("list");
+        let id = first_window_id(&mgr);
+        mgr.select(&id).expect("select");
+        let history_len = mgr.tracker.lock().unwrap().history().len();
+        let revision = mgr.revision();
+        mgr.tick();
+        assert_eq!(mgr.tracker.lock().unwrap().history().len(), history_len);
+        assert_eq!(mgr.revision(), revision);
     }
 }

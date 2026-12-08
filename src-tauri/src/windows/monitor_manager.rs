@@ -1,9 +1,15 @@
-//! Monitor Manager — Fase 07 (item 16).
+//! Monitor Manager — Fase 07 (item 16), revisão Fase 07.2 (item 7).
 //!
 //! Identificação dos monitores conectados: id, principal, resolução,
 //! coordenadas globais, área de trabalho útil, DPI, orientação e refresh
 //! quando disponíveis. Coordenadas negativas são válidas (monitor à
 //! esquerda ou acima do principal) e nunca são normalizadas para zero.
+//!
+//! Fase 07.2 (item 7): a leitura (`read`) foi separada da aplicação
+//! (`apply`) para que o manager leia os monitores fora da seção crítica
+//! e os aplique junto com o inventário, sob o mesmo bloqueio — um
+//! resultado de descoberta obsoleto é descartado integralmente, inclusive
+//! os monitores.
 
 use super::window_errors::{WindowError, WindowResult};
 use super::window_geometry::dpi_scale_factor;
@@ -33,11 +39,27 @@ impl MonitorProvider for UnsupportedMonitorProvider {
 #[derive(Debug, Clone, Default)]
 pub struct MockMonitorProvider {
     pub monitors: Vec<MonitorInfo>,
+    /// Roteiro por chamada de `enumerate_monitors` (Fase 07.2, item 7):
+    /// cada chamada consome a próxima entrada; esgotado o roteiro, volta
+    /// ao cache configurado. Permite simular monitores que mudam entre
+    /// duas descobertas concorrentes.
+    script: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<MonitorInfo>>>>,
+    enumerate_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl MockMonitorProvider {
     pub fn new(monitors: Vec<MonitorInfo>) -> Self {
-        Self { monitors }
+        Self { monitors, script: Default::default(), enumerate_calls: Default::default() }
+    }
+
+    /// Define o roteiro de listas devolvidas por `enumerate_monitors`.
+    pub fn set_script(&self, script: Vec<Vec<MonitorInfo>>) {
+        *self.script.lock().expect("mock travado") = script.into_iter().collect();
+    }
+
+    /// Quantas vezes `enumerate_monitors` foi chamado.
+    pub fn enumerate_calls(&self) -> usize {
+        self.enumerate_calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Dois monitores: principal 1920x1080 em (0,0) e secundário 1280x720
@@ -82,6 +104,10 @@ impl MockMonitorProvider {
 
 impl MonitorProvider for MockMonitorProvider {
     fn enumerate_monitors(&self) -> WindowResult<Vec<MonitorInfo>> {
+        self.enumerate_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(list) = self.script.lock().expect("mock travado").pop_front() {
+            return Ok(list);
+        }
         Ok(self.monitors.clone())
     }
 
@@ -123,15 +149,29 @@ impl MonitorManager {
         self.monitors.iter().find(|m| m.monitor_id == monitor_id)
     }
 
-    /// Atualiza o cache; retorna `true` quando houve alteração.
-    pub fn refresh(&mut self) -> WindowResult<bool> {
-        let fresh = self.provider.enumerate_monitors()?;
+    /// Lê os monitores do provedor sem tocar no cache (Fase 07.2, item 7):
+    /// a leitura ocorre fora da seção crítica de `discover_and_update`; a
+    /// aplicação é feita por `apply`, sob o mesmo bloqueio que o inventário.
+    pub fn read(&self) -> WindowResult<Vec<MonitorInfo>> {
+        self.provider.enumerate_monitors()
+    }
+
+    /// Aplica uma lista de monitores já lida; retorna `true` quando houve
+    /// alteração. Usado dentro da seção crítica de `discover_and_update`,
+    /// junto com o `replace_all` do inventário.
+    pub fn apply(&mut self, fresh: Vec<MonitorInfo>) -> bool {
         let changed = fresh != self.monitors;
         if changed {
             self.monitors = fresh;
             self.revision += 1;
         }
-        Ok(changed)
+        changed
+    }
+
+    /// Atualiza o cache; retorna `true` quando houve alteração.
+    pub fn refresh(&mut self) -> WindowResult<bool> {
+        let fresh = self.read()?;
+        Ok(self.apply(fresh))
     }
 }
 
@@ -263,5 +303,31 @@ mod tests {
         let rev = mgr.revision();
         assert!(!mgr.refresh().expect("refresh"));
         assert_eq!(mgr.revision(), rev);
+    }
+
+    #[test]
+    fn script_returns_entries_in_order() {
+        // Fase 07.2 (item 7): roteiro por chamada, com volta ao cache.
+        let provider = MockMonitorProvider::dual_different_dpi();
+        let dual = provider.monitors.clone();
+        let single = vec![dual[0].clone()];
+        provider.set_script(vec![single.clone(), dual.clone()]);
+        assert_eq!(provider.enumerate_monitors().expect("1"), single);
+        assert_eq!(provider.enumerate_monitors().expect("2"), dual);
+        assert_eq!(provider.enumerate_calls(), 2);
+        // Esgotado o roteiro, volta ao cache configurado.
+        assert_eq!(provider.enumerate_monitors().expect("3"), dual);
+    }
+
+    #[test]
+    fn read_does_not_touch_cache_but_apply_does() {
+        // Fase 07.2 (item 7): leitura e aplicação separadas.
+        let mut mgr = MonitorManager::new(Box::new(MockMonitorProvider::dual_different_dpi()));
+        let fresh = mgr.read().expect("read");
+        assert_eq!(fresh.len(), 2);
+        assert!(mgr.monitors().is_empty());
+        assert!(mgr.apply(fresh));
+        assert_eq!(mgr.monitors().len(), 2);
+        assert!(!mgr.apply(mgr.monitors().to_vec()));
     }
 }

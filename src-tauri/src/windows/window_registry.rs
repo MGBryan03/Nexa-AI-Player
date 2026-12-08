@@ -19,6 +19,11 @@
 //!   ignora `last_updated` (metadado temporal). Só posição, dimensões,
 //!   título, monitor, DPI, disponibilidade e identidade geram diferença;
 //!   uma nova consulta sem mudança efetiva não aumenta a revisão.
+//!
+//! Fase 07.2 (item 6): os tombstones continuam limitados a 64, mas a
+//! unicidade das gerações não depende mais só deles — um contador
+//! monotônico global (`next_generation`) nunca reutiliza uma geração
+//! durante a sessão, nem quando o tombstone já foi evictado.
 
 use super::window_types::{WindowIdentity, WindowInfo};
 use std::collections::{HashMap, VecDeque};
@@ -53,6 +58,11 @@ pub struct WindowRegistry {
     by_hwnd: HashMap<u64, String>,
     revision: u64,
     removed: VecDeque<RemovedIdentity>,
+    /// Contador monotônico global de gerações (Fase 07.2, item 6): começa
+    /// em 0 e nunca é reutilizado durante a sessão — nem quando os
+    /// tombstones (limitados a 64) já evictaram a identidade removida.
+    /// `update_one` e `clear` não alteram o contador.
+    next_generation: u32,
 }
 
 impl WindowRegistry {
@@ -129,16 +139,28 @@ impl WindowRegistry {
         }
     }
 
+    /// Próxima geração inédita (Fase 07.2, item 6): consome o contador
+    /// monotônico global. A saturação em `u32::MAX` é inalcançável na
+    /// prática (4 bilhões de janelas numa sessão); o `saturating_add`
+    /// existe só para nunca entrar em pânico por overflow em debug.
+    fn take_next_generation(&mut self) -> u32 {
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.saturating_add(1);
+        generation
+    }
+
     /// Substituição atômica do inventário.
     ///
-    /// - Janela nova (HWND inédito): geração 0 — salvo se existir um
-    ///   tombstone desse HWND, caso em que a geração continua a partir da
-    ///   última removida (HWND reutilizado).
+    /// - Janela nova (HWND inédito): geração do contador monotônico
+    ///   (`next_generation`) — salvo se existir um tombstone desse HWND,
+    ///   caso em que o tombstone é consumido, mas a geração CONTINUA
+    ///   vindo do contador, nunca do tombstone (Fase 07.2, item 6).
     /// - Mesmo HWND, mesmo PID e mesmo início de processo (ambos conhecidos):
-    ///   mantém geração e `window_id`; atualiza os demais campos.
+    ///   mantém geração e `window_id`; atualiza os demais campos. O
+    ///   contador não é consumido.
     /// - Mesmo HWND, PID ou início de processo diferente, ou início
     ///   desconhecido: HWND reutilizado — a entrada antiga é removida e
-    ///   uma nova é criada com geração +1.
+    ///   uma nova é criada com a próxima geração do contador monotônico.
     /// - HWND ausente na descoberta: removido (janela encerrada) e a
     ///   identidade é retida como tombstone.
     ///
@@ -174,8 +196,10 @@ impl WindowRegistry {
                     next.insert(info.window_id.clone(), info);
                 }
                 Some(prev) => {
-                    // HWND reutilizado: nova identidade, geração incrementada.
-                    let generation = prev.identity.generation + 1;
+                    // HWND reutilizado: nova identidade, próxima geração
+                    // do contador monotônico (nunca `geração anterior + 1`
+                    // — o contador é a única fonte de gerações novas).
+                    let generation = self.take_next_generation();
                     self.record_removed(&prev);
                     diff.removed.push(prev.window_id.clone());
                     info.identity = WindowIdentity {
@@ -190,17 +214,15 @@ impl WindowRegistry {
                     next.insert(info.window_id.clone(), info);
                 }
                 None => {
-                    // HWND novo para o inventário atual: verifica tombstones
-                    // — um HWND reutilizado continua a geração removida.
-                    let generation = self
-                        .removed
-                        .iter()
-                        .find(|r| r.hwnd == info.hwnd)
-                        .map(|r| r.generation + 1)
-                        .unwrap_or(0);
-                    if generation > 0 {
+                    // HWND novo para o inventário atual: um tombstone, se
+                    // existir, é consumido — mas a geração vem do contador
+                    // monotônico, nunca do tombstone (Fase 07.2, item 6):
+                    // com mais de 64 remoções o tombstone já pode ter sido
+                    // evictado, e a geração antiga não pode voltar.
+                    if self.removed.iter().any(|r| r.hwnd == info.hwnd) {
                         self.removed.retain(|r| r.hwnd != info.hwnd);
                     }
+                    let generation = self.take_next_generation();
                     info.identity = WindowIdentity {
                         hwnd: info.hwnd,
                         pid: info.pid,
@@ -259,6 +281,9 @@ impl WindowRegistry {
     }
 
     pub fn clear(&mut self) {
+        // `clear` registra tombstones, mas NÃO altera o contador
+        // monotônico de gerações (Fase 07.2, item 6): uma janela recriada
+        // depois de um `clear` nunca volta a uma geração antiga.
         let infos: Vec<WindowInfo> = self.windows.values().cloned().collect();
         for info in &infos {
             self.record_removed(info);
@@ -398,5 +423,39 @@ mod tests {
     fn update_one_returns_none_for_unknown_window() {
         let mut reg = WindowRegistry::new();
         assert_eq!(reg.update_one(info_for(&RawWindow::test_window(100, 111, "App"))), None);
+    }
+
+    #[test]
+    fn generation_never_reused_after_tombstone_eviction() {
+        // Fase 07.2 (item 6): mais de 64 remoções evictam os tombstones —
+        // o contador monotônico impede que a geração 0 seja reutilizada.
+        let mut reg = WindowRegistry::new();
+        for i in 0..(MAX_TOMBSTONES + 1) {
+            let raw = RawWindow::test_window(1000 + i as u64, 111, "App");
+            reg.replace_all(vec![info_for(&raw)]);
+            reg.replace_all(vec![]);
+        }
+        let diff = reg.replace_all(vec![info_for(&RawWindow::test_window(1000, 111, "App"))]);
+        assert_eq!(diff.added.len(), 1);
+        let new_id = &diff.added[0];
+        assert!(!new_id.ends_with("-0"), "geração reutilizada após evicção de tombstone: {new_id}");
+        assert!(reg.get("w-1000-111-0").is_none());
+    }
+
+    #[test]
+    fn update_one_and_clear_do_not_consume_generations() {
+        // Fase 07.2 (item 6): `update_one` e `clear` não alteram o contador.
+        let mut reg = WindowRegistry::new();
+        reg.replace_all(vec![info_for(&RawWindow::test_window(100, 111, "App"))]);
+        let mut moved = info_for(&RawWindow::test_window(100, 111, "App"));
+        moved.window_bounds =
+            super::super::window_types::Bounds::physical_screen(300, 200, 800, 600);
+        assert_eq!(reg.update_one(moved), Some(true));
+        reg.clear();
+        let diff = reg.replace_all(vec![info_for(&RawWindow::test_window(200, 222, "Outra"))]);
+        assert_eq!(diff.added.len(), 1);
+        // A primeira janela consumiu a geração 0; a próxima é 1 — o
+        // `update_one` e o `clear` não consumiram gerações no meio.
+        assert!(diff.added[0].ends_with("-1"));
     }
 }

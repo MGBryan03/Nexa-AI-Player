@@ -131,6 +131,8 @@ export interface WindowManagerStatus {
   reconciliation_interval_ms: number;
   optional_discovery_suspended: boolean;
   hook_active: boolean;
+  /** Estado de encerramento do hook (Fase 07.2, item 10): "idle" | "active" | "stopping" | "failed". */
+  hook_shutdown_state: string;
   provider: string;
   last_error: string | null;
   /** Contexto de DPI Awareness verificado da thread de consulta (Fase 07.1, item 13). */

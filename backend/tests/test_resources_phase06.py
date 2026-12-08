@@ -315,7 +315,7 @@ async def test_resources_api_endpoints_contract() -> None:
             r_status = await client.get("/api/v1/resources/status")
             assert r_status.status_code == 200
             body = r_status.json()
-            assert body["contract_version"] == "0.7.1"
+            assert body["contract_version"] == "0.7.2"
             assert "effective_profile" in body
 
             r_budget = await client.get("/api/v1/resources/budget")
@@ -642,11 +642,11 @@ async def test_resource_stream_summary_contract_rejects_invalid_payload() -> Non
     from app.schemas.resources import ResourceStreamSummary
 
     with pytest.raises(ValidationError):
-        ResourceStreamSummary.model_validate({"contract_version": "0.7.1"})
+        ResourceStreamSummary.model_validate({"contract_version": "0.7.2"})
     with pytest.raises(ValidationError):
         ResourceStreamSummary.model_validate(
             {
-                "contract_version": "0.7.1",
+                "contract_version": "0.7.2",
                 "operational_state": "ESTADO_INEXISTENTE",
                 "selection_mode": "Automatic",
                 "hardware_tier": "Balanced",

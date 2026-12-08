@@ -118,6 +118,14 @@ impl EventCoalescer {
         }
         out
     }
+
+    /// Payloads emitidos mais recentemente, por chave de deduplicação
+    /// (só testes: permite verificar o conteúdo dos eventos — ex.: se o
+    /// `InventoryChanged` carrega o inventário canônico — sem `AppHandle`).
+    #[cfg(test)]
+    pub fn emitted(&self) -> Vec<WindowEventPayload> {
+        self.last_emitted.values().cloned().collect()
+    }
 }
 
 #[cfg(test)]

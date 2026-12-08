@@ -1,11 +1,13 @@
 # Relatório — Fase 07: Gerenciamento inteligente de janelas externas no Windows
 
 **Data:** 2026-12-07
-**Versão:** 0.7.0
+**Versão:** 0.7.2
 **Plataforma-alvo:** Windows x64 (desktop Tauri)
 **Base:** commit `30e4600` (main) — commit do Miguel sobre a Fase 06.2
 
 **Atualização — Fase 07.1 (consolidação):** 2026-12-07 · **versão 0.7.1** · base commit `53c80c3` (main) — commit do Miguel sobre a Fase 07. A Fase 07 foi auditada e recebeu nota técnica 84/100 ("Correções necessárias"); esta seção registra as correções. A Fase 08 continua travada até a aprovação desta consolidação.
+
+**Atualização — Fase 07.2 (consolidação definitiva):** 2026-12-08 · **versão 0.7.2** · base commit `b592163` (main) — commit do Miguel com a homologação Windows da 07.1 (80/80 testes Rust, ACL dos comandos `window_*`, proteção contra métricas nulas). A auditoria final encontrou uma falha particularmente importante na validação inicial da identidade da janela, corrigida nesta fase. A Fase 08 continua travada até a aprovação desta consolidação.
 
 ## 0. Fase 07.1 — Consolidação do gerenciamento nativo de janelas (itens 5–16 do PDF)
 
@@ -70,6 +72,68 @@ Metas do item 25 (enumera??o < 300 ms, cache < 10 ms, evento < 50 ms, CPU < 0,5 
 **Python (alterados):** `backend/app/services/resources/resource_registry.py` (`update_consumer`), `backend/app/services/resources/resource_manager.py` (registro do Window Manager como consumidor `ACTIVE` no `start()`), `backend/app/core/config.py`, `backend/app/schemas/resources.py`, `backend/tests/{test_api_and_hardware,test_auth_and_websocket,test_resources_phase06,test_stability_and_lifecycle}.py` (literais 0.7.1), `backend/README.md`, `README.md`.
 
 **Documentos e scripts:** `docs/relatorio-fase-07.md` (esta seção), `docs/windows.md` (notas de homologação da Fase 07.1), `RELEASE_NOTES_v0.7.1.md`, `scripts/windows-check.ps1` (agora inclui `tsc` e `backend:test`).
+
+---
+
+## 0.6. Fase 07.2 — Consolidação definitiva da identidade, concorrência e acompanhamento nativo (itens 5–13 do PDF)
+
+Correções incrementais e específicas — nenhum módulo novo foi criado: arquitetura modular Rust, Window Discovery Engine, Window Registry, mecanismo de tombstones, atualização de geometria por eventos, Monitor Manager, deduplicação semântica, fila limitada de eventos, timeout de inicialização dos hooks, integração global com o Resource Engine, contratos Zod, store Zustand, comandos IPC existentes, interface Window Management e `Cargo.lock` atualizado foram preservados. Sem captura visual, overlay ou visão computacional — nenhuma funcionalidade da Fase 08 foi implementada antecipadamente.
+
+### 0.6.1 Correções por item
+
+| Item | Correção |
+|---|---|
+| 5 — Validação inicial da identidade (crítica) | `select` agora constrói `current_identity` a partir da releitura nativa fresca (HWND, PID e horário de criação da leitura — ANTES de qualquer sobrescrita), com a geração do registro; só depois da validação bem-sucedida a identidade registrada é associada ao objeto atualizado. Antes, `fresh.identity = info.identity.clone()` acontecia antes da comparação e o horário validado era o antigo — um processo recriado com mesmo HWND e PID podia passar. Teste novo: mesmo HWND e PID, horário de criação diferente → seleção rejeitada (`IdentityMismatch`). |
+| 6 — Geração das identidades | `WindowRegistry` ganhou um contador monotônico global (`next_generation`, começa em 0) que nunca é reutilizado durante a sessão: janela nova, HWND reutilizado e recriação após tombstone consomem o contador; mesma janela mantém a geração; `update_one` e `clear` não o alteram. Os tombstones continuam limitados a 64 entradas, mas a unicidade não depende mais só deles. Testes novos: mais de 64 identidades removidas → sem reutilização de geração; `update_one`/`clear` não consomem gerações. |
+| 7 — Concorrência das descobertas | `discover_and_update` agora faz as leituras nativas (janelas + monitores) sem bloqueios e aplica o resultado numa única seção crítica (gate → monitores → registro): validação da sequência, atualização do inventário, atualização dos monitores e revisão vinculada ao snapshot são atômicas. Resultado obsoleto é descartado integralmente, inclusive os monitores. `MonitorManager` ganhou `read()` (só lê) e `apply()` (só aplica); `refresh()` delega para os dois. Teste novo com barreiras de sincronização: duas descobertas concorrentes → snapshot antigo descartado e dados recentes preservados. |
+| 8 — Geração da seleção | Nova geração específica da operação de seleção (`selection_generation`, independente da geração de identidade HWND), incrementada em `select()` e `deselect()`. `refresh_selected_from_native` captura (identidade, geração) no início e, após a leitura nativa, descarta silenciosamente se mudaram — antes de atualizar o cache, emitir eventos, registrar transições ou marcar LOST. `mark_selected_lost` agora só marca quando a identidade esperada ainda é a selecionada. Testes novos com atraso na leitura do mock: deseleção durante a leitura → resultado descartado; nova seleção durante a leitura anterior → seleção atual preservada. |
+| 9 — Filtros e suspensão de descobertas | `list_windows` respeita a suspensão como `refresh` já fazia: sob pressão crítica, devolve o cache (com a projeção filtrada só na resposta) após `reconcile_selected`, sem enumeração. O evento global `InventoryChanged` carrega o snapshot canônico completo; só a resposta IPC carrega a projeção filtrada. Testes novos: pesquisa com alteração no inventário → evento global não filtrado; consulta sob pressão crítica → nenhuma descoberta opcional. |
+| 10 — Encerramento dos hooks | `Win32EventHook::stop` agora tem join com limite (`join_thread_with_timeout`, por sondagem de `is_finished` — uma thread-espera não poderia devolver o handle em timeout, e o requisito é retê-lo para nova tentativa em `stop()` posterior); em timeout o estado vira `"stopping"` e o handle é retido, não abandonado. `UnhookWinEvent` é verificado em todos os caminhos de saída da thread (helper `unhook_event_hooks`) e a falha é guardada em slot compartilhado e exposta por `stop()`. Falha de `PostThreadMessageW` gera erro distinto. `start()` limpa remetente global (`HOOK_SENDER` agora guarda `Option`), `thread_id` e handle de inicialização anterior, e recolhe handle retido antes de duplicar o hook. Diagnósticos: `NativeHook::shutdown_state()` + campo `hook_shutdown_state` em `WindowManagerStatus` (`"idle"` \| `"active"` \| `"stopping"` \| `"failed"`), com contrato Zod atualizado. Testes novos: helper de join (rápido, pânico, lento com retenção), falha de inicialização sem receiver retido, `shutdown_state` no status. |
+| 11 — Máquina de estados | Classificação centralizada em `classify_operational_state(minimized, visible, cloaked, availability, bounds_usable)`: TRACKING = identidade válida e geometria utilizável; MINIMIZED = minimizada; HIDDEN = oculta ou cloaked; UNAVAILABLE = identidade preservada, mas superfície ou geometria indisponível; LOST/ERROR fora do classificador. Usada no estado inicial do `select()` e na releitura (`refresh_selected_from_native` aplica `tracker.reclassify()`, que só transiciona quando diferente e permitido, sem evento redundante); a reconciliação delega ao refresh. `Bounds::has_area()` define "geometria utilizável", igual ao `has_area` da descoberta. Testes novos: janela visível sem geometria utilizável → UNAVAILABLE (seleção inicial e reconciliação); reconciliação sem alterações → nenhum evento redundante. |
+| 12 — Testes adicionais | 21 testes Rust novos nos módulos `windows/` (detalhados na seção 0.6.2), mirando os riscos — sem inflar quantidade. Nenhum teste existente foi alterado ou removido. |
+| 13 — Documentação e versão | Esta seção. Versão padronizada **0.7.2** (ver seção 0.6.4). `RELEASE_NOTES_v0.7.2.md` criado seguindo o padrão da v0.7.1; artefato/hash do build marcados como pendentes. |
+
+### 0.6.2 Medições e verificações (Fase 07.2)
+
+| Verificação | Resultado |
+|---|---|
+| vitest (suite completa) | **120 testes passando, 19 arquivos** |
+| `tsc --noEmit` | **limpo** (0 erros) |
+| `eslint` (arquivos tocados) | **limpo** (0 erros) |
+| Python (`backend/tests/`, venv `/tmp/nexa-venv-072`) + `ruff` | **56 testes passando, lint limpo** (1 warning de depreciação do `starlette/testclient`, pré-existente) |
+| `cargo test` (suite completa Rust) | **não executado aqui** — sem `cargo` nesta VM. Escritos 21 testes Rust novos nos módulos `windows/` (85 testes nesses módulos: 64 na base + 21 novos). **Obrigatório rodar `cargo test` no Windows antes de considerar a fase fechada** — em especial os caminhos `cfg(windows)` do hook (item 10), que só têm cobertura indireta aqui. Registro da homologação da 07.1 preservado: **80/80 testes Rust passando no Windows (3,18 s, 0 falhas, 0 warnings)** — ver seção 0.2. |
+| `cargo check --locked` | **não executado aqui** — sem `cargo` nesta VM; verificar no Windows |
+| Build Tauri Windows (`bun run desktop:build`) | **pendente de execução** (ver seção 0.6.3) |
+| Prettier | `backend/README.md` com desvio de formatação **pré-existente** (já presente no HEAD, não causado por esta fase) |
+
+Correção feita durante a verificação: o campo novo `hook_shutdown_state` no schema Zod de status quebrou 2 testes do `useWindowStore` (fixture `statusPayload` sem o campo) — fixture atualizada, suite voltou a 120/120.
+
+Metas de desempenho (enumeração < 300 ms, cache < 10 ms, evento < 50 ms, CPU < 0,5 p.p., RAM < 10 MB, estabilidade 30 min, hooks abandonados zero): **não medidas em benchmark de carga — sem números inventados**. O que é verificável deterministicamente está coberto pelos testes; as medições de telemetria em execução contínua seguem pendentes na homologação física.
+
+### 0.6.3 Pendente de homologação — Fase 07.2 (não medido aqui)
+
+| Item | Motivo |
+|---|---|
+| `cargo test` (suite completa Rust, incluindo os 21 testes novos) | Sem `cargo`/`rustc` nesta VM Linux |
+| `cargo check --locked` | Sem `cargo` nesta VM |
+| Build Tauri Windows (`bun run desktop:build`) | Compilação em modo dev e testes unitários homologados na 07.1; pacote NSIS pendente de geração final |
+| Testes de integração no Windows (janelas de teste próprias, HWND reutilizado de verdade, monitores reais, DPI 100–200%, encerramento do hook com timeout, falha de `UnhookWinEvent`, geometria indisponível) | Exigem Windows |
+| Medições reais de desempenho (metas do item 25) | Exigem Windows |
+| Verificação do contexto de DPI Awareness no Windows | Exige Windows |
+
+### 0.6.4 Versão padronizada (0.7.2)
+
+`tauri.conf.json`, `Cargo.toml`, `backend_bridge.rs` (`EXPECTED_BACKEND_VERSION`/`EXPECTED_PROTOCOL_VERSION` + literais de teste), `window_types.rs` (`WINDOW_CONTRACT_VERSION`), `window_manager.rs` (literal de teste do contrato), `backendBridge.ts` (`CONTRACT_VERSION`, snapshot desconectado, relatório de diagnósticos), `windowContracts.ts` (`WINDOW_CONTRACT_VERSION` + novo campo `hook_shutdown_state` no schema de status), `windowService.test.ts`, `useWindowStore.test.tsx` (fixture de status + literal), `backendBridge.test.tsx`, `monitoring-page.tsx` (fallback), `schemas/resources.py`, `config.py`, `monitoring-page.tsx` (fallback), docstring do `resource_manager.py`, READMEs e literais dos testes Python. `Cargo.lock` preservado (sem edição manual).
+
+### 0.6.5 Arquivos alterados — Fase 07.2 (resumo)
+
+**Rust (alterados):** `src-tauri/src/windows/{window_manager,window_registry,window_tracker,window_types,monitor_manager,window_discovery,window_events}.rs` (+21 testes), `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `src-tauri/src/backend_bridge.rs` (versões).
+
+**Frontend (alterados):** `src/shared/windowContracts.ts` (versão + campo `hook_shutdown_state` no schema de status), `src/shared/windowContracts.test.ts` (fixture de status), `src/types/windows.ts` (campo `hook_shutdown_state` em `WindowManagerStatus`), `src/stores/useWindowStore.test.tsx` (fixture de status + versão), `src/services/windowService.test.ts`, `src/shared/backendBridge.ts` + `src/shared/backendBridge.test.tsx` (0.7.2), `src/telemetry/monitoring-page.tsx` (fallback 0.7.2).
+
+**Python (alterados, só versão):** `backend/app/core/config.py`, `backend/app/schemas/resources.py`, `backend/app/services/resources/resource_manager.py` (docstring), `backend/tests/{test_api_and_hardware,test_auth_and_websocket,test_resources_phase06,test_stability_and_lifecycle}.py`, `backend/README.md`, `README.md`.
+
+**Documentos:** `docs/relatorio-fase-07.md` (esta seção), `RELEASE_NOTES_v0.7.2.md`.
 
 ---
 

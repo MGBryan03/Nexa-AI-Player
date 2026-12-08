@@ -70,7 +70,7 @@ export function MonitoringPage() {
       : "warning";
 
   const httpLabel = isConnected
-    ? `Conectado · v${backend.snapshot.backendVersion ?? "0.7.1"}${
+    ? `Conectado · v${backend.snapshot.backendVersion ?? "0.7.2"}${
         backend.snapshot.httpLatencyMs !== null ? ` (${backend.snapshot.httpLatencyMs}ms)` : ""
       }`
     : backend.snapshot.state;

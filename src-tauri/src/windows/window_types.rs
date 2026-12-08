@@ -1,15 +1,21 @@
-//! Contratos do Window Manager — Fase 07.
+//! Contratos do Window Manager — Fase 07, revisão Fase 07.2 (itens 10–11).
 //!
 //! Todos os contratos usam `snake_case` (mesmo padrão dos contratos de
 //! recursos da Fase 06.2) e são validados no frontend com Zod. Nenhum campo
 //! transporta identificadores opacos sem tipagem: o HWND nativo é exposto
 //! como `u64` (valor bruto) e a identidade da janela é o conjunto
 //! (HWND, PID, início do processo, geração interna) — nunca o título.
+//!
+//! Fase 07.2:
+//! - Item 10: o status expõe o estado de encerramento do hook
+//!   (`hook_shutdown_state`), com o contrato Zod correspondente.
+//! - Item 11: `classify_operational_state` é a ÚNICA função de
+//!   classificação do estado operacional (a partir da leitura nativa).
 
 use serde::{Deserialize, Serialize};
 
-/// Versão do contrato de janelas (padronizada com a versão do app, 0.7.1).
-pub const WINDOW_CONTRACT_VERSION: &str = "0.7.1";
+/// Versão do contrato de janelas (padronizada com a versão do app, 0.7.2).
+pub const WINDOW_CONTRACT_VERSION: &str = "0.7.2";
 
 /// Unidade das coordenadas em cada contrato de geometria.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +67,14 @@ impl Bounds {
     pub fn bottom(&self) -> i64 {
         self.y as i64 + self.height as i64
     }
+
+    /// Área utilizável (Fase 07.2, item 11): largura e altura maiores que
+    /// zero. Consistente com `has_area` de `window_discovery.rs` — uma
+    /// janela minimizada pode ter área zero, mas a minimização é
+    /// classificada antes da geometria.
+    pub fn has_area(&self) -> bool {
+        self.width > 0 && self.height > 0
+    }
 }
 
 /// Disponibilidade visual da janela (item 11).
@@ -89,6 +103,40 @@ pub enum WindowTrackingState {
     Error,
 }
 
+/// Classifica o estado operacional de uma janela a partir da leitura
+/// nativa mais recente (Fase 07.2, item 11) — ÚNICA função de
+/// classificação. Usada na seleção inicial (`select`) e na reclassificação
+/// após releitura (`refresh_selected_from_native`).
+///
+/// Regras (nesta ordem de precedência):
+/// - MINIMIZED: a janela está minimizada.
+/// - HIDDEN: a janela está oculta ou cloaked pelo compositor.
+/// - UNAVAILABLE: identidade preservada, mas superfície ou geometria
+///   indisponível — `availability` Unavailable ou bounds sem área
+///   utilizável (nem a janela nem o cliente têm área).
+/// - TRACKING: identidade válida e geometria utilizável.
+///
+/// LOST e ERROR ficam fora do classificador: são decididos por validação
+/// de identidade ou por falha, nunca por uma leitura bem-sucedida.
+pub fn classify_operational_state(
+    minimized: bool,
+    visible: bool,
+    cloaked: bool,
+    availability: WindowAvailability,
+    bounds_usable: bool,
+) -> WindowTrackingState {
+    if minimized {
+        return WindowTrackingState::Minimized;
+    }
+    if !visible || cloaked {
+        return WindowTrackingState::Hidden;
+    }
+    if availability == WindowAvailability::Unavailable || !bounds_usable {
+        return WindowTrackingState::Unavailable;
+    }
+    WindowTrackingState::Tracking
+}
+
 /// Identidade de uma janela (item 12).
 ///
 /// O Windows reutiliza HWNDs depois que uma janela é destruída, por isso a
@@ -96,15 +144,17 @@ pub enum WindowTrackingState {
 /// intervalos de 100 ns desde 1601-01-01; `0` = desconhecido) e uma geração
 /// interna do registro. Título nunca é identidade.
 ///
-/// Limitação documentada (Fase 07.1, item 6): não existe garantia absoluta
-/// de identidade baseada só em HWND e PID. Um HWND pode ser reutilizado
-/// pelo mesmo processo (mesmo PID, mesmo início de processo) depois que a
-/// janela original foi destruída e recriada; nesse caso os dados
-/// observáveis são idênticos aos da janela anterior. O registro mitiga
-/// isso com tombstones (identidades removidas, limitadas a 64) e a seleção
-/// é invalidada sempre que a identidade não puder ser distinguida com
-/// segurança — nunca é reassociada silenciosamente. A confirmação final
-/// de que a janela é a autorizada cabe ao usuário, com nova seleção.
+/// Limitação documentada (Fase 07.1, item 6; Fase 07.2, item 6): não existe
+/// garantia absoluta de identidade baseada só em HWND e PID. Um HWND pode
+/// ser reutilizado pelo mesmo processo (mesmo PID, mesmo início de processo)
+/// depois que a janela original foi destruída e recriada; nesse caso os dados
+/// observáveis são idênticos aos da janela anterior. O registro mitiga isso
+/// com tombstones (identidades removidas, limitadas a 64) E com um contador
+/// monotônico global de gerações, que nunca é reutilizado durante a sessão
+/// — nem quando o tombstone já foi evictado. A seleção é invalidada sempre
+/// que a identidade não puder ser distinguida com segurança — nunca é
+/// reassociada silenciosamente. A confirmação final de que a janela é a
+/// autorizada cabe ao usuário, com nova seleção.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowIdentity {
     pub hwnd: u64,
@@ -229,6 +279,12 @@ pub struct WindowManagerStatus {
     pub reconciliation_interval_ms: u64,
     pub optional_discovery_suspended: bool,
     pub hook_active: bool,
+    /// Estado de encerramento do hook (Fase 07.2, item 10): "idle"
+    /// (nunca iniciado ou encerramento confirmado), "active" (em execução),
+    /// "stopping" (encerramento solicitado, não confirmado) ou "failed" (o
+    /// encerramento falhou de forma verificável). Diferencia encerramento
+    /// solicitado de encerramento confirmado.
+    pub hook_shutdown_state: String,
     pub provider: String,
     pub last_error: Option<String>,
     /// Contexto de DPI Awareness verificado da thread de consulta
@@ -329,5 +385,41 @@ mod tests {
     fn window_id_is_not_the_title() {
         let id = WindowIdentity { hwnd: 1234, pid: 5678, process_start_time: 99, generation: 2 };
         assert_eq!(id.window_id(), "w-1234-5678-2");
+    }
+
+    #[test]
+    fn classify_operational_state_matrix() {
+        // Fase 07.2 (item 11): classificador central único.
+        use WindowAvailability::*;
+        assert_eq!(
+            classify_operational_state(false, true, false, Available, true),
+            WindowTrackingState::Tracking
+        );
+        assert_eq!(
+            classify_operational_state(true, true, false, Available, true),
+            WindowTrackingState::Minimized
+        );
+        // Minimizada tem precedência sobre geometria sem área.
+        assert_eq!(
+            classify_operational_state(true, false, false, Available, false),
+            WindowTrackingState::Minimized
+        );
+        assert_eq!(
+            classify_operational_state(false, false, false, Available, true),
+            WindowTrackingState::Hidden
+        );
+        assert_eq!(
+            classify_operational_state(false, true, true, Available, true),
+            WindowTrackingState::Hidden
+        );
+        assert_eq!(
+            classify_operational_state(false, true, false, Unavailable, true),
+            WindowTrackingState::Unavailable
+        );
+        // Visível, mas sem área utilizável (janela nem cliente têm área).
+        assert_eq!(
+            classify_operational_state(false, true, false, Available, false),
+            WindowTrackingState::Unavailable
+        );
     }
 }

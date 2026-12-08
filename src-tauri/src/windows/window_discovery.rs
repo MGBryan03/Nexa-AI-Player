@@ -82,19 +82,55 @@ impl WindowProvider for UnsupportedWindowProvider {
 /// Os cenários de teste podem substituir o inventário em tempo de execução
 /// (`set_windows`), simulando encerramento, reinício de processo e
 /// reutilização de HWND.
+///
+/// Fase 07.2: atrasos e roteiro de enumeração para testes de concorrência
+/// (item 7) e de seleção durante leitura nativa (item 8).
 #[derive(Debug, Default)]
 pub struct MockWindowProvider {
     windows: std::sync::Mutex<Vec<RawWindow>>,
     enumerate_calls: std::sync::atomic::AtomicUsize,
+    /// Atraso aplicado a cada enumeração (testes de concorrência).
+    enumerate_delay: std::sync::Mutex<std::time::Duration>,
+    /// Atraso aplicado a cada releitura por HWND (testes de seleção).
+    read_delay: std::sync::Mutex<std::time::Duration>,
+    /// Roteiro por chamada de `enumerate_windows`: (janelas, atraso).
+    /// Cada chamada consome a próxima entrada; esgotado o roteiro, volta
+    /// ao inventário configurado por `set_windows`.
+    enumerate_script: std::sync::Mutex<std::collections::VecDeque<(Vec<RawWindow>, std::time::Duration)>>,
 }
 
 impl MockWindowProvider {
     pub fn new(windows: Vec<RawWindow>) -> Self {
-        Self { windows: std::sync::Mutex::new(windows), enumerate_calls: std::sync::atomic::AtomicUsize::new(0) }
+        Self {
+            windows: std::sync::Mutex::new(windows),
+            enumerate_calls: std::sync::atomic::AtomicUsize::new(0),
+            enumerate_delay: std::sync::Mutex::new(std::time::Duration::ZERO),
+            read_delay: std::sync::Mutex::new(std::time::Duration::ZERO),
+            enumerate_script: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        }
     }
 
     pub fn set_windows(&self, windows: Vec<RawWindow>) {
         *self.windows.lock().expect("mock travado") = windows;
+    }
+
+    /// Atraso aplicado a cada `enumerate_windows` (testes de concorrência).
+    pub fn set_enumerate_delay(&self, delay: std::time::Duration) {
+        *self.enumerate_delay.lock().expect("mock travado") = delay;
+    }
+
+    /// Atraso aplicado a cada `read_window` (testes de seleção).
+    ///
+    /// O atraso é lido no início da chamada: um teste pode zerá-lo depois
+    /// que a leitura começou, sem afetar a leitura em curso.
+    pub fn set_read_delay(&self, delay: std::time::Duration) {
+        *self.read_delay.lock().expect("mock travado") = delay;
+    }
+
+    /// Roteiro de enumerações: cada chamada consome a próxima entrada
+    /// (janelas, atraso); esgotado o roteiro, volta ao inventário.
+    pub fn set_enumerate_script(&self, script: Vec<(Vec<RawWindow>, std::time::Duration)>) {
+        *self.enumerate_script.lock().expect("mock travado") = script.into_iter().collect();
     }
 
     /// Quantas vezes `enumerate_windows` foi chamado (prova de que uma
@@ -107,10 +143,24 @@ impl MockWindowProvider {
 impl WindowProvider for MockWindowProvider {
     fn enumerate_windows(&self) -> WindowResult<Vec<RawWindow>> {
         self.enumerate_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some((windows, delay)) = self.enumerate_script.lock().expect("mock travado").pop_front() {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            return Ok(windows);
+        }
+        let delay = *self.enumerate_delay.lock().expect("mock travado");
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         Ok(self.windows.lock().expect("mock travado").clone())
     }
 
     fn read_window(&self, hwnd: u64) -> WindowResult<Option<RawWindow>> {
+        let delay = *self.read_delay.lock().expect("mock travado");
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         Ok(self.windows.lock().expect("mock travado").iter().find(|w| w.hwnd == hwnd).cloned())
     }
 

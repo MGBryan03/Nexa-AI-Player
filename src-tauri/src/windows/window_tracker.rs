@@ -1,4 +1,5 @@
-//! Window Tracker — Fase 07 (itens 17–18), revisão Fase 07.1 (itens 8 e 9).
+//! Window Tracker — Fase 07 (itens 17–18), revisão Fase 07.1 (itens 8 e 9),
+//! revisão Fase 07.2 (itens 10–11).
 //!
 //! Acompanhamento da janela selecionada com máquina de estados
 //! (UNSELECTED → VALIDATING → TRACKING → MINIMIZED/HIDDEN/UNAVAILABLE →
@@ -15,6 +16,14 @@
 //! são contados (`hook_events_dropped`) — o manager executa reconciliação
 //! segura quando há descarte, e eventos de destruição da janela
 //! selecionada nunca são descartados silenciosamente.
+//!
+//! Fase 07.2:
+//! - Item 10: encerramento do hook com limite no join (`join_thread_with_timeout`,
+//!   sem abandonar a thread em timeout), diagnóstico distinto para falha de
+//!   `PostThreadMessageW`, verificação do resultado de `UnhookWinEvent` e
+//!   estado de encerramento (`shutdown_state`) — solicitado vs. confirmado.
+//! - Item 11: `reclassify` aplica a classificação central do estado
+//!   operacional só quando o estado muda (sem transição redundante).
 
 use super::window_errors::{WindowError, WindowResult};
 use super::window_types::{format_rfc3339, StateTransition, WindowIdentity, WindowTrackingState};
@@ -31,6 +40,15 @@ pub const HOOK_EVENT_QUEUE_CAPACITY: usize = 512;
 
 /// Tempo máximo de espera pela inicialização do hook (item 8).
 pub const HOOK_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Tempo máximo de espera pelo encerramento da thread do hook (item 10,
+/// Fase 07.2): o `join` tem limite — em timeout, o handle é retido para
+/// nova tentativa em `stop()` posterior, nunca abandonado.
+pub const HOOK_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Tempo máximo de espera para recolher a thread do hook após uma
+/// inicialização malsucedida (item 10, Fase 07.2).
+pub const HOOK_START_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Eventos nativos descartados por saturação da fila do hook.
 ///
@@ -90,6 +108,49 @@ pub trait NativeHook: Send {
     fn start(&mut self, sender: SyncSender<NativeWindowEvent>) -> WindowResult<()>;
     fn stop(&mut self) -> WindowResult<()>;
     fn is_active(&self) -> bool;
+    /// Estado de encerramento do hook (Fase 07.2, item 10): "idle"
+    /// (nunca iniciado ou encerramento confirmado), "active" (em execução),
+    /// "stopping" (encerramento solicitado, não confirmado) ou "failed" (o
+    /// encerramento falhou de forma verificável). O padrão "idle" vale
+    /// para hooks sem thread própria (ex.: `NoopHook`).
+    fn shutdown_state(&self) -> &'static str {
+        "idle"
+    }
+}
+
+/// Resultado de `join_thread_with_timeout` (Fase 07.2, item 10).
+pub enum JoinOutcome {
+    /// A thread encerrou dentro do limite (`Ok` = retorno normal,
+    /// `Err` = pânico).
+    Joined(std::thread::Result<()>),
+    /// A thread não encerrou no limite — o handle é DEVOLVIDO, nunca
+    /// abandonado: o chamador o guarda para nova tentativa posterior.
+    TimedOut(std::thread::JoinHandle<()>),
+}
+
+/// Aguarda o encerramento de uma thread com limite (Fase 07.2, item 10).
+///
+/// `JoinHandle::join` não tem timeout; a espera usa sondagem com
+/// `is_finished` (intervalo curto, 2 ms, para não atrasar o encerramento
+/// confirmado). O handle NÃO é movido para uma thread auxiliar de espera:
+/// uma thread auxiliar que recebesse o handle não poderia devolvê-lo em
+/// timeout — e o handle precisa ser retido para nova tentativa em
+/// `stop()` posterior (divergência documentada da sugestão de
+/// thread-espera + canal, que abandonaria o handle em timeout).
+pub fn join_thread_with_timeout(
+    handle: std::thread::JoinHandle<()>,
+    timeout: std::time::Duration,
+) -> JoinOutcome {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if handle.is_finished() {
+            return JoinOutcome::Joined(handle.join());
+        }
+        if std::time::Instant::now() >= deadline {
+            return JoinOutcome::TimedOut(handle);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
 }
 
 /// Hook inativo (fora do Windows ou sem janela selecionada).
@@ -298,6 +359,32 @@ impl WindowTracker {
         self.push_transition(WindowTrackingState::Lost, reason, at)
     }
 
+    /// Reclassifica o estado operacional a partir de uma releitura nativa
+    /// (Fase 07.2, item 11): aplica a transição SÓ quando o estado
+    /// classificado difere do atual e a transição é permitida — sem
+    /// mudança, não há transição nem evento redundante. LOST, ERROR,
+    /// UNSELECTED e VALIDATING ficam fora do classificador e são
+    /// rejeitados aqui (decididos por validação/falha, nunca por leitura).
+    pub fn reclassify(
+        &mut self,
+        state: WindowTrackingState,
+        at: SystemTime,
+    ) -> WindowResult<Option<StateTransition>> {
+        use WindowTrackingState::*;
+        if state == self.state {
+            return Ok(None);
+        }
+        match state {
+            Tracking | Minimized | Hidden | Unavailable => {}
+            _ => {
+                return Err(WindowError::invalid_argument(format!(
+                    "Estado {state:?} fora do classificador operacional (só TRACKING, MINIMIZED, HIDDEN e UNAVAILABLE podem vir de releitura)."
+                )));
+            }
+        }
+        Ok(Some(self.push_transition(state, "Estado operacional reclassificado pela releitura nativa.", at)?))
+    }
+
     /// Marca falha interna do gerenciador.
     pub fn mark_error(&mut self, reason: &str, at: SystemTime) -> WindowResult<StateTransition> {
         self.push_transition(WindowTrackingState::Error, reason, at)
@@ -321,11 +408,63 @@ pub struct Win32EventHook {
     thread_id: std::sync::Arc<std::sync::atomic::AtomicU32>,
     active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Estado de encerramento ("idle" | "active" | "stopping" | "failed"),
+    /// ver `shutdown_state` (item 10, Fase 07.2).
+    shutdown: std::sync::atomic::AtomicU8,
+    /// Falha de `UnhookWinEvent` registrada pela thread ao sair (item 10,
+    /// Fase 07.2): exposta por `stop()` em vez de ignorada.
+    unhook_error: std::sync::Arc<std::sync::Mutex<Option<WindowError>>>,
+}
+
+/// Estados de encerramento do hook (item 10, Fase 07.2).
+#[cfg(target_os = "windows")]
+const HOOK_SHUTDOWN_IDLE: u8 = 0;
+#[cfg(target_os = "windows")]
+const HOOK_SHUTDOWN_ACTIVE: u8 = 1;
+#[cfg(target_os = "windows")]
+const HOOK_SHUTDOWN_STOPPING: u8 = 2;
+#[cfg(target_os = "windows")]
+const HOOK_SHUTDOWN_FAILED: u8 = 3;
+
+#[cfg(target_os = "windows")]
+fn shutdown_state_str(state: u8) -> &'static str {
+    match state {
+        HOOK_SHUTDOWN_ACTIVE => "active",
+        HOOK_SHUTDOWN_STOPPING => "stopping",
+        HOOK_SHUTDOWN_FAILED => "failed",
+        _ => "idle",
+    }
 }
 
 #[cfg(target_os = "windows")]
-static HOOK_SENDER: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::SyncSender<NativeWindowEvent>>> =
+static HOOK_SENDER: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<NativeWindowEvent>>>> =
     std::sync::OnceLock::new();
+
+/// Desinstala os dois hooks, devolvendo o primeiro erro (item 10, Fase
+/// 07.2): o resultado de `UnhookWinEvent` é verificado no caminho de saída
+/// da thread — nunca ignorado com `let _ =`. Um hook inválido (falha de
+/// `SetWinEventHook`) não é desinstalado.
+#[cfg(target_os = "windows")]
+fn unhook_event_hooks(
+    system: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    object: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+) -> Option<WindowError> {
+    use windows::Win32::UI::Accessibility::UnhookWinEvent;
+    let mut failure = None;
+    unsafe {
+        if !system.is_invalid() && UnhookWinEvent(system).is_err() {
+            failure = Some(WindowError::hook_failed(
+                "UnhookWinEvent (sistema) falhou ao encerrar o hook de eventos.",
+            ));
+        }
+        if !object.is_invalid() && UnhookWinEvent(object).is_err() {
+            failure = Some(WindowError::hook_failed(
+                "UnhookWinEvent (objeto) falhou ao encerrar o hook de eventos.",
+            ));
+        }
+    }
+    failure
+}
 
 #[cfg(target_os = "windows")]
 unsafe extern "system" fn win_event_proc(
@@ -359,7 +498,11 @@ unsafe extern "system" fn win_event_proc(
         EVENT_OBJECT_UNCLOAKED => HookEvent::Shown,
         _ => return,
     };
-    if let Some(sender) = HOOK_SENDER.get().and_then(|m| m.lock().ok()) {
+    if let Some(sender) = HOOK_SENDER
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.as_ref().cloned())
+    {
         // Fila limitada (item 8): `try_send` nunca bloqueia o callback.
         // Saturação é contada — o manager executa reconciliação segura
         // quando há descarte, em vez de perder eventos silenciosamente.
@@ -385,6 +528,8 @@ impl Win32EventHook {
             thread_id: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
             active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            shutdown: std::sync::atomic::AtomicU8::new(HOOK_SHUTDOWN_IDLE),
+            unhook_error: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 }
@@ -394,7 +539,7 @@ impl NativeHook for Win32EventHook {
     fn start(&mut self, sender: SyncSender<NativeWindowEvent>) -> WindowResult<()> {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::System::Threading::GetCurrentThreadId;
-        use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
+        use windows::Win32::UI::Accessibility::SetWinEventHook;
         use windows::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, PeekMessageW, TranslateMessage, EVENT_OBJECT_DESTROY,
             EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, MSG,
@@ -403,20 +548,47 @@ impl NativeHook for Win32EventHook {
         if self.is_active() {
             return Ok(());
         }
+        // Inicialização anterior malsucedida pode ter retido o handle da
+        // thread (item 10, Fase 07.2): tenta recolhê-la antes de iniciar
+        // outra — o handle nunca é abandonado; se a thread ainda não
+        // encerrou, a inicialização é recusada em vez de duplicar o hook.
+        if let Some(handle) = self.thread.take() {
+            match join_thread_with_timeout(handle, HOOK_START_CLEANUP_TIMEOUT) {
+                JoinOutcome::Joined(_) => {
+                    self.thread_id.store(0, std::sync::atomic::Ordering::SeqCst);
+                }
+                JoinOutcome::TimedOut(handle) => {
+                    self.thread = Some(handle);
+                    return Err(WindowError::hook_failed(
+                        "o hook anterior ainda está encerrando; aguarde antes de reiniciar.",
+                    ));
+                }
+            }
+        }
         // Substitui o remetente em reinícios (o `OnceLock` anterior
         // ignorava o novo remetente e mantinha o antigo, já descartado).
-        let mutex = HOOK_SENDER.get_or_init(|| std::sync::Mutex::new(sender.clone()));
+        let mutex = HOOK_SENDER.get_or_init(|| std::sync::Mutex::new(None));
         if let Ok(mut guard) = mutex.lock() {
-            *guard = sender;
+            *guard = Some(sender);
         }
         let thread_id = self.thread_id.clone();
         let active = self.active.clone();
         let cancelled = self.cancelled.clone();
+        let unhook_error = self.unhook_error.clone();
         cancelled.store(false, std::sync::atomic::Ordering::SeqCst);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<WindowResult<()>>();
         let handle = std::thread::Builder::new()
             .name("nexa-win-events".to_string())
             .spawn(move || {
+                // Registra eventual falha de `UnhookWinEvent` no slot
+                // compartilhado (item 10, Fase 07.2): `stop()` a expõe.
+                let record_unhook_failure = |err: Option<WindowError>| {
+                    if let Some(err) = err {
+                        if let Ok(mut slot) = unhook_error.lock() {
+                            *slot = Some(err);
+                        }
+                    }
+                };
                 // Faixas restritas aos eventos relevantes (item 8): sistema
                 // (foreground + minimize) e objeto (destroy/show/hide/
                 // location/name/cloaked) — nada de EVENT_MIN..EVENT_MAX.
@@ -449,9 +621,9 @@ impl NativeHook for Win32EventHook {
                     )
                 };
                 if hook_object.is_invalid() {
-                    unsafe {
-                        let _ = UnhookWinEvent(hook_system);
-                    }
+                    // Inicialização parcial: desinstala o hook de sistema
+                    // já criado (com o resultado verificado, item 10).
+                    record_unhook_failure(unhook_event_hooks(hook_system, hook_object));
                     let _ = ready_tx.send(Err(WindowError::hook_failed(
                         "SetWinEventHook (objeto) não retornou um hook válido.",
                     )));
@@ -459,10 +631,7 @@ impl NativeHook for Win32EventHook {
                 }
                 thread_id.store(unsafe { GetCurrentThreadId() }, std::sync::atomic::Ordering::SeqCst);
                 if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-                    unsafe {
-                        let _ = UnhookWinEvent(hook_system);
-                        let _ = UnhookWinEvent(hook_object);
-                    }
+                    record_unhook_failure(unhook_event_hooks(hook_system, hook_object));
                     return;
                 }
                 // Prepara a fila de mensagens da thread *antes* de informar
@@ -498,31 +667,57 @@ impl NativeHook for Win32EventHook {
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
                 }
-                unsafe {
-                    let _ = UnhookWinEvent(hook_system);
-                    let _ = UnhookWinEvent(hook_object);
-                }
+                record_unhook_failure(unhook_event_hooks(hook_system, hook_object));
                 active.store(false, std::sync::atomic::Ordering::SeqCst);
             })
             .map_err(|e| WindowError::hook_failed(format!("não foi possível iniciar a thread de eventos: {e}")))?;
         self.thread = Some(handle);
         // Inicialização com timeout (item 8): sem ele, `recv()` bloqueia
         // para sempre se a thread travar antes de sinalizar.
-        match ready_rx.recv_timeout(HOOK_START_TIMEOUT) {
-            Ok(result) => result?,
+        let started = match ready_rx.recv_timeout(HOOK_START_TIMEOUT) {
+            Ok(result) => result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 // `cancelled` foi movido para a thread: sinaliza pelo campo.
                 self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
-                return Err(WindowError::hook_failed(
+                Err(WindowError::hook_failed(
                     "tempo esgotado ao inicializar o hook de eventos (5 s).",
-                ));
+                ))
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(WindowError::hook_failed(
+                Err(WindowError::hook_failed(
                     "thread de eventos encerrada antes de iniciar.",
-                ));
+                ))
             }
+        };
+        if let Err(err) = started {
+            // Inicialização malsucedida (item 10, Fase 07.2): limpa os
+            // recursos parcialmente criados — remetente global, id da
+            // thread e, quando a thread já encerrou, o handle (join com
+            // limite). Uma thread ainda em execução tem o handle retido
+            // para nova tentativa em `stop()` posterior; nunca é abandonada.
+            if let Some(mutex) = HOOK_SENDER.get() {
+                if let Ok(mut guard) = mutex.lock() {
+                    *guard = None;
+                }
+            }
+            self.active.store(false, std::sync::atomic::Ordering::SeqCst);
+            match self.thread.take() {
+                Some(handle) => match join_thread_with_timeout(handle, HOOK_START_CLEANUP_TIMEOUT) {
+                    JoinOutcome::Joined(_) => {
+                        self.thread_id.store(0, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    JoinOutcome::TimedOut(handle) => {
+                        self.thread = Some(handle);
+                        self.shutdown.store(HOOK_SHUTDOWN_STOPPING, std::sync::atomic::Ordering::SeqCst);
+                    }
+                },
+                None => {
+                    self.thread_id.store(0, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            return Err(err);
         }
+        self.shutdown.store(HOOK_SHUTDOWN_ACTIVE, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 
@@ -532,29 +727,75 @@ impl NativeHook for Win32EventHook {
         self.active.store(false, std::sync::atomic::Ordering::SeqCst);
         self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
         let id = self.thread_id.load(std::sync::atomic::Ordering::SeqCst);
+        // Falha de `PostThreadMessageW` gera diagnóstico específico (item
+        // 10, Fase 07.2): o pedido de encerramento pode não ter chegado à
+        // thread — o loop também observa o sinal de cancelamento, e o
+        // join abaixo confirma se o encerramento foi efetivo. O erro só é
+        // devolvido após o join, para não perder a confirmação.
+        let mut post_error: Option<WindowError> = None;
         if id != 0 {
-            // O resultado é verificado (item 8): uma falha aqui significa
-            // que a thread pode não receber o pedido de encerramento — o
-            // loop também observa o sinal de cancelamento e o `join`
-            // abaixo confirma o encerramento.
             if unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_err() {
-                // Não retorna erro ainda: o join decide se o encerramento
-                // foi efetivo.
+                post_error = Some(WindowError::hook_failed(
+                    "PostThreadMessageW (WM_QUIT) falhou: a thread de eventos pode não ter recebido o pedido de encerramento; o encerramento depende do sinal de cancelamento.",
+                ));
             }
         }
         match self.thread.take() {
-            Some(handle) => match handle.join() {
-                Ok(()) => Ok(()),
-                Err(_) => Err(WindowError::hook_failed(
-                    "a thread de eventos do hook encerrou com pânico.",
-                )),
+            Some(handle) => match join_thread_with_timeout(handle, HOOK_STOP_TIMEOUT) {
+                JoinOutcome::Joined(Ok(())) => {
+                    self.thread_id.store(0, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(err) = post_error {
+                        self.shutdown.store(HOOK_SHUTDOWN_FAILED, std::sync::atomic::Ordering::SeqCst);
+                        return Err(err);
+                    }
+                    // Falha de `UnhookWinEvent` registrada pela thread ao
+                    // sair (item 10, Fase 07.2): exposta aqui, em vez de
+                    // presumir o encerramento como sucesso.
+                    if let Ok(mut slot) = self.unhook_error.lock() {
+                        if let Some(err) = slot.take() {
+                            self.shutdown.store(HOOK_SHUTDOWN_FAILED, std::sync::atomic::Ordering::SeqCst);
+                            return Err(err);
+                        }
+                    }
+                    self.shutdown.store(HOOK_SHUTDOWN_IDLE, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                }
+                JoinOutcome::Joined(Err(_)) => {
+                    self.thread_id.store(0, std::sync::atomic::Ordering::SeqCst);
+                    self.shutdown.store(HOOK_SHUTDOWN_FAILED, std::sync::atomic::Ordering::SeqCst);
+                    Err(WindowError::hook_failed(
+                        "a thread de eventos do hook encerrou com pânico.",
+                    ))
+                }
+                JoinOutcome::TimedOut(handle) => {
+                    // Encerramento solicitado, NÃO confirmado (item 10,
+                    // Fase 07.2): o handle é guardado para nova tentativa
+                    // em `stop()` posterior — a thread nunca é abandonada.
+                    self.thread = Some(handle);
+                    self.shutdown.store(HOOK_SHUTDOWN_STOPPING, std::sync::atomic::Ordering::SeqCst);
+                    Err(WindowError::hook_failed(format!(
+                        "tempo esgotado ao encerrar o hook de eventos ({} s); o encerramento não foi confirmado — o handle foi retido para nova tentativa.",
+                        HOOK_STOP_TIMEOUT.as_secs()
+                    )))
+                }
             },
-            None => Ok(()),
+            None => {
+                if let Some(err) = post_error {
+                    self.shutdown.store(HOOK_SHUTDOWN_FAILED, std::sync::atomic::Ordering::SeqCst);
+                    return Err(err);
+                }
+                self.shutdown.store(HOOK_SHUTDOWN_IDLE, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
         }
     }
 
     fn is_active(&self) -> bool {
         self.active.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn shutdown_state(&self) -> &'static str {
+        shutdown_state_str(self.shutdown.load(std::sync::atomic::Ordering::SeqCst))
     }
 }
 
@@ -671,5 +912,78 @@ mod tests {
         let mut hook = NoopHook;
         assert!(hook.stop().is_ok());
         assert!(!hook.is_active());
+    }
+
+    #[test]
+    fn noop_hook_shutdown_state_is_idle() {
+        // Fase 07.2 (item 10): hook sem thread própria relata "idle".
+        let hook = NoopHook;
+        assert_eq!(hook.shutdown_state(), "idle");
+    }
+
+    #[test]
+    fn reclassify_only_transitions_when_different() {
+        // Fase 07.2 (item 11): sem mudança de estado, nenhuma transição
+        // (e nenhum evento redundante); LOST/ERROR fora do classificador.
+        let mut t = WindowTracker::new();
+        t.select(ident(), SystemTime::now()).expect("select");
+        t.confirm_validated(SystemTime::now()).expect("validate");
+        let history = t.history().len();
+        assert!(t
+            .reclassify(WindowTrackingState::Tracking, SystemTime::now())
+            .expect("reclassificar")
+            .is_none());
+        assert_eq!(t.history().len(), history);
+        let tr = t
+            .reclassify(WindowTrackingState::Minimized, SystemTime::now())
+            .expect("reclassificar")
+            .expect("transição");
+        assert_eq!(tr.to, WindowTrackingState::Minimized);
+        assert_eq!(t.state(), WindowTrackingState::Minimized);
+        assert!(t.reclassify(WindowTrackingState::Lost, SystemTime::now()).is_err());
+        assert!(t.reclassify(WindowTrackingState::Error, SystemTime::now()).is_err());
+        assert!(t.reclassify(WindowTrackingState::Unselected, SystemTime::now()).is_err());
+    }
+
+    #[test]
+    fn join_with_timeout_returns_fast_thread_result() {
+        // Fase 07.2 (item 10): thread rápida encerra dentro do limite.
+        let handle = std::thread::spawn(|| {});
+        assert!(matches!(
+            join_thread_with_timeout(handle, std::time::Duration::from_secs(1)),
+            JoinOutcome::Joined(Ok(()))
+        ));
+    }
+
+    #[test]
+    fn join_with_timeout_reports_panic() {
+        // Fase 07.2 (item 10): pânico da thread é devolvido, não perdido.
+        let handle = std::thread::spawn(|| panic!("pânico de teste"));
+        assert!(matches!(
+            join_thread_with_timeout(handle, std::time::Duration::from_secs(1)),
+            JoinOutcome::Joined(Err(_))
+        ));
+    }
+
+    #[test]
+    fn join_with_timeout_keeps_slow_thread_handle_for_retry() {
+        // Fase 07.2 (item 10): em timeout, o handle é DEVOLVIDO para nova
+        // tentativa — a thread nunca é abandonada.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let started = std::time::Instant::now();
+        let outcome = join_thread_with_timeout(handle, std::time::Duration::from_millis(100));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "o join com limite não esperou além do timeout");
+        let handle = match outcome {
+            JoinOutcome::TimedOut(handle) => handle,
+            JoinOutcome::Joined(_) => panic!("esperava timeout com a thread lenta"),
+        };
+        tx.send(()).expect("sinalizar encerramento");
+        assert!(matches!(
+            join_thread_with_timeout(handle, std::time::Duration::from_secs(2)),
+            JoinOutcome::Joined(Ok(()))
+        ));
     }
 }
