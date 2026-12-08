@@ -23,7 +23,9 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
+import { useEffect } from "react";
 import { useAppStore } from "@/stores/app-store";
+import { useVisionStore } from "@/stores/useVisionStore";
 import { profileLabels } from "@/core/performance";
 import { Panel, PageHeading, Status, DemoBadge } from "./shared";
 import { Arena } from "./arena";
@@ -37,7 +39,16 @@ const metrics = [
 ];
 export function Dashboard() {
   const { config, agents, emergencyStop, logs, emergency } = useAppStore();
+  const visionStatus = useVisionStore((s) => s.status);
+  const visionLatestFrame = useVisionStore((s) => s.latestFrame);
+  const refreshVision = useVisionStore((s) => s.refresh);
+  const bindVisionEvents = useVisionStore((s) => s.bindEvents);
   const [demoChart, setDemoChart] = useState(false);
+
+  useEffect(() => {
+    void refreshVision();
+    return bindVisionEvents();
+  }, [refreshVision, bindVisionEvents]);
   const [boxes, setBoxes] = useState(true);
   const [fullscreen, setFullscreen] = useState(false);
   return (
@@ -61,7 +72,15 @@ export function Dashboard() {
               <Icon />
             </div>
             <div className="metric-value">
-              {unit === "%" ? "— / —" : "—"}
+              {unit === "ms"
+                ? visionStatus?.average_latency_ms != null
+                  ? visionStatus.average_latency_ms.toFixed(1)
+                  : visionLatestFrame
+                    ? visionLatestFrame.latency_ms.toFixed(1)
+                    : "—"
+                : unit === "%"
+                  ? "— / —"
+                  : "—"}
               <span>{unit}</span>
             </div>
             <svg className="metric-trace" viewBox="0 0 75 25" aria-hidden="true">
@@ -69,7 +88,15 @@ export function Dashboard() {
             </svg>
             <div className="metric-detail">
               <span className="status-dot text-muted-foreground mt-1" />
-              {detail === "capture" ? `Meta configurada: ${config.captureFps} FPS` : detail}
+              {unit === "ms"
+                ? visionStatus?.state === "RUNNING"
+                  ? `Ativo · ${visionStatus.frames_analyzed} quadros (${visionStatus.inference_fps?.toFixed(1) ?? visionStatus.config_effective.target_fps} FPS)`
+                  : visionStatus
+                    ? `Motor pronto (${visionStatus.state})`
+                    : detail
+                : detail === "capture"
+                  ? `Meta configurada: ${config.captureFps} FPS`
+                  : detail}
             </div>
           </div>
         ))}
@@ -127,8 +154,17 @@ export function Dashboard() {
                 {
                   name: "Motor de visão",
                   icon: ScanLine,
-                  label: "Não implementado",
-                  warning: false,
+                  label:
+                    visionStatus?.state === "RUNNING"
+                      ? "Inferência ativa"
+                      : visionStatus?.state === "PAUSED"
+                        ? "Pausado"
+                        : visionStatus?.state === "SUSPENDED"
+                          ? "Suspenso"
+                          : visionStatus?.state === "ERROR"
+                            ? "Erro"
+                            : "Pronto · Ocioso",
+                  warning: visionStatus?.state === "SUSPENDED" || visionStatus?.state === "ERROR",
                 },
                 { name: "Simulador", icon: Layers, label: "Não implementado", warning: false },
               ].map(({ name, icon: Icon, label, warning }) => (

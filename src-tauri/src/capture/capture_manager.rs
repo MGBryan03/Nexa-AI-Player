@@ -1390,6 +1390,16 @@ impl CaptureManager {
     /// `None` quando não há sessão ou não há quadro novo (o frontend não
     /// redesenha à toa). Limitada a `PREVIEW_MAX_FPS` e às dimensões de
     /// prévia — nunca um fluxo contínuo de quadros completos.
+    pub fn latest_frame_for_consumer(&self) -> Option<(u64, super::frame_buffer::FrameSlot)> {
+        let inner = self.inner.lock().ok()?;
+        let active = inner.active.as_ref()?;
+        if active.session.state != CaptureState::Capturing {
+            return None;
+        }
+        let slot = active.buffer.latest()?.clone();
+        Some((active.config_generation, slot))
+    }
+
     pub fn get_preview_frame(&self) -> CaptureResult<Option<PreviewFrame>> {
         let mut inner = self.inner.lock().map_err(|_| {
             CaptureError::initialization_failed("estado do Capture Manager indisponível.")

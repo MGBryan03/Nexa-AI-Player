@@ -22,6 +22,7 @@ import { DiagnosticsCenterModal } from "@/components/DiagnosticsCenterModal";
 import { useBackendTelemetry } from "@/hooks/useBackendTelemetry";
 import { useWindowResourceSync } from "@/hooks/useWindowResourceSync";
 import { useCaptureResourceSync } from "@/hooks/useCaptureResourceSync";
+import { useVisionResourceSync } from "@/hooks/useVisionResourceSync";
 import { cn } from "@/lib/utils";
 
 export function AppShell({ children }: { children: ReactNode }) {
@@ -48,6 +49,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   // recursos durante todo o ciclo de vida do app — a sincronização do
   // perfil não depende da página de captura estar aberta.
   useCaptureResourceSync();
+  useVisionResourceSync();
   useEffect(() => {
     setEnvironment(detectEnvironment().environment === "tauri" ? "Tauri" : "Web");
     void initializeDesktop()

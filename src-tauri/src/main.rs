@@ -4,6 +4,8 @@ use crate::storage::ErrorCode;
 use backend_bridge::{BackendBridge, BackendBridgeSnapshot, BackendLogEntry, ConnectionState};
 mod capture;
 mod storage;
+mod vision;
+mod vision_commands;
 mod windows;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -54,7 +56,7 @@ fn desktop_diagnostics(window: tauri::WebviewWindow, app: tauri::AppHandle, runt
         "os":std::env::consts::OS, "osVersion":os_version(), "architecture":std::env::consts::ARCH,
         "dataDirectory":disk.data.to_string_lossy(), "process":{"pid":std::process::id(),"uptimeSeconds":runtime.started.elapsed().as_secs()}, "state":"ready",
         "rememberWindow":p.remember, "directories":directories,
-        "services":{"diagnostics":true,"storage":true,"windowManagement":true,"nativeCapture":true,"hardwareMonitoring":backend_connected,"pythonBackend":backend_connected,"vision":false,"simulation":false,"agents":false},
+        "services":{"diagnostics":true,"storage":true,"windowManagement":true,"nativeCapture":true,"hardwareMonitoring":backend_connected,"pythonBackend":backend_connected,"vision":true,"simulation":false,"agents":false},
         "checks":[{"name":"Diretórios locais","ok":directories_ok,"detail":if directories_ok {"Diretórios acessíveis no perfil do usuário."} else {"Um ou mais diretórios não estão acessíveis."}},
         {"name":"Registros JSON","ok":disk.read_all().is_ok(),"detail":"Leitura e validação dos registros próprios do aplicativo."},
         {"name":"Processo próprio","ok":true,"detail":proc_detail}]
@@ -601,7 +603,11 @@ fn main() {
             let capture_manager = Arc::new(crate::capture::CaptureManager::new(window_manager));
             capture_manager.set_app_handle(app.handle().clone());
             capture_manager.start_background_tasks();
-            app.manage(capture_manager);
+            app.manage(capture_manager.clone());
+            let vision_manager = Arc::new(crate::vision::VisionManager::new(capture_manager));
+            vision_manager.set_app_handle(app.handle().clone());
+            vision_manager.start_background_tasks();
+            app.manage(vision_manager);
             let bridge = BackendBridge::new();
             let bridge_boot = bridge.clone();
             let app_boot = app.handle().clone();
@@ -611,7 +617,20 @@ fn main() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_post, backend_refresh_hardware, backend_logs, window_list, window_select, window_deselect, window_get_selected, window_refresh, window_get_geometry, window_get_monitors, window_get_status, window_get_diagnostics, capture_get_capabilities, capture_start, capture_stop, capture_pause, capture_resume, capture_get_status, capture_get_statistics, capture_get_config, capture_update_config, capture_get_diagnostics, capture_get_preview_frame, capture_note_preview_presented, capture_report_backend_unavailable, capture_apply_resource_state, capture_set_resource_budget])
+        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_post, backend_refresh_hardware, backend_logs, window_list, window_select, window_deselect, window_get_selected, window_refresh, window_get_geometry, window_get_monitors, window_get_status, window_get_diagnostics, capture_get_capabilities, capture_start, capture_stop, capture_pause, capture_resume, capture_get_status, capture_get_statistics, capture_get_config, capture_update_config, capture_get_diagnostics, capture_get_preview_frame, capture_note_preview_presented, capture_report_backend_unavailable, capture_apply_resource_state, capture_set_resource_budget,
+            vision_commands::vision_get_status,
+            vision_commands::vision_start,
+            vision_commands::vision_stop,
+            vision_commands::vision_pause,
+            vision_commands::vision_resume,
+            vision_commands::vision_get_config,
+            vision_commands::vision_update_config,
+            vision_commands::vision_get_latest_detections,
+            vision_commands::vision_get_diagnostics,
+            vision_commands::vision_report_backend_unavailable,
+            vision_commands::vision_apply_resource_state,
+            vision_commands::vision_set_resource_budget
+        ])
         .on_window_event(|window,event| {
             if window.label() != "main" { return; }
             if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
@@ -631,7 +650,10 @@ fn main() {
                             // Fase 08 — encerra a sessão de captura (sem
                             // sessão abandonada) antes de liberar os hooks
                             // do Window Manager e encerrar o backend.
-                            if let Some(capture) = app.try_state::<Arc<crate::capture::CaptureManager>>() {
+                            if let Some(vision) = app.try_state::<Arc<crate::vision::VisionManager>>() {
+                            vision.shutdown();
+                        }
+                        if let Some(capture) = app.try_state::<Arc<crate::capture::CaptureManager>>() {
                                 capture.shutdown();
                             }
                             // Fase 07 — libera hooks nativos e tarefas do

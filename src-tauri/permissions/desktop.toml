@@ -38,5 +38,17 @@ commands.allow = [
   "capture_note_preview_presented",
   "capture_report_backend_unavailable",
   "capture_apply_resource_state",
-  "capture_set_resource_budget"
+  "capture_set_resource_budget",
+  "vision_get_status",
+  "vision_start",
+  "vision_stop",
+  "vision_pause",
+  "vision_resume",
+  "vision_get_config",
+  "vision_update_config",
+  "vision_get_latest_detections",
+  "vision_get_diagnostics",
+  "vision_report_backend_unavailable",
+  "vision_apply_resource_state",
+  "vision_set_resource_budget"
 ]
