@@ -583,7 +583,7 @@ class ResourceManagementEngine:
             return ResourceStreamSummary(
                 session_id=getattr(self._metrics_provider, "instance_id", hardware_monitor.instance_id),
                 evaluation_sequence=self._eval_count,
-                is_stale=a.thermal.is_stale,
+                is_stale=False,
                 operational_state=self._controller.state,
                 selection_mode=self._policy.selection_mode,
                 hardware_tier=self._hardware_tier,

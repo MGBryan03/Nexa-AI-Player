@@ -279,6 +279,7 @@ mod windows_impl {
                     geometry_revision: request.geometry_revision,
                     started: false,
                     alive: true,
+                    staging: None,
                 })
             }
         }
@@ -288,7 +289,7 @@ mod windows_impl {
         /// Textura de staging reutilizada enquanto formato e dimensões
         /// forem compatíveis (Fase 08.1, item 12). Quando incompatível, a
         /// antiga é descartada e uma nova é criada.
-        fn staging_texture(&mut self, desc: &D3D11_TEXTURE2D_DESC) -> CaptureResult<&ID3D11Texture2D> {
+        fn staging_texture(&mut self, desc: &D3D11_TEXTURE2D_DESC) -> CaptureResult<ID3D11Texture2D> {
             let compatible = self.staging.as_ref().is_some_and(|(cached, _)| {
                 cached.Width == desc.Width && cached.Height == desc.Height && cached.Format == desc.Format
             });
@@ -311,7 +312,7 @@ mod windows_impl {
                 })?;
                 self.staging = Some((staging_desc, staging));
             }
-            Ok(&self.staging.as_ref().expect("textura de staging criada").1)
+            Ok(self.staging.as_ref().expect("textura de staging criada").1.clone())
         }
 
         /// Copia um quadro da textura da GPU para a CPU, respeitando o
@@ -354,15 +355,15 @@ mod windows_impl {
                     MAX_CAPTURE_BYTES,
                 )?;
                 let staging = self.staging_texture(&desc)?;
-                self.context.CopyResource(staging, texture);
+                self.context.CopyResource(&staging, texture);
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
-                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     .map_err(|err| {
                         CaptureError::device_failed(format!("falha ao mapear textura: {err}"))
                     })?;
                 // `Unmap` garantido pelo guarda, mesmo em erro abaixo.
-                let _unmap = UnmapGuard { context: &self.context, texture: staging };
+                let _unmap = UnmapGuard { context: &self.context, texture: &staging };
                 // `RowPitch` REAL da textura (item 12): pode ser maior que
                 // `width × 4` por alinhamento — a validação completa (pitch
                 // real, ponteiro, alocação) ocorre ANTES de copiar linhas.

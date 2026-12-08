@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { isTauriRuntime } from "@/shared/backendBridge";
+import { useBackendStore } from "@/stores/useBackendStore";
 import { captureService, subscribeCaptureEvents } from "@/services/captureService";
 import { resourcesApi } from "@/services/resourcesApi";
 import type { VisualCaptureState } from "@/types/resources";
@@ -23,6 +24,13 @@ const MAX_EVENT_HISTORY = 200;
 function extractErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof Error && err.message) return err.message;
   if (typeof err === "string" && err.trim()) return err;
+  if (err && typeof err === "object") {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.message === "string" && rec.message.trim()) {
+      return typeof rec.code === "string" ? `[${rec.code}] ${rec.message}` : rec.message;
+    }
+    if (typeof rec.error === "string" && rec.error.trim()) return rec.error;
+  }
   return fallback;
 }
 

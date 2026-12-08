@@ -544,13 +544,6 @@ impl CaptureManager {
         let mut inner = self.inner.lock().map_err(|_| {
             CaptureError::initialization_failed("estado do Capture Manager indisponível.")
         })?;
-        if let Some(active) = inner.active.as_ref() {
-            if !active.session.is_terminal() {
-                return Err(CaptureError::already_active(&active.session.session_id));
-            }
-        }
-        let generation = self.session_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let effective = effective_config(&requested, inner.resource_state);
         // Fase 08.1 (item 6/11): o orçamento não permite iniciar novas
         // capturas sob pressão crítica, com o motor de recursos em erro
         // ou com o backend desconectado — política conservadora.
@@ -569,6 +562,13 @@ impl CaptureManager {
                 "backend indisponível: novas capturas são bloqueadas até a reconexão.",
             ));
         }
+        if let Some(active) = inner.active.as_ref() {
+            if !active.session.is_terminal() {
+                return Err(CaptureError::already_active(&active.session.session_id));
+            }
+        }
+        let generation = self.session_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let effective = effective_config(&requested, inner.resource_state);
         // Fase 08.1 (item 12): o custo da captura nativa é validado ANTES
         // de criar a sessão (especialmente janelas de alta resolução).
         if estimate_session_bytes(source.width, source.height, &effective).is_none() {
@@ -837,7 +837,7 @@ impl CaptureManager {
         match inner.active.as_mut() {
             Some(active) => {
                 let (usage, capacity) = active.buffer.usage();
-                let allocated = self.allocated_bytes(active);
+                let allocated = self.allocated_bytes(&active);
                 active.stats.set_buffer(usage, capacity, allocated);
                 active.stats.set_dropped(active.buffer.dropped_frames());
                 active.stats.snapshot(Instant::now())
@@ -880,7 +880,7 @@ impl CaptureManager {
             active.buffer.set_max_bytes(
                 effective.max_buffers as u64 * frame_buffer_bytes(effective.max_width, effective.max_height),
             );
-            let allocated = self.allocated_bytes(active);
+            let allocated = self.allocated_bytes(&active);
             active.stats.set_buffer(active.buffer.usage().0, active.buffer.usage().1, allocated);
         }
         let revision = self.bump_revision();
@@ -968,25 +968,29 @@ impl CaptureManager {
         })?;
         inner.resource_state = state;
         let mut events = Vec::new();
-        if let Some(active) = inner.active.as_mut() {
-            if state.suspends_capture() {
-                active.session.add_suspension(SuspensionReason::CriticalPressure);
-                if matches!(
-                    active.session.state,
-                    CaptureState::Capturing | CaptureState::Reconfiguring
-                ) {
-                    let reason = if state == ResourcePressure::Error {
-                        "motor de recursos em erro (política conservadora)."
-                    } else {
-                        "pressão crítica de recursos."
-                    };
-                    self.apply_active_transition(&mut inner, CaptureState::Suspended, reason, &mut events);
+        if inner.active.is_some() {
+            let mut transition_reason: Option<&'static str> = None;
+            if let Some(active) = inner.active.as_mut() {
+                if state.suspends_capture() {
+                    active.session.add_suspension(SuspensionReason::CriticalPressure);
+                    if matches!(
+                        active.session.state,
+                        CaptureState::Capturing | CaptureState::Reconfiguring
+                    ) {
+                        transition_reason = Some(if state == ResourcePressure::Error {
+                            "motor de recursos em erro (política conservadora)."
+                        } else {
+                            "pressão crítica de recursos."
+                        });
+                    }
+                }
+                if state == ResourcePressure::Recovering {
+                    active.session.clear_suspension(SuspensionReason::CriticalPressure);
                 }
             }
-            if state == ResourcePressure::Recovering {
-                active.session.clear_suspension(SuspensionReason::CriticalPressure);
+            if let Some(reason) = transition_reason {
+                self.apply_active_transition(&mut inner, CaptureState::Suspended, reason, &mut events);
             }
-            // Recalcula a configuração efetiva com a nova pressão.
             let requested = inner.config_requested.clone();
             let effective = effective_config(&requested, state);
             if let Some(active) = inner.active.as_mut() {
@@ -1195,7 +1199,7 @@ impl CaptureManager {
             if due {
                 active.last_stats_emit = Some(now);
                 let (usage, capacity) = active.buffer.usage();
-                let allocated = self.allocated_bytes(active);
+                let allocated = self.allocated_bytes(&active);
                 active.stats.set_buffer(usage, capacity, allocated);
                 active.stats.set_dropped(active.buffer.dropped_frames());
                 let statistics = active.stats.snapshot(now);
@@ -1310,10 +1314,15 @@ impl CaptureManager {
                 active.expected_height = height;
                 active.config_generation += 1;
                 active.stats.record_reconfiguration();
+                let next_state = if previous_state == CaptureState::Suspended && active.session.can_resume() {
+                    CaptureState::Capturing
+                } else {
+                    previous_state
+                };
                 self.apply_transition(
                     inner,
                     &mut active.session,
-                    previous_state,
+                    next_state,
                     "frame pool reconfigurado.",
                     events,
                 );
@@ -1522,7 +1531,7 @@ impl CaptureManager {
         active.stats.record_processed(Instant::now(), Some(processing_latency_ms));
         active.stats.set_dropped(active.buffer.dropped_frames());
         let (usage, capacity) = active.buffer.usage();
-        let allocated = self.allocated_bytes(active);
+        let allocated = self.allocated_bytes(&active);
         active.stats.set_buffer(usage, capacity, allocated);
         PollOutcome::Continue
     }

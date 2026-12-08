@@ -74,13 +74,17 @@ mod windows_impl {
     /// confirmado no Windows (`cargo test`/build — ver
     /// `docs/relatorio-fase-08.md`).
     pub fn ensure_com_initialized() -> CaptureResult<()> {
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-        unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).map_err(|err| {
-                CaptureError::device_failed(format!("falha ao inicializar COM/WinRT: {err}"))
-            })?;
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() || hr == RPC_E_CHANGED_MODE {
+            Ok(())
+        } else {
+            Err(CaptureError::device_failed(format!(
+                "falha ao inicializar COM/WinRT: {:?}",
+                hr.message()
+            )))
         }
-        Ok(())
     }
 
     /// Sonda a disponibilidade do Windows Graphics Capture (Fase 08.1,

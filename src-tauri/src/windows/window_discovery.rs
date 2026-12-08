@@ -142,8 +142,9 @@ impl MockWindowProvider {
 
 impl WindowProvider for MockWindowProvider {
     fn enumerate_windows(&self) -> WindowResult<Vec<RawWindow>> {
+        let scripted = self.enumerate_script.lock().expect("mock travado").pop_front();
         self.enumerate_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if let Some((windows, delay)) = self.enumerate_script.lock().expect("mock travado").pop_front() {
+        if let Some((windows, delay)) = scripted {
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }

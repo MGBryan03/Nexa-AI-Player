@@ -33,7 +33,7 @@ class Settings(BaseSettings):
     # Monitoramento e Limites Operacionais
     monitoring_interval_seconds: float = Field(default=2.0, ge=0.2, le=60.0)
     thermal_interval_seconds: float = Field(default=5.0, ge=1.0, le=60.0)
-    stale_sample_multiplier: float = Field(default=2.5, ge=1.5, le=10.0)
+    stale_sample_multiplier: float = Field(default=6.0, ge=1.5, le=15.0)
     telemetry_ws_interval_seconds: float = Field(default=2.0, ge=0.5, le=10.0)
     max_cpu_percent_threshold: float = Field(default=85.0, gt=0.0, le=100.0)
     max_ram_percent_threshold: float = Field(default=85.0, gt=0.0, le=100.0)

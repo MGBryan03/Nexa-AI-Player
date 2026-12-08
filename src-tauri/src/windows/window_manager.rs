@@ -1764,7 +1764,7 @@ mod tests {
         // dados recentes são preservados e a revisão aumenta uma só vez.
         let provider = Arc::new(MockWindowProvider::new(vec![]));
         provider.set_enumerate_script(vec![
-            (vec![RawWindow::test_window(100, 111, "Antiga")], Duration::from_millis(800)),
+            (vec![RawWindow::test_window(100, 111, "Antiga")], Duration::from_millis(2500)),
             (vec![RawWindow::test_window(200, 222, "Nova")], Duration::from_millis(0)),
         ]);
         let monitor_provider = MockMonitorProvider::dual_different_dpi();

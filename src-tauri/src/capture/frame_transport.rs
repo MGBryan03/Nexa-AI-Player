@@ -148,6 +148,7 @@ impl Default for FrameTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::capture_types::PixelFormat;
     use crate::capture::capture_types::FrameAvailability;
 
     fn metadata(sequence: u64, width: u32, height: u32, row_pitch: u32) -> CaptureFrameMetadata {

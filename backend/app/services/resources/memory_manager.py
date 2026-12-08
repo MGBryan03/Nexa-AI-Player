@@ -45,7 +45,8 @@ class MemoryManager:
         additional_budget = round(max(0.0, os_available_mb - reserve_mb), 2)
         remaining_budget = round(max(0.0, additional_budget - allocated_internal_mb), 2)
 
-        if os_available_mb < (reserve_mb * 0.65) or usage_percent >= 92.0:
+        effective_critical_mb = min(reserve_mb * 0.65, 512.0) if total_mb <= 8192.0 else (reserve_mb * 0.65)
+        if os_available_mb < effective_critical_mb or usage_percent >= 92.0:
             pressure = "critical"
             can_heavy = False
             reason = f"RAM crítica: disponível ({os_available_mb:.0f} MB) abaixo da reserva ({reserve_mb:.0f} MB)."

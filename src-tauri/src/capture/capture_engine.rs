@@ -146,12 +146,12 @@ impl Default for MockCaptureConfig {
 /// formato, `row_pitch`, sequência e descarte — sem depender de aplicativos
 /// de terceiros nem do Windows.
 pub struct MockCaptureProvider {
-    config: std::sync::Mutex<MockCaptureConfig>,
+    config: std::sync::Arc<std::sync::Mutex<MockCaptureConfig>>,
 }
 
 impl MockCaptureProvider {
     pub fn new(config: MockCaptureConfig) -> Self {
-        Self { config: std::sync::Mutex::new(config) }
+        Self { config: std::sync::Arc::new(std::sync::Mutex::new(config)) }
     }
 
     pub fn set_config(&self, config: MockCaptureConfig) {
@@ -186,15 +186,14 @@ impl CaptureProvider for MockCaptureProvider {
     }
 
     fn create_session(&self, request: &CaptureSessionRequest) -> CaptureResult<Box<dyn CaptureSessionHandle>> {
-        let config = self.config.lock().map(|c| c.clone()).unwrap_or_default();
-        Ok(Box::new(MockCaptureSession::new(request.clone(), config)))
+        Ok(Box::new(MockCaptureSession::new(request.clone(), std::sync::Arc::clone(&self.config))))
     }
 }
 
 /// Sessão simulada: gera quadros sintéticos sob demanda.
 pub struct MockCaptureSession {
     request: CaptureSessionRequest,
-    config: MockCaptureConfig,
+    config: std::sync::Arc<std::sync::Mutex<MockCaptureConfig>>,
     width: u32,
     height: u32,
     /// Geração da configuração gráfica (Fase 08.1, item 9): começa na
@@ -211,8 +210,8 @@ pub struct MockCaptureSession {
 }
 
 impl MockCaptureSession {
-    fn new(request: CaptureSessionRequest, config: MockCaptureConfig) -> Self {
-        let invalid_remaining = config.invalid_frames;
+    fn new(request: CaptureSessionRequest, config: std::sync::Arc<std::sync::Mutex<MockCaptureConfig>>) -> Self {
+        let invalid_remaining = config.lock().map(|c| c.invalid_frames).unwrap_or(0);
         let (width, height) = (request.width, request.height);
         Self {
             request: request.clone(),
@@ -233,7 +232,8 @@ impl MockCaptureSession {
     fn build_frame(&self, sequence: u64) -> RawCaptureFrame {
         let width = self.width;
         let height = self.height;
-        let row_pitch = self.config.row_pitch.unwrap_or(width * 4);
+        let cfg = self.config.lock().map(|c| c.clone()).unwrap_or_default();
+        let row_pitch = cfg.row_pitch.unwrap_or(width * 4);
         let mut bytes = vec![0u8; row_pitch as usize * height as usize];
         for y in 0..height as usize {
             for x in 0..width as usize {
@@ -251,7 +251,7 @@ impl MockCaptureSession {
             row_pitch,
             bytes,
             captured_at: SystemTime::now(),
-            geometry_revision: if self.config.stale_generation {
+            geometry_revision: if cfg.stale_generation {
                 self.geometry_revision.saturating_sub(1)
             } else {
                 self.geometry_revision
@@ -272,7 +272,7 @@ impl CaptureSessionHandle for MockCaptureSession {
     fn stop(&mut self) -> CaptureResult<()> {
         self.started = false;
         self.alive = false;
-        if self.config.fail_stop {
+        if self.config.lock().map(|c| c.fail_stop).unwrap_or(false) {
             return Err(CaptureError::device_failed("falha simulada no encerramento gráfico."));
         }
         Ok(())
@@ -282,7 +282,8 @@ impl CaptureSessionHandle for MockCaptureSession {
         if !self.started || !self.alive {
             return Ok(None);
         }
-        if let Some(fail_after) = self.config.fail_after {
+        let cfg = self.config.lock().map(|c| c.clone()).unwrap_or_default();
+        if let Some(fail_after) = cfg.fail_after {
             if self.valid_produced >= fail_after {
                 self.alive = false;
                 return Err(CaptureError::device_failed(
@@ -290,7 +291,7 @@ impl CaptureSessionHandle for MockCaptureSession {
                 ));
             }
         }
-        if self.config.frames_per_poll == 0 {
+        if cfg.frames_per_poll == 0 {
             return Ok(None);
         }
         if self.invalid_remaining > 0 {
@@ -315,14 +316,14 @@ impl CaptureSessionHandle for MockCaptureSession {
         if !self.alive {
             return Err(CaptureError::device_failed("sessão simulada encerrada."));
         }
-        if self.config.fail_reconfigure {
+        if self.config.lock().map(|c| c.fail_reconfigure).unwrap_or(false) {
             return Err(CaptureError::device_failed("falha simulada na reconfiguração do frame pool."));
         }
         self.width = width;
         self.height = height;
         // O `row_pitch` configurado é descartado na reconfiguração: o
         // provedor volta a `width × 4` até nova configuração explícita.
-        self.config.row_pitch = None;
+        if let Ok(mut c) = self.config.lock() { c.row_pitch = None; }
         // Fase 08.1 (item 9): a reconfiguração bem-sucedida cria uma
         // NOVA geração de configuração — os quadros passam a carregá-la.
         self.geometry_revision += 1;

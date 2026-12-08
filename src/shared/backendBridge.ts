@@ -543,22 +543,69 @@ export const HardwareMetricsSnapshotSchema = z.object({
 
 export type HardwareMetricsSnapshot = z.infer<typeof HardwareMetricsSnapshotSchema>;
 
-export const TelemetryPacketSchema = z.object({
-  type: z.literal("telemetry"),
-  timestamp: z.string(),
-  health: z
-    .object({
-      status: z.string(),
-      version: z.string(),
-      uptime_seconds: z.number(),
-      monitoring_enabled: z.boolean(),
-      stale: z.boolean(),
-    })
-    .passthrough(),
-  metrics: HardwareMetricsSnapshotSchema.nullable(),
-  hardware: HardwareMetricsResponseSchema.nullable().optional(),
-  resources: ResourceStreamSummarySchema.nullable().optional(),
-});
+function normalizeTelemetryEnvelope(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object") return raw;
+  const pkt = { ...(raw as Record<string, unknown>) };
+  const rawMetrics = pkt.metrics;
+  const isMetricsStale =
+    rawMetrics && typeof rawMetrics === "object" && "cache" in rawMetrics
+      ? Boolean((rawMetrics as { cache?: { is_stale?: boolean } }).cache?.is_stale)
+      : rawMetrics && typeof rawMetrics === "object" && "stale" in rawMetrics
+        ? Boolean((rawMetrics as { stale?: boolean }).stale)
+        : false;
+
+  if (!pkt.health || typeof pkt.health !== "object") {
+    pkt.health = {
+      status: "ok",
+      version: typeof pkt.protocol_version === "string" ? pkt.protocol_version : "0.8.1",
+      uptime_seconds: 0,
+      monitoring_enabled: true,
+      stale: isMetricsStale,
+    };
+  }
+
+  if (rawMetrics && typeof rawMetrics === "object" && !("cpu_percent" in rawMetrics)) {
+    const m = rawMetrics as Record<string, any>;
+    pkt.metrics = {
+      cpu_percent: Number(m.cpu?.usage_percent ?? 0),
+      cpu_per_core: Array.isArray(m.cpu?.per_core_percent) ? m.cpu.per_core_percent : [],
+      ram_percent: Number(m.ram?.usage_percent ?? 0),
+      ram_used_mb: Number(m.ram?.used_mb ?? 0),
+      ram_total_mb: Number(m.ram?.total_mb ?? 0),
+      disk_percent: Number(m.disk?.usage_percent ?? 0),
+      disk_used_gb: Number(m.disk?.used_gb ?? 0),
+      disk_total_gb: Number(m.disk?.total_gb ?? 0),
+      gpu:
+        m.gpu && typeof m.gpu === "object"
+          ? { status: String(m.gpu.status ?? m.gpu.state ?? "unknown"), ...m.gpu }
+          : { status: "unavailable" },
+      timestamp: typeof pkt.timestamp === "string" ? pkt.timestamp : new Date().toISOString(),
+      stale: isMetricsStale,
+    };
+  }
+
+  return pkt;
+}
+
+export const TelemetryPacketSchema = z.preprocess(
+  normalizeTelemetryEnvelope,
+  z.object({
+    type: z.literal("telemetry"),
+    timestamp: z.string(),
+    health: z
+      .object({
+        status: z.string(),
+        version: z.string(),
+        uptime_seconds: z.number(),
+        monitoring_enabled: z.boolean(),
+        stale: z.boolean(),
+      })
+      .passthrough(),
+    metrics: HardwareMetricsSnapshotSchema.nullable(),
+    hardware: HardwareMetricsResponseSchema.nullable().optional(),
+    resources: ResourceStreamSummarySchema.nullable().optional(),
+  }),
+);
 
 export type TelemetryPacket = z.infer<typeof TelemetryPacketSchema>;
 

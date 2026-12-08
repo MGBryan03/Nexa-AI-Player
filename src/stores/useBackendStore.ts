@@ -43,7 +43,7 @@ export interface TelemetrySamplePoint {
 }
 
 const MAX_HISTORY_POINTS = 30;
-const STALE_AFTER_MS = 7000;
+const STALE_AFTER_MS = 15000;
 
 interface BackendTelemetryStoreState {
   snapshot: BackendBridgeSnapshot;
@@ -115,6 +115,7 @@ export function bumpHardwareSessionGeneration(clearStatic = false): number {
     resourceSessionId: null,
     lastResourceTelemetryAt: null,
     resourcesLoading: false,
+          lastResourceTelemetryAt: Date.now(),
     hardwareLoading: false,
     hardwareRefreshing: false,
     hardwareInfo: clearStatic ? null : state.hardwareInfo,
@@ -150,6 +151,7 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
   resourcesWorkloads: null,
   resourcesPolicies: null,
   resourcesLoading: false,
+          lastResourceTelemetryAt: Date.now(),
   resourcesError: null,
 
   appendTelemetryPacket: (packet) => {
@@ -271,12 +273,14 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
           resourcesWorkloads: workloads,
           resourcesPolicies: policies,
           resourcesLoading: false,
+          lastResourceTelemetryAt: Date.now(),
         };
       });
     } catch (err) {
       if (capturedGen !== hardwareSessionGen) return;
       set({
         resourcesLoading: false,
+          lastResourceTelemetryAt: Date.now(),
         resourcesError:
           err instanceof Error && err.message
             ? err.message
@@ -286,12 +290,21 @@ export const useBackendStore = create<BackendTelemetryStoreState>((set, get) => 
   },
 
   isResourcesStale: () => {
-    const { snapshot, resourceTelemetry, lastResourceTelemetryAt, nowTick } = get();
+    const { snapshot, resourceTelemetry, resourcesStatus, lastResourceTelemetryAt, nowTick } = get();
     if (snapshot.state !== "CONNECTED") return true;
-    if (!resourceTelemetry) return true;
-    if (resourceTelemetry.is_stale) return true;
-    if (!lastResourceTelemetryAt) return true;
-    return nowTick - lastResourceTelemetryAt > STALE_AFTER_MS;
+    if (resourceTelemetry) {
+      if (resourceTelemetry.is_stale) return true;
+      if (!lastResourceTelemetryAt) return true;
+      return nowTick - lastResourceTelemetryAt > STALE_AFTER_MS;
+    }
+    if (resourcesStatus) {
+      if (resourcesStatus.thermal?.is_stale) return true;
+      if (lastResourceTelemetryAt) {
+        return nowTick - lastResourceTelemetryAt > STALE_AFTER_MS;
+      }
+      return false;
+    }
+    return true;
   },
 
   refreshHardwareStatic: async () => {
