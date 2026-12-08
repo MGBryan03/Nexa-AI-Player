@@ -42,15 +42,31 @@ function extractErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
-function defaultConfig(): CaptureConfig {
+/**
+ * Fase 08.6 (item 13) — configuração recomendada / perfil padrão do
+ * Nexa, a partir dos resultados reais de homologação no equipamento de
+ * referência (Intel Core i7-11800H, NVIDIA GTX 1650, 8 GB de RAM, 16
+ * processadores lógicos): perfil Low, 15 FPS de processamento,
+ * resolução processada até 416×416, 3 buffers — para preservar recursos
+ * para os futuros módulos de visão computacional e IA. Os demais perfis
+ * continuam disponíveis (Balanced adaptativo, High opcional, Extreme
+ * experimental); a prévia já é buscada a cada 100 ms pela página (até
+ * 10 FPS) e o modo sem telemetria usa a configuração degradada
+ * (`degradedCaptureConfig`: 10 FPS, até 2 buffers).
+ */
+export function defaultCaptureConfig(): CaptureConfig {
   return {
-    profile: "balanced",
-    target_fps: 30,
-    max_width: 640,
-    max_height: 640,
+    profile: "low",
+    target_fps: 15,
+    max_width: 416,
+    max_height: 416,
     max_buffers: 3,
     preserve_aspect_ratio: true,
   };
+}
+
+function defaultConfig(): CaptureConfig {
+  return defaultCaptureConfig();
 }
 
 export interface CaptureStoreState {
@@ -103,6 +119,11 @@ export interface CaptureStoreState {
    * admissão pendente é no-op — nunca libera a reserva de uma sessão
    * ativa. O `startCapture` em voo detecta o cancelamento e aborta sem
    * criar a sessão.
+   *
+   * Fase 08.6 (item 6) — o cancelamento também invoca o
+   * `cancel_admission` do Rust (`captureService.cancelAdmission`),
+   * para a tentativa registrada não poder ser consumida por chamada
+   * posterior nem no Rust.
    */
   cancelAdmission: () => void;
   /** Busca a prévia sob demanda e desenha fora do React (os bytes não entram no estado). */
@@ -317,6 +338,13 @@ function configsEqual(a: CaptureConfig, b: CaptureConfig): boolean {
  * `admissionId` (Fase 08.5, item 7) vincula a concessão pré-sessão à
  * tentativa de admissão que a negociou; `null` nas concessões já
  * vinculadas a uma sessão (reserva transferida).
+ *
+ * Fase 08.6 (item 7) — `backendSessionIdAtOrigin` é o identificador do
+ * backend que efetivamente originou a resposta, capturado por quem chama
+ * no momento do ENVIO da requisição (nunca relido depois): uma resposta
+ * antiga nunca é associada ao identificador obtido posteriormente de
+ * uma nova conexão. A entrada do consumidor Python não carrega
+ * `backend_session_id` — o carimbo é do frontend, no recebimento.
  */
 export interface BudgetGrant {
   ramBytes: number;
@@ -326,13 +354,17 @@ export interface BudgetGrant {
   admissionId: string | null;
 }
 
-function toBudgetGrant(entry: ConsumerModuleEntry, admissionId: string | null = null): BudgetGrant {
+function toBudgetGrant(
+  entry: ConsumerModuleEntry,
+  admissionId: string | null = null,
+  backendSessionIdAtOrigin: string | null = null,
+): BudgetGrant {
   const revision = entry.budget_revision;
   return {
     ramBytes: Math.round(entry.granted_ram_mb * BYTES_PER_MIB),
     vramBytes: Math.round(entry.granted_vram_mb * BYTES_PER_MIB),
     budgetRevision: typeof revision === "number" && revision > 0 ? revision : null,
-    backendSessionId: backendSessionId(),
+    backendSessionId: backendSessionIdAtOrigin,
     admissionId,
   };
 }
@@ -412,6 +444,11 @@ async function applyBudgetWithRetries(
  *   cancelada) nunca é aplicada.
  * Só `applied` (confirmado pelo Rust) marca a concessão como aplicada
  * e atualiza a identidade de última aplicada.
+ *
+ * Fase 08.6 (item 7) — identidade COMPLETA obrigatória: concessão sem
+ * instância concedente, sem revisão cunhada ou sem vínculo (tentativa
+ * pré-sessão ou sessão) é descartada sem IPC, antes de qualquer outra
+ * validação — contratos simplificados existem só em testes.
  */
 let lastAppliedResourceBudgetKey = "";
 async function applyBudgetGrant(
@@ -427,6 +464,21 @@ async function applyBudgetGrant(
     ...(grant.backendSessionId !== null ? { backend_session_id: grant.backendSessionId } : {}),
     ...(grant.admissionId !== null ? { admission_id: grant.admissionId } : {}),
   };
+  // Fase 08.6 (item 7) — identidade COMPLETA obrigatória no caminho de
+  // produção: sem a instância concedente (`backend_session_id`) ou sem
+  // a revisão cunhada (`budget_revision`), a concessão não é atribuível
+  // a quem a originou e é descartada sem IPC; sem o vínculo (o
+  // `admission_id` da tentativa, pré-sessão, ou `session_id` +
+  // `session_generation`, com sessão), idem. Contratos simplificados
+  // (sem revisão/instância) existem só em testes — nunca em produção.
+  if (grant.backendSessionId === null || grant.budgetRevision === null) {
+    return false;
+  }
+  if (sessionId === null) {
+    if (grant.admissionId === null) return false;
+  } else if (sessionGeneration === null) {
+    return false;
+  }
   // Concessão do backend anterior: a instância corrente é outra — a
   // concessão morreu com o backend que a cunhou.
   if (isGrantFromStaleBackend(grant, backendSessionId())) {
@@ -622,6 +674,11 @@ async function negotiateCaptureStart(
   admissionId: string,
 ): Promise<NegotiationResult> {
   const estimate = await estimateCaptureCost(requested, native);
+  // Fase 08.6 (item 7) — a instância que origina a resposta é a
+  // conectada no momento do ENVIO: capturada antes de cada await, nunca
+  // relida depois — uma resposta antiga nunca é associada ao
+  // identificador obtido posteriormente de uma nova conexão.
+  const originBackendSessionId = backendSessionId();
   let entry: ConsumerModuleEntry | null = null;
   try {
     entry = await resourcesApi.reportVisualCaptureState({
@@ -645,13 +702,14 @@ async function negotiateCaptureStart(
       admissionId,
     };
   }
-  const grant = toBudgetGrant(entry, admissionId);
+  const grant = toBudgetGrant(entry, admissionId, originBackendSessionId);
   if (grantCovers(grant, estimate)) {
     return { config: requested, grant, refusedReason: null, reserved: true, admissionId };
   }
   // Concessão insuficiente para a pedida: tenta a configuração degradada.
   const degraded = degradedCaptureConfig();
   const degradedEstimate = await estimateCaptureCost(degraded, native);
+  const degradedOriginBackendSessionId = backendSessionId();
   let degradedEntry: ConsumerModuleEntry | null = null;
   try {
     degradedEntry = await resourcesApi.reportVisualCaptureState({
@@ -676,7 +734,7 @@ async function negotiateCaptureStart(
       admissionId,
     };
   }
-  const degradedGrant = toBudgetGrant(degradedEntry, admissionId);
+  const degradedGrant = toBudgetGrant(degradedEntry, admissionId, degradedOriginBackendSessionId);
   if (grantCovers(degradedGrant, degradedEstimate)) {
     return {
       config: degraded,
@@ -734,6 +792,11 @@ function reportVisualCaptureState(
   const key = `${state}:${sessionId ?? ""}:${sessionGeneration ?? ""}:${ramMb}:${vramMb}`;
   if (key === lastReportedVisualCaptureKey) return;
   lastReportedVisualCaptureKey = key;
+  // Fase 08.6 (item 7) — a instância que origina a resposta é a
+  // conectada no momento do ENVIO: capturada aqui, antes do POST, e
+  // repassada ao `.then` — nunca relida no recebimento, para uma
+  // resposta antiga não herdar o identificador de uma nova conexão.
+  const originBackendSessionId = backendSessionId();
   void resourcesApi
     .reportVisualCaptureState({
       state,
@@ -744,7 +807,7 @@ function reportVisualCaptureState(
       session_generation: sessionGeneration,
     })
     .then((entry) => {
-      applyGrantedBudget(entry, sessionId, sessionGeneration);
+      applyGrantedBudget(entry, sessionId, sessionGeneration, originBackendSessionId);
     })
     .catch(() => {});
 }
@@ -771,6 +834,7 @@ function applyGrantedBudget(
   entry: ConsumerModuleEntry,
   sessionId: string | null,
   sessionGeneration: number | null,
+  originBackendSessionId: string | null,
 ): void {
   if (entry.state !== "ACTIVE" && entry.state !== "SUSPENDED" && entry.state !== "INITIALIZING") {
     return;
@@ -788,7 +852,7 @@ function applyGrantedBudget(
   ) {
     return;
   }
-  const grant = toBudgetGrant(entry);
+  const grant = toBudgetGrant(entry, null, originBackendSessionId);
   // INITIALIZING sem concessão observável (0/0): a negociação é a
   // autoridade da admissão — nada a aplicar por aqui. ACTIVE/SUSPENDED
   // com 0/0 é orçamento esgotado no meio da sessão: aplica o limite
@@ -1109,7 +1173,7 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
       set({ actionBusy: false, error: extractErrorMessage(err, "Erro ao iniciar captura.") });
       throw err;
     }
-    const requested = config ?? defaultConfig();
+    let requested = config ?? defaultConfig();
     const native = selectedNativeDimensions(windowId);
     // Já há sessão rastreada: sem negociação (o Rust rejeita o início
     // duplicado como antes) — negociar aqui reservaria orçamento para
@@ -1119,14 +1183,33 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
     // A reserva negociada (se houver) é liberada se o início for recusado
     // ou falhar depois da negociação.
     let reservationMade = false;
-    // Fase 08.5 (item 7) — tentativa de admissão desta chamada: criada
-    // ANTES da negociação, para a concessão ser vinculada a ela; a
-    // reserva é TRANSFERIDA para a sessão criada ou INVALIDADA se o
-    // início for cancelado/recusado/falhar.
-    const admissionId = alreadyTracked ? null : createAdmissionId();
-    if (admissionId !== null) {
-      pendingAdmission = { id: admissionId, requested };
-      set({ pendingAdmissionId: admissionId });
+    // Fase 08.6 (item 6) — tentativa de admissão desta chamada,
+    // REGISTRADA NO RUST antes da negociação
+    // (`capture_request_admission`): o Admission ID é cunhado pelo Rust
+    // e a concessão negociada é vinculada a ele; a reserva é TRANSFERIDA
+    // para a sessão criada ou INVALIDADA se o início for
+    // cancelado/recusado/falhar. Sem o comando no Rust (build anterior à
+    // v0.8.6), a admissão é local (`createAdmissionId`) e o início segue
+    // SEM `admission_id` — o `capture_start` do Rust continua sendo o
+    // portão final da admissão e a negociação segue inalterada.
+    let admissionId: string | null = null;
+    let admissionRegistered = false;
+    if (!alreadyTracked) {
+      try {
+        const info = await captureService.requestAdmission(windowId, requested, authorized);
+        admissionId = info.admission_id;
+        admissionRegistered = true;
+        // A configuração registrada no Rust é a solicitada de referência
+        // da negociação — frontend e Rust negociam sobre a mesma pedida.
+        requested = info.requested;
+        pendingAdmission = { id: admissionId, requested };
+        set({ pendingAdmissionId: admissionId });
+      } catch {
+        admissionId = createAdmissionId();
+        admissionRegistered = false;
+        pendingAdmission = { id: admissionId, requested };
+        set({ pendingAdmissionId: admissionId });
+      }
     }
     try {
       let admittedConfig = requested;
@@ -1164,8 +1247,43 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
             throw new Error(reason);
           }
         }
+        // Fase 08.6 (item 6) — re-verificação do cancelamento no
+        // intervalo entre a aplicação da concessão e a chamada de início:
+        // uma tentativa cancelada nesse intervalo nunca é consumida por
+        // chamada posterior — aborta antes do IPC de início.
+        if (cancelledAdmissionIds.has(admissionId as string)) {
+          const reason = "Admissão cancelada após a aplicação do orçamento, antes do início.";
+          set({ actionBusy: false, error: reason, pendingAdmissionId: null });
+          throw new Error(reason);
+        }
       }
-      const session = await captureService.startCapture(windowId, admittedConfig, authorized);
+      const session = await captureService.startCapture(
+        windowId,
+        admittedConfig,
+        authorized,
+        // Só envia o Admission ID quando a tentativa foi registrada no
+        // Rust: um ID local (admissão conservadora, sem o comando novo)
+        // é desconhecido pelo Rust e seria rejeitado por
+        // `start_with_admission` — sem ele, o `start` simples preserva
+        // o comportamento anterior.
+        !alreadyTracked && admissionRegistered && admissionId !== null ? admissionId : undefined,
+      );
+      // Fase 08.6 (item 6) — cancelamento DURANTE a chamada de início: a
+      // sessão criada nesse meio tempo NÃO é confirmada — é encerrada
+      // (best-effort) e o início é relatado como cancelado, para uma
+      // tentativa cancelada nunca resultar em sessão confirmada.
+      if (admissionId !== null && cancelledAdmissionIds.has(admissionId)) {
+        const reason = "Admissão cancelada durante o início da captura.";
+        try {
+          await captureService.stopCapture();
+        } catch {
+          // Sessão já encerrada ou indisponível — o cancelamento vale.
+        }
+        reportVisualCaptureState("ENDED", session.session_id, session.generation, 0, 0);
+        pendingAdmission = null;
+        set({ actionBusy: false, error: reason, pendingAdmissionId: null });
+        throw new Error(reason);
+      }
       // Sessão criada: a reserva é TRANSFERIDA para ela (a admissão
       // deixa de existir como pendente). Fase 08.5 (item 7): a
       // configuração SOLICITADA é preservada em `configRequested` — a
@@ -1206,6 +1324,14 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
       // pelo usuário já liberou a reserva; não posta ENDED de novo.
       const wasCancelled = admissionId !== null && cancelledAdmissionIds.has(admissionId);
       if (reservationMade && !wasCancelled) releaseAdmissionReservation(admissionId);
+      // Fase 08.6 (item 6) — a tentativa registrada no Rust também é
+      // invalidada (`cancel_admission`, best-effort): sem sessão criada,
+      // nenhuma chamada posterior pode consumir esta tentativa. Já
+      // consumida (sessão criada e cancelada durante o início) ou já
+      // cancelada pelo usuário, o Rust recusa — ignorado aqui.
+      if (admissionRegistered && admissionId !== null) {
+        void captureService.cancelAdmission(admissionId).catch(() => {});
+      }
       if (admissionId !== null) {
         pendingAdmission = null;
         set({ pendingAdmissionId: null });
@@ -1300,6 +1426,14 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
     const admissionId = pendingAdmission.id;
     cancelledAdmissionIds.add(admissionId);
     pendingAdmission = null;
+    // Fase 08.6 (item 6) — invalida a tentativa também no Rust
+    // (`cancel_admission`): a reserva negociada para a tentativa é
+    // invalidada e a concessão vinculada não pode mais ser transferida
+    // para nenhuma sessão. Fire-and-forget: a invalidação local acima já
+    // vale para o `startCapture` em voo, e o Rust pode recusar
+    // (tentativa já consumida pela sessão criada, ou admissão local sem
+    // o comando novo no Rust) sem que isso seja erro aqui.
+    void captureService.cancelAdmission(admissionId).catch(() => {});
     // Invalida a reserva negociada (ENDED, uma só vez por tentativa) e
     // descarta a concessão vinculada à tentativa. O `startCapture` em
     // voo detecta o cancelamento e aborta sem criar a sessão.

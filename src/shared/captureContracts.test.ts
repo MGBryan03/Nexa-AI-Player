@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  AdmissionInfoSchema,
   BudgetApplicationOutcomeSchema,
   BudgetApplicationResultSchema,
   CAPTURE_CONTRACT_VERSION,
@@ -20,7 +21,7 @@ import {
 } from "@/shared/captureContracts";
 
 const status = {
-  contract_version: "0.8.5",
+  contract_version: "0.8.6",
   state: "CAPTURING",
   session: {
     session_id: "cap-1",
@@ -71,8 +72,8 @@ const statistics = {
 };
 
 describe("captureContracts (Fase 08)", () => {
-  it("usa a versão do contrato 0.8.5", () => {
-    expect(CAPTURE_CONTRACT_VERSION).toBe("0.8.5");
+  it("usa a versão do contrato 0.8.6", () => {
+    expect(CAPTURE_CONTRACT_VERSION).toBe("0.8.6");
   });
 
   it("aceita status válido", () => {
@@ -154,7 +155,7 @@ describe("captureContracts (Fase 08)", () => {
     ).toBe(true);
     expect(
       CaptureDiagnosticsSchema.safeParse({
-        contract_version: "0.8.5",
+        contract_version: "0.8.6",
         status,
         statistics,
         event_history: [],
@@ -330,5 +331,39 @@ describe("captureContracts — Fase 08.5 (itens 6 e 7)", () => {
     // Fora de todos os formatos: rejeitado.
     expect(BudgetApplicationResultSchema.safeParse({ foo: 1 }).success).toBe(false);
     expect(BudgetApplicationResultSchema.safeParse(42).success).toBe(false);
+  });
+});
+
+describe("captureContracts — Fase 08.6 (item 6)", () => {
+  const admission = {
+    admission_id: "adm-rust-1",
+    window_id: "w-100-111-0",
+    requested: {
+      profile: "low",
+      target_fps: 15,
+      max_width: 416,
+      max_height: 416,
+      max_buffers: 3,
+      preserve_aspect_ratio: true,
+    },
+    ram_bytes: 6_000_000,
+    vram_bytes: 30_000_000,
+  };
+
+  it("aceita AdmissionInfo válida (tentativa registrada no Rust)", () => {
+    expect(AdmissionInfoSchema.safeParse(admission).success).toBe(true);
+  });
+
+  it("rejeita AdmissionInfo sem ID, sem solicitada ou com custo inválido", () => {
+    expect(AdmissionInfoSchema.safeParse({ ...admission, admission_id: "" }).success).toBe(false);
+    const { requested: _requested, ...withoutRequested } = admission;
+    expect(AdmissionInfoSchema.safeParse(withoutRequested).success).toBe(false);
+    expect(AdmissionInfoSchema.safeParse({ ...admission, ram_bytes: -1 }).success).toBe(false);
+    expect(
+      AdmissionInfoSchema.safeParse({
+        ...admission,
+        requested: { ...admission.requested, target_fps: 0 },
+      }).success,
+    ).toBe(false);
   });
 });

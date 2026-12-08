@@ -23,7 +23,7 @@ import type {
   PreviewFrameMetadata,
 } from "@/types/capture";
 
-export const CAPTURE_CONTRACT_VERSION = "0.8.5" as const;
+export const CAPTURE_CONTRACT_VERSION = "0.8.6" as const;
 
 export const CaptureContractVersionSchema = z.literal(CAPTURE_CONTRACT_VERSION);
 
@@ -257,6 +257,25 @@ export const SessionCostEstimateSchema = z.object({
 });
 
 export type SessionCostEstimate = z.infer<typeof SessionCostEstimateSchema>;
+
+/**
+ * Fase 08.6 (item 6) — tentativa de admissão registrada no Rust
+ * (`capture_request_admission` → `CaptureManager::request_admission`).
+ * O Admission ID é cunhado pelo Rust e devolvido aqui, junto com a
+ * janela vinculada, a configuração SOLICITADA registrada e o custo
+ * estimado da captura nas dimensões nativas da origem (o dado de
+ * entrada da negociação). O frontend nunca inventa o ID da tentativa
+ * no caminho de produção: usa o devolvido por este comando.
+ */
+export const AdmissionInfoSchema = z.object({
+  admission_id: z.string().min(1),
+  window_id: z.string().min(1),
+  requested: CaptureConfigSchema,
+  ram_bytes: z.number().int().nonnegative(),
+  vram_bytes: z.number().int().nonnegative(),
+});
+
+export type AdmissionInfo = z.infer<typeof AdmissionInfoSchema>;
 
 /**
  * Fase 08.4 (item 13) — confirmação de prévia apresentada. Os quatro

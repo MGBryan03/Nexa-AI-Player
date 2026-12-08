@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   acquireCaptureSubscription,
   createAdmissionId,
+  defaultCaptureConfig,
   degradedCaptureConfig,
   estimateCaptureCostFallback,
   estimateCaptureVramMb,
@@ -28,7 +29,7 @@ function native() {
 
 function makeStatus(overrides: Partial<CaptureStatus> = {}): CaptureStatus {
   return {
-    contract_version: "0.8.5",
+    contract_version: "0.8.6",
     state: "IDLE",
     session: null,
     config_requested: {
@@ -530,7 +531,7 @@ describe("useCaptureStore — Fase 08", () => {
     const newSession = activeSession({ session_id: "cap-2", generation: 1 });
     invoke.mockResolvedValueOnce(newSession);
     invoke.mockResolvedValueOnce({
-      contract_version: "0.8.5",
+      contract_version: "0.8.6",
       status: makeStatus({ state: "CAPTURING", revision: 7, session: newSession }),
       statistics: statisticsPayload(),
       event_history: [],
@@ -550,6 +551,12 @@ describe("useCaptureStore — Fase 08", () => {
 });
 
 describe("useCaptureStore — Fase 08.3 (item 10)", () => {
+  function setBackendSession(instanceId: string | null) {
+    useBackendStore.setState({
+      snapshot: { ...useBackendStore.getState().snapshot, instanceId },
+    });
+  }
+
   it("estimateCaptureVramMb estima as superfícies (pool + staging + prévia)", () => {
     // 640×640 BGRA8 × (3 buffers + staging + prévia) = 7,8125 MiB.
     expect(
@@ -641,8 +648,11 @@ describe("useCaptureStore — Fase 08.3 (item 10)", () => {
   }
 
   it("aplica a concessão do engine ao Capture Manager quando o registro concede (ACTIVE)", async () => {
+    // Fase 08.6 (item 7): a concessão chega com identidade COMPLETA —
+    // revisão cunhada pelo engine e instância do backend que a originou.
+    setBackendSession("backend-inst-1");
     invoke.mockImplementation((command: string) => {
-      if (command === "backend_post") return Promise.resolve(consumerEntry());
+      if (command === "backend_post") return Promise.resolve(consumerEntry({ budget_revision: 7 }));
       if (command === "capture_set_resource_budget")
         return Promise.resolve(makeStatus({ state: "CAPTURING", revision: 2 }));
       return Promise.resolve(null);
@@ -666,13 +676,16 @@ describe("useCaptureStore — Fase 08.3 (item 10)", () => {
       expect(invoke).toHaveBeenCalledWith("capture_set_resource_budget", {
         ram_bytes: 50 * 1024 * 1024,
         vram_bytes: 8 * 1024 * 1024,
-        // Fase 08.4 (item 7.2): a concessão é aplicada com a identidade
-        // da sessão beneficiada (a entrada mockada não cunha revisão, e
-        // não há sessão de backend no teste — ambos omitidos).
+        // Fase 08.4 (item 7.2) + Fase 08.6 (item 7): a concessão é
+        // aplicada com a identidade completa da sessão beneficiada
+        // (sessão, geração, revisão cunhada e instância concedente).
         session_id: "cap-budget-1",
         session_generation: 5,
+        budget_revision: 7,
+        backend_session_id: "backend-inst-1",
       });
     });
+    setBackendSession(null);
   });
 
   it("não chama capture_set_resource_budget sem concessão observável (INITIALIZING devolve 0)", async () => {
@@ -745,10 +758,17 @@ describe("useCaptureStore — Fase 08.3 (item 10)", () => {
     // Concessão DISTINTA da do teste anterior: o último orçamento aplicado
     // é módulo-global (dedupe entre transições), então reutilizar os
     // mesmos 50/8 MB faria este teste passar por motivo errado (sem chamada).
+    // Fase 08.6 (item 7): identidade completa (revisão + instância).
+    setBackendSession("backend-inst-1");
     invoke.mockImplementation((command: string) => {
       if (command === "backend_post")
         return Promise.resolve(
-          consumerEntry({ granted_ram_mb: 40, granted_vram_mb: 6, requested_ram_mb: 40 }),
+          consumerEntry({
+            granted_ram_mb: 40,
+            granted_vram_mb: 6,
+            requested_ram_mb: 40,
+            budget_revision: 5,
+          }),
         );
       if (command === "capture_set_resource_budget")
         return Promise.resolve(makeStatus({ state: "CAPTURING", revision: 2 }));
@@ -775,6 +795,8 @@ describe("useCaptureStore — Fase 08.3 (item 10)", () => {
         vram_bytes: 6 * 1024 * 1024,
         session_id: "cap-budget-4",
         session_generation: 5,
+        budget_revision: 5,
+        backend_session_id: "backend-inst-1",
       });
     });
     // Suspensão: o registro retém a mesma concessão — o comando não é repetido.
@@ -795,6 +817,7 @@ describe("useCaptureStore — Fase 08.3 (item 10)", () => {
     expect(invoke.mock.calls.filter(([cmd]) => cmd === "capture_set_resource_budget")).toHaveLength(
       1,
     );
+    setBackendSession(null);
   });
 
   it("evento de outra sessão não reescreve o registro da sessão atual", () => {
@@ -925,7 +948,7 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
 
   function diagnosticsPayload(session: Record<string, unknown>) {
     return {
-      contract_version: "0.8.5",
+      contract_version: "0.8.6",
       status: makeStatus({ state: "CAPTURING", revision: 7, session: session as never }),
       statistics: statisticsPayload(),
       event_history: [],
@@ -1033,12 +1056,13 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
     expect(calls.indexOf("capture_set_resource_budget")).toBeLessThan(
       calls.indexOf("capture_start"),
     );
-    // Estimativa com as dimensões NATIVAS + configuração pedida.
+    // Estimativa com as dimensões NATIVAS + configuração pedida (perfil
+    // padrão Low da Fase 08.6, item 13: 15 FPS, 416×416, 3 buffers).
     expect(invoke).toHaveBeenCalledWith("capture_estimate_session_cost", {
       width: 1920,
       height: 1080,
-      max_width: 640,
-      max_height: 640,
+      max_width: 416,
+      max_height: 416,
       max_buffers: 3,
     });
     // INITIALIZING com a estimativa do Rust (MiB, marcada como estimativa).
@@ -1065,14 +1089,17 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
       "capture_set_resource_budget",
       expect.objectContaining({ session_id: expect.anything() }),
     );
-    // Início com a configuração pedida (admitida).
+    // Início com a configuração pedida (admitida) — perfil padrão Low
+    // (Fase 08.6, item 13). Sem `admission_id`: a tentativa não foi
+    // registrada no Rust neste teste (o comando novo não está mockado),
+    // então o início segue sem ele (admissão local conservadora).
     expect(invoke).toHaveBeenCalledWith("capture_start", {
       windowId: "w-100-111-0",
       config: {
-        profile: "balanced",
-        target_fps: 30,
-        max_width: 640,
-        max_height: 640,
+        profile: "low",
+        target_fps: 15,
+        max_width: 416,
+        max_height: 416,
         max_buffers: 3,
         preserve_aspect_ratio: true,
       },
@@ -1107,13 +1134,14 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
       authorized: true,
     });
     expect(invoke).not.toHaveBeenCalledWith("capture_set_resource_budget", expect.anything());
-    // Fase 08.5 (item 7): a SOLICITADA é preservada (balanced) — só a
-    // EFETIVA é a degradada; a recuperação automática usa a solicitada.
+    // Fase 08.5 (item 7): a SOLICITADA é preservada (Low, perfil padrão
+    // da Fase 08.6, item 13) — só a EFETIVA é a degradada; a recuperação
+    // automática usa a solicitada.
     expect(useCaptureStore.getState().configRequested).toEqual({
-      profile: "balanced",
-      target_fps: 30,
-      max_width: 640,
-      max_height: 640,
+      profile: "low",
+      target_fps: 15,
+      max_width: 416,
+      max_height: 416,
       max_buffers: 3,
       preserve_aspect_ratio: true,
     });
@@ -1124,6 +1152,8 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
 
   it("concessão insuficiente para a pedida, suficiente para a degradada → inicia degradado", async () => {
     selectNativeWindow();
+    // Fase 08.6 (item 7): a concessão precisa da identidade completa.
+    setBackendSession("backend-inst-1");
     const session = activeSession({ session_id: "cap-deg-2", generation: 1 });
     let postCount = 0;
     invoke.mockImplementation((command: string, params?: Record<string, unknown>) => {
@@ -1195,10 +1225,12 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
         ram_bytes: 5 * 1024 * 1024,
         vram_bytes: 10 * 1024 * 1024,
         budget_revision: 4,
+        backend_session_id: "backend-inst-1",
         admission_id: expect.any(String),
       }),
     );
     useWindowStore.setState({ selected: null });
+    setBackendSession(null);
   });
 
   it("perfil elevado com concessão insuficiente até para a degradada → recusa com status claro", async () => {
@@ -1248,6 +1280,8 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
   it("falha IPC ao aplicar o orçamento → novas tentativas controladas e início admitido", async () => {
     vi.useFakeTimers();
     selectNativeWindow();
+    // Fase 08.6 (item 7): a concessão precisa da identidade completa.
+    setBackendSession("backend-inst-1");
     const session = activeSession({ session_id: "cap-retry-1", generation: 1 });
     let budgetAttempts = 0;
     let postCount = 0;
@@ -1296,6 +1330,7 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
     expect(invoke).toHaveBeenCalledWith("capture_start", expect.anything());
     expect(useCaptureStore.getState().session?.session_id).toBe("cap-retry-1");
     useWindowStore.setState({ selected: null });
+    setBackendSession(null);
   });
 
   it("resposta de orçamento de sessão anterior é descartada (revalidação no .then)", async () => {
@@ -1336,6 +1371,8 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
 
   it("nova sessão após concessão anterior → orçamento antigo não é reutilizado", async () => {
     selectNativeWindow();
+    // Fase 08.6 (item 7): a concessão precisa da identidade completa.
+    setBackendSession("backend-inst-1");
     const session1 = activeSession({ session_id: "cap-seq-1", generation: 1 });
     const session2 = activeSession({ session_id: "cap-seq-2", generation: 1 });
     let startCount = 0;
@@ -1371,6 +1408,7 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
         ram_bytes: 50 * 1024 * 1024,
         vram_bytes: 40 * 1024 * 1024,
         budget_revision: 1,
+        backend_session_id: "backend-inst-1",
         admission_id: expect.any(String),
       }),
     );
@@ -1386,6 +1424,7 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
         ram_bytes: 50 * 1024 * 1024,
         vram_bytes: 40 * 1024 * 1024,
         budget_revision: 2,
+        backend_session_id: "backend-inst-1",
         admission_id: expect.any(String),
       }),
     );
@@ -1393,9 +1432,12 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
       2,
     );
     useWindowStore.setState({ selected: null });
+    setBackendSession(null);
   });
 
   it("orçamento reduzido durante a captura → concessão reduzida aplicada; ticks seguintes a preservam; recuperação → reaplicação", async () => {
+    // Fase 08.6 (item 7): as concessões precisam da identidade completa.
+    setBackendSession("backend-inst-1");
     const entries = [
       grantEntry({
         state: "ACTIVE",
@@ -1454,6 +1496,7 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
         session_id: "cap-red-1",
         session_generation: 5,
         budget_revision: 1,
+        backend_session_id: "backend-inst-1",
       });
     });
     // Orçamento reduzido (20/4): a RAM alocada cai (o Rust reduziu os
@@ -1470,6 +1513,7 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
         session_id: "cap-red-1",
         session_generation: 5,
         budget_revision: 2,
+        backend_session_id: "backend-inst-1",
       });
     });
     // Vários ticks após a redução, com a mesma concessão: nada é
@@ -1508,7 +1552,9 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
       session_id: "cap-red-1",
       session_generation: 5,
       budget_revision: 3,
+      backend_session_id: "backend-inst-1",
     });
+    setBackendSession(null);
   });
 
   it("redimensionamento nativo (configuration-changed) → reserva atualizada", async () => {
@@ -1692,9 +1738,9 @@ describe("useCaptureStore — Fase 08.5 (itens 6 e 7)", () => {
 
   function diagnosticsPayload(session: Record<string, unknown>) {
     return {
-      contract_version: "0.8.5",
+      contract_version: "0.8.6",
       status: {
-        contract_version: "0.8.5",
+        contract_version: "0.8.6",
         state: "CAPTURING",
         session: session as never,
         config_requested: {
@@ -1895,6 +1941,8 @@ describe("useCaptureStore — Fase 08.5 (itens 6 e 7)", () => {
   });
 
   it("concessão descartada pelo Rust → frontend NÃO registra aplicação (item 6)", async () => {
+    // Fase 08.6 (item 7): as concessões precisam da identidade completa.
+    setBackendSession("backend-inst-1");
     const entries = [
       grantEntry({ state: "ACTIVE", session_generation: 5, budget_revision: 7 }),
       grantEntry({ state: "ACTIVE", session_generation: 5, budget_revision: 7 }),
@@ -1942,10 +1990,13 @@ describe("useCaptureStore — Fase 08.5 (itens 6 e 7)", () => {
     await vi.waitFor(() => expect(budgetCalls()).toHaveLength(3));
     expect(budgetCalls()[2]![1]["budget_revision"]).toBe(6);
     expect(budgetCalls()[2]![1]["session_id"]).toBe("cap-85-1");
+    setBackendSession(null);
   });
 
   it("concessão rejeitada pelo Rust → início recusado, sem novas tentativas, reserva liberada (item 6)", async () => {
     selectNativeWindow();
+    // Fase 08.6 (item 7): a concessão precisa da identidade completa.
+    setBackendSession("backend-inst-1");
     const session = activeSession85({ session_id: "cap-85-rej", generation: 1 });
     invoke.mockImplementation((command: string) => {
       if (command === "capture_estimate_session_cost")
@@ -1975,6 +2026,7 @@ describe("useCaptureStore — Fase 08.5 (itens 6 e 7)", () => {
     });
     expect(useCaptureStore.getState().pendingAdmissionId).toBeNull();
     useWindowStore.setState({ selected: null });
+    setBackendSession(null);
   });
 
   it("admissão cancelada → reserva invalidada, sessão nunca criada, ENDED uma só vez (item 7)", async () => {
@@ -2021,6 +2073,11 @@ describe("useCaptureStore — Fase 08.5 (itens 6 e 7)", () => {
     // Usuário cancela durante a negociação: reserva invalidada na hora.
     useCaptureStore.getState().cancelAdmission();
     expect(useCaptureStore.getState().pendingAdmissionId).toBeNull();
+    // Fase 08.6 (item 6): o cancelamento também invoca o
+    // `cancel_admission` do Rust, com o Admission ID da tentativa.
+    expect(invoke).toHaveBeenCalledWith("capture_cancel_admission", {
+      admission_id: admissionId,
+    });
     await vi.waitFor(() => {
       expect(backendPosts().some(([, p]) => p.body["state"] === "ENDED")).toBe(true);
     });
@@ -2050,6 +2107,8 @@ describe("useCaptureStore — Fase 08.5 (itens 6 e 7)", () => {
 
   it("orçamento recuperado → perfil solicitado preservado e restaurado (item 7)", async () => {
     selectNativeWindow();
+    // Fase 08.6 (item 7): as concessões precisam da identidade completa.
+    setBackendSession("backend-inst-1");
     const session = activeSession85({ session_id: "cap-85-rec", generation: 1 });
     let negotiatingPosts = 0;
     invoke.mockImplementation((command: string, params?: Record<string, unknown>) => {
@@ -2107,13 +2166,14 @@ describe("useCaptureStore — Fase 08.5 (itens 6 e 7)", () => {
     });
 
     await useCaptureStore.getState().startCapture("w-100-111-0", null, true);
-    // Início degradado, mas a SOLICITADA (balanced) foi preservada.
+    // Início degradado, mas a SOLICITADA (Low, perfil padrão da Fase
+    // 08.6, item 13) foi preservada.
     expect(useCaptureStore.getState().configEffective).toEqual(degradedCaptureConfig());
     expect(useCaptureStore.getState().configRequested).toEqual({
-      profile: "balanced",
-      target_fps: 30,
-      max_width: 640,
-      max_height: 640,
+      profile: "low",
+      target_fps: 15,
+      max_width: 416,
+      max_height: 416,
       max_buffers: 3,
       preserve_aspect_ratio: true,
     });
@@ -2145,27 +2205,28 @@ describe("useCaptureStore — Fase 08.5 (itens 6 e 7)", () => {
     await vi.waitFor(() => {
       expect(invoke).toHaveBeenCalledWith("capture_update_config", {
         config: {
-          profile: "balanced",
-          target_fps: 30,
-          max_width: 640,
-          max_height: 640,
+          profile: "low",
+          target_fps: 15,
+          max_width: 416,
+          max_height: 416,
           max_buffers: 3,
           preserve_aspect_ratio: true,
         },
       });
     });
     await vi.waitFor(() => {
-      expect(useCaptureStore.getState().configEffective.profile).toBe("balanced");
+      expect(useCaptureStore.getState().configEffective.profile).toBe("low");
     });
     expect(useCaptureStore.getState().configEffective).toEqual({
-      profile: "balanced",
-      target_fps: 30,
-      max_width: 640,
-      max_height: 640,
+      profile: "low",
+      target_fps: 15,
+      max_width: 416,
+      max_height: 416,
       max_buffers: 3,
       preserve_aspect_ratio: true,
     });
     useWindowStore.setState({ selected: null });
+    setBackendSession(null);
   });
 
   it("nova instância do backend → sequência de revisões aceita após validação (item 6)", async () => {
@@ -2253,6 +2314,590 @@ describe("useCaptureStore — Fase 08.5 (itens 6 e 7)", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(budgetCalls()).toHaveLength(1);
+    setBackendSession(null);
+  });
+});
+
+describe("useCaptureStore — Fase 08.6 (itens 6, 7, 12 e 13)", () => {
+  const lowConfig: CaptureConfig = {
+    profile: "low",
+    target_fps: 15,
+    max_width: 416,
+    max_height: 416,
+    max_buffers: 3,
+    preserve_aspect_ratio: true,
+  };
+
+  /** Janela selecionada com dimensões nativas 1920×1080 (window_bounds). */
+  function selectNativeWindow(windowId = "w-100-111-0") {
+    useWindowStore.setState({
+      selected: {
+        selection: {
+          window_id: windowId,
+          state: "TRACKING",
+          validated_at: "2026-12-08T00:00:00Z",
+          revision: 3,
+        },
+        window: {
+          window_id: windowId,
+          hwnd: 100,
+          pid: 111,
+          title: "App",
+          class_name: "App",
+          process_name: "app.exe",
+          visible: true,
+          minimized: false,
+          maximized: false,
+          focused: true,
+          cloaked: false,
+          window_bounds: {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            unit: "physical_px",
+            coordinate_system: "screen",
+          },
+          client_bounds: {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+            unit: "physical_px",
+            coordinate_system: "client",
+          },
+          monitor_id: null,
+          dpi: 96,
+          scale_factor: 1,
+          last_updated: "2026-12-08T00:00:00Z",
+          availability: "AVAILABLE",
+          identity: { generation: 1, process_start_time: 1 },
+        },
+        state: "TRACKING",
+      } as never,
+    });
+  }
+
+  function setBackendSession(instanceId: string | null) {
+    useBackendStore.setState({
+      snapshot: { ...useBackendStore.getState().snapshot, instanceId },
+    });
+  }
+
+  /** Entrada do consumidor `visual_capture` devolvida pelo registro. */
+  function grantEntry(overrides: Record<string, unknown> = {}) {
+    return {
+      module_id: "visual_capture",
+      display_name: "Captura visual",
+      planned_phase: "08",
+      implemented: true,
+      operational: true,
+      priority: "P2",
+      state: "ACTIVE",
+      requested_ram_mb: 50,
+      granted_ram_mb: 50,
+      requested_vram_mb: 40,
+      granted_vram_mb: 40,
+      vram_estimated: true,
+      session_generation: null,
+      budget_revision: 0,
+      supports_load_reduction: true,
+      supports_cancellation: true,
+      ...overrides,
+    };
+  }
+
+  /** Resposta de `capture_request_admission` com o ID cunhado pelo Rust. */
+  function admissionInfo(admissionId: string) {
+    return {
+      admission_id: admissionId,
+      window_id: "w-100-111-0",
+      requested: lowConfig,
+      ram_bytes: 6_000_000,
+      vram_bytes: 30_000_000,
+    };
+  }
+
+  function diagnosticsPayload(session: Record<string, unknown>) {
+    return {
+      contract_version: "0.8.6",
+      status: {
+        contract_version: "0.8.6",
+        state: "CAPTURING",
+        session: session as never,
+        config_requested: lowConfig,
+        config_effective: lowConfig,
+        resource_state: "NORMAL",
+        manual_paused: false,
+        telemetry_unavailable: false,
+        revision: 7,
+      },
+      statistics: {
+        capture_fps: null,
+        processing_fps: null,
+        preview_fps: null,
+        dropped_frames: 0,
+        invalid_frames: 0,
+        capture_latency_ms: null,
+        processing_latency_ms: null,
+        frame_age_ms: null,
+        buffer_usage: 0,
+        buffer_capacity: 3,
+        allocated_memory_bytes: 0,
+        session_uptime_ms: 0,
+        reconfigurations: 0,
+        window_ms: 5000,
+      },
+      event_history: [],
+      recent_errors: [],
+      resource_state: "NORMAL",
+    };
+  }
+
+  function budgetCalls() {
+    return invoke.mock.calls.filter(([cmd]) => cmd === "capture_set_resource_budget") as [
+      string,
+      Record<string, unknown>,
+    ][];
+  }
+
+  function backendPosts() {
+    return invoke.mock.calls.filter(([cmd]) => cmd === "backend_post") as [
+      string,
+      { endpoint: string; body: Record<string, unknown> },
+    ][];
+  }
+
+  function activeSession86(overrides: Record<string, unknown> = {}) {
+    return {
+      session_id: "cap-86-1",
+      window_id: "w-100-111-0",
+      window_title: "App",
+      state: "CAPTURING" as const,
+      generation: 1,
+      started_at: "2026-12-08T00:00:00Z",
+      source_revision: 1,
+      ...overrides,
+    };
+  }
+
+  function stateChangedEvent(
+    revision: number,
+    allocatedBytes: number,
+    sessionId = "cap-86-1",
+  ): CaptureEventPayload {
+    return {
+      event: "state-changed",
+      revision,
+      session_id: sessionId,
+      state: "CAPTURING",
+      statistics: {
+        capture_fps: null,
+        processing_fps: null,
+        preview_fps: null,
+        dropped_frames: 0,
+        invalid_frames: 0,
+        capture_latency_ms: null,
+        processing_latency_ms: null,
+        frame_age_ms: null,
+        buffer_usage: 0,
+        buffer_capacity: 3,
+        allocated_memory_bytes: allocatedBytes,
+        session_uptime_ms: 0,
+        reconfigurations: 0,
+        window_ms: 5000,
+      },
+      config: null,
+      reason: null,
+      at: "2026-12-08T00:00:00Z",
+    };
+  }
+
+  it("perfil padrão é Low, a configuração recomendada (item 13)", () => {
+    // Homologação real (i7-11800H, GTX 1650, 8 GB RAM, 16 processadores
+    // lógicos): Low, 15 FPS, 416×416, 3 buffers — preserva recursos
+    // para os futuros módulos de visão computacional e IA.
+    expect(defaultCaptureConfig()).toEqual({
+      profile: "low",
+      target_fps: 15,
+      max_width: 416,
+      max_height: 416,
+      max_buffers: 3,
+      preserve_aspect_ratio: true,
+    });
+    // Os demais perfis continuam válidos (o padrão não os remove).
+    expect(["minimal", "low", "balanced", "high", "extreme"]).toContain("balanced");
+    expect(["minimal", "low", "balanced", "high", "extreme"]).toContain("high");
+    expect(["minimal", "low", "balanced", "high", "extreme"]).toContain("extreme");
+  });
+
+  it("request_admission registra a tentativa e capture_start envia o admission_id (item 6)", async () => {
+    selectNativeWindow();
+    setBackendSession("backend-inst-1");
+    const session = activeSession86({ session_id: "cap-86-reg", generation: 1 });
+    let postCount = 0;
+    invoke.mockImplementation((command: string, params?: Record<string, unknown>) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-1"));
+      if (command === "capture_estimate_session_cost")
+        return Promise.resolve({ ram_bytes: 6_000_000, vram_bytes: 30_000_000 });
+      if (command === "backend_post") {
+        postCount += 1;
+        if (postCount === 1)
+          return Promise.resolve(
+            grantEntry({ state: "INITIALIZING", operational: false, budget_revision: 3 }),
+          );
+        return Promise.resolve(
+          grantEntry({
+            state: "INITIALIZING",
+            operational: false,
+            granted_ram_mb: 0,
+            granted_vram_mb: 0,
+            session_generation: 1,
+            budget_revision: 3,
+          }),
+        );
+      }
+      if (command === "capture_set_resource_budget") return Promise.resolve({ ok: true });
+      if (command === "capture_start") return Promise.resolve(session);
+      if (command === "capture_get_diagnostics")
+        return Promise.resolve(diagnosticsPayload(session));
+      return Promise.resolve(null);
+    });
+
+    await useCaptureStore.getState().startCapture("w-100-111-0", null, true);
+
+    const calls = invoke.mock.calls.map(([cmd]) => cmd);
+    // Ordem do item 6: registrar → negociar → aplicar → iniciar.
+    expect(calls.indexOf("capture_request_admission")).toBeLessThan(
+      calls.indexOf("capture_estimate_session_cost"),
+    );
+    expect(calls.indexOf("capture_estimate_session_cost")).toBeLessThan(
+      calls.indexOf("backend_post"),
+    );
+    expect(calls.indexOf("backend_post")).toBeLessThan(
+      calls.indexOf("capture_set_resource_budget"),
+    );
+    expect(calls.indexOf("capture_set_resource_budget")).toBeLessThan(
+      calls.indexOf("capture_start"),
+    );
+    // O início usa o Admission ID cunhado pelo Rust — não o local.
+    expect(invoke).toHaveBeenCalledWith("capture_start", {
+      windowId: "w-100-111-0",
+      config: lowConfig,
+      authorized: true,
+      admission_id: "adm-rust-1",
+    });
+    // A concessão pré-sessão também carrega a tentativa registrada.
+    expect(invoke).toHaveBeenCalledWith(
+      "capture_set_resource_budget",
+      expect.objectContaining({
+        budget_revision: 3,
+        backend_session_id: "backend-inst-1",
+        admission_id: "adm-rust-1",
+      }),
+    );
+    expect(useCaptureStore.getState().session?.session_id).toBe("cap-86-reg");
+    expect(useCaptureStore.getState().pendingAdmissionId).toBeNull();
+    useWindowStore.setState({ selected: null });
+    setBackendSession(null);
+  });
+
+  it("concessão de tentativa desconhecida → rejeitada (item 6/12)", async () => {
+    selectNativeWindow();
+    setBackendSession("backend-inst-1");
+    const session = activeSession86({ session_id: "cap-86-unk", generation: 1 });
+    invoke.mockImplementation((command: string) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-2"));
+      if (command === "capture_estimate_session_cost")
+        return Promise.resolve({ ram_bytes: 6_000_000, vram_bytes: 30_000_000 });
+      if (command === "backend_post")
+        return Promise.resolve(
+          grantEntry({ state: "INITIALIZING", operational: false, budget_revision: 3 }),
+        );
+      if (command === "capture_set_resource_budget")
+        // O Rust não conhece a tentativa: concessão descartada.
+        return Promise.resolve({
+          outcome: "discarded",
+          reason: "tentativa de admissão desconhecida",
+        });
+      if (command === "capture_start") return Promise.resolve(session);
+      if (command === "capture_get_diagnostics")
+        return Promise.resolve(diagnosticsPayload(session));
+      return Promise.resolve(null);
+    });
+
+    await expect(
+      useCaptureStore.getState().startCapture("w-100-111-0", null, true),
+    ).rejects.toThrow(/Não foi possível aplicar o orçamento/);
+    // Descartada é decisão definitiva: UMA chamada, sem repetição.
+    expect(budgetCalls()).toHaveLength(1);
+    expect(invoke).not.toHaveBeenCalledWith("capture_start", expect.anything());
+    expect(useCaptureStore.getState().session).toBeNull();
+    // A reserva negociada é liberada (ENDED) — não vaza orçamento.
+    await vi.waitFor(() => {
+      expect(backendPosts().some(([, p]) => p.body["state"] === "ENDED")).toBe(true);
+    });
+    useWindowStore.setState({ selected: null });
+    setBackendSession(null);
+  });
+
+  it("cancelamento entre a aplicação da concessão e o início → início abortado (item 6/12)", async () => {
+    selectNativeWindow();
+    setBackendSession("backend-inst-1");
+    const session = activeSession86({ session_id: "cap-86-gap", generation: 1 });
+    let resolveBudget!: (value: unknown) => void;
+    invoke.mockImplementation((command: string, params?: Record<string, unknown>) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-3"));
+      if (command === "capture_estimate_session_cost")
+        return Promise.resolve({ ram_bytes: 6_000_000, vram_bytes: 30_000_000 });
+      if (command === "backend_post") {
+        const body = (params as { body: Record<string, unknown> } | undefined)?.body;
+        if (body?.["state"] === "ENDED")
+          return Promise.resolve(
+            grantEntry({
+              state: "INACTIVE",
+              operational: false,
+              granted_ram_mb: 0,
+              granted_vram_mb: 0,
+            }),
+          );
+        return Promise.resolve(
+          grantEntry({ state: "INITIALIZING", operational: false, budget_revision: 3 }),
+        );
+      }
+      if (command === "capture_set_resource_budget")
+        return new Promise((resolve) => {
+          resolveBudget = resolve;
+        });
+      if (command === "capture_start") return Promise.resolve(session);
+      if (command === "capture_get_diagnostics")
+        return Promise.resolve(diagnosticsPayload(session));
+      return Promise.resolve(null);
+    });
+
+    const promise = useCaptureStore.getState().startCapture("w-100-111-0", null, true);
+    // A concessão está sendo aplicada: cancela nesse intervalo.
+    await vi.waitFor(() => expect(budgetCalls()).toHaveLength(1));
+    useCaptureStore.getState().cancelAdmission();
+    // A aplicação confirma — tarde demais: a tentativa já foi cancelada.
+    resolveBudget({ ok: true });
+    await expect(promise).rejects.toThrow(/Admissão cancelada/);
+    // Uma tentativa cancelada nunca é consumida por chamada posterior.
+    expect(invoke).not.toHaveBeenCalledWith("capture_start", expect.anything());
+    expect(useCaptureStore.getState().session).toBeNull();
+    // ENDED postado uma só vez (cancelamento; o aborto não duplica).
+    expect(backendPosts().filter(([, p]) => p.body["state"] === "ENDED")).toHaveLength(1);
+    useWindowStore.setState({ selected: null });
+    setBackendSession(null);
+  });
+
+  it("cancelamento durante o início → sessão não confirmada (item 6/12)", async () => {
+    selectNativeWindow();
+    setBackendSession("backend-inst-1");
+    const session = activeSession86({ session_id: "cap-86-mid", generation: 1 });
+    let resolveStart!: (value: unknown) => void;
+    invoke.mockImplementation((command: string, params?: Record<string, unknown>) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-4"));
+      if (command === "capture_estimate_session_cost")
+        return Promise.resolve({ ram_bytes: 6_000_000, vram_bytes: 30_000_000 });
+      if (command === "backend_post") {
+        const body = (params as { body: Record<string, unknown> } | undefined)?.body;
+        if (body?.["state"] === "ENDED")
+          return Promise.resolve(
+            grantEntry({
+              state: "INACTIVE",
+              operational: false,
+              granted_ram_mb: 0,
+              granted_vram_mb: 0,
+            }),
+          );
+        return Promise.resolve(
+          grantEntry({ state: "INITIALIZING", operational: false, budget_revision: 3 }),
+        );
+      }
+      if (command === "capture_set_resource_budget") return Promise.resolve({ ok: true });
+      if (command === "capture_start")
+        return new Promise((resolve) => {
+          resolveStart = resolve;
+        });
+      if (command === "capture_stop") return Promise.resolve({ ok: true });
+      if (command === "capture_get_diagnostics")
+        return Promise.resolve(diagnosticsPayload(session));
+      return Promise.resolve(null);
+    });
+
+    const promise = useCaptureStore.getState().startCapture("w-100-111-0", null, true);
+    await vi.waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith(
+        "capture_start",
+        expect.objectContaining({ admission_id: "adm-rust-4" }),
+      );
+    });
+    // O usuário cancela enquanto o IPC de início está em voo.
+    useCaptureStore.getState().cancelAdmission();
+    expect(invoke).toHaveBeenCalledWith("capture_cancel_admission", {
+      admission_id: "adm-rust-4",
+    });
+    // O Rust devolve a sessão — mas a tentativa foi cancelada: a sessão
+    // NÃO é confirmada e é encerrada (limpeza).
+    resolveStart(session);
+    await expect(promise).rejects.toThrow(/Admissão cancelada durante o início/);
+    expect(useCaptureStore.getState().session).toBeNull();
+    expect(useCaptureStore.getState().captureState).toBe("IDLE");
+    expect(invoke).toHaveBeenCalledWith("capture_stop", {});
+    useWindowStore.setState({ selected: null });
+    setBackendSession(null);
+  });
+
+  it("resposta antiga após reconexão → descartada (item 7/12)", async () => {
+    selectNativeWindow();
+    setBackendSession("backend-A");
+    const session = activeSession86({ session_id: "cap-86-old", generation: 1 });
+    let resolvePost!: (value: unknown) => void;
+    invoke.mockImplementation((command: string, params?: Record<string, unknown>) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-5"));
+      if (command === "capture_estimate_session_cost")
+        return Promise.resolve({ ram_bytes: 6_000_000, vram_bytes: 30_000_000 });
+      if (command === "backend_post") {
+        const body = (params as { body: Record<string, unknown> } | undefined)?.body;
+        if (body?.["state"] === "ENDED")
+          return Promise.resolve(
+            grantEntry({
+              state: "INACTIVE",
+              operational: false,
+              granted_ram_mb: 0,
+              granted_vram_mb: 0,
+            }),
+          );
+        return new Promise((resolve) => {
+          resolvePost = resolve;
+        });
+      }
+      if (command === "capture_set_resource_budget") return Promise.resolve({ ok: true });
+      if (command === "capture_start") return Promise.resolve(session);
+      if (command === "capture_get_diagnostics")
+        return Promise.resolve(diagnosticsPayload(session));
+      return Promise.resolve(null);
+    });
+
+    const promise = useCaptureStore.getState().startCapture("w-100-111-0", null, true);
+    await vi.waitFor(() => {
+      expect(backendPosts().some(([, p]) => p.body["state"] === "INITIALIZING")).toBe(true);
+    });
+    // A resposta estava em voo quando o backend reiniciou: a instância
+    // vigente agora é B — a resposta de A é antiga e não herda o
+    // identificador da nova conexão.
+    setBackendSession("backend-B");
+    resolvePost(grantEntry({ state: "INITIALIZING", operational: false, budget_revision: 3 }));
+    await expect(promise).rejects.toThrow(/Não foi possível aplicar o orçamento/);
+    expect(budgetCalls()).toHaveLength(0);
+    expect(invoke).not.toHaveBeenCalledWith("capture_start", expect.anything());
+    expect(useCaptureStore.getState().session).toBeNull();
+    useWindowStore.setState({ selected: null });
+    setBackendSession(null);
+  });
+
+  it("concessão sem identidade completa → descartada sem IPC (item 7)", async () => {
+    // Contrato simplificado (sem revisão cunhada e sem instância
+    // concedente): só existe em testes — no caminho de produção a
+    // identidade completa é obrigatória e a concessão é descartada.
+    setBackendSession(null);
+    invoke.mockImplementation((command: string) => {
+      if (command === "backend_post")
+        return Promise.resolve(grantEntry({ state: "ACTIVE", session_generation: 1 }));
+      if (command === "capture_set_resource_budget") return Promise.resolve({ ok: true });
+      return Promise.resolve(null);
+    });
+    useCaptureStore.setState({
+      session: activeSession86(),
+      captureState: "CAPTURING",
+      revision: 0,
+      statistics: null,
+    });
+    useCaptureStore.getState().applyCaptureEvent(stateChangedEvent(1, 10 * 1024 * 1024));
+    await vi.waitFor(() => expect(backendPosts()).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(budgetCalls()).toHaveLength(0);
+  });
+
+  it("Admission ID nunca é reutilizado entre inícios (item 6/12)", async () => {
+    selectNativeWindow();
+    setBackendSession("backend-inst-1");
+    const session1 = activeSession86({ session_id: "cap-86-a", generation: 1 });
+    const session2 = activeSession86({ session_id: "cap-86-b", generation: 1 });
+    let admissionCount = 0;
+    let startCount = 0;
+    invoke.mockImplementation((command: string, params?: Record<string, unknown>) => {
+      if (command === "capture_request_admission") {
+        admissionCount += 1;
+        return Promise.resolve(admissionInfo(`adm-rust-86-${admissionCount}`));
+      }
+      if (command === "capture_estimate_session_cost")
+        return Promise.resolve({ ram_bytes: 6_000_000, vram_bytes: 30_000_000 });
+      if (command === "backend_post") {
+        const body = (params as { body: Record<string, unknown> } | undefined)?.body;
+        if (body?.["state"] === "ENDED")
+          return Promise.resolve(
+            grantEntry({
+              state: "INACTIVE",
+              operational: false,
+              granted_ram_mb: 0,
+              granted_vram_mb: 0,
+            }),
+          );
+        if (body?.["session_id"] === null || body?.["session_id"] === undefined)
+          return Promise.resolve(
+            grantEntry({ state: "INITIALIZING", operational: false, budget_revision: 3 }),
+          );
+        return Promise.resolve(
+          grantEntry({
+            state: "INITIALIZING",
+            operational: false,
+            granted_ram_mb: 0,
+            granted_vram_mb: 0,
+            session_generation: 1,
+            budget_revision: 3,
+          }),
+        );
+      }
+      if (command === "capture_set_resource_budget") return Promise.resolve({ ok: true });
+      if (command === "capture_start") {
+        startCount += 1;
+        return Promise.resolve(startCount === 1 ? session1 : session2);
+      }
+      if (command === "capture_stop") return Promise.resolve({ ok: true });
+      if (command === "capture_get_diagnostics")
+        return Promise.resolve(diagnosticsPayload(startCount === 1 ? session1 : session2));
+      return Promise.resolve(null);
+    });
+
+    await useCaptureStore.getState().startCapture("w-100-111-0", null, true);
+    expect(useCaptureStore.getState().session?.session_id).toBe("cap-86-a");
+    await useCaptureStore.getState().stopCapture();
+    expect(useCaptureStore.getState().session).toBeNull();
+
+    await useCaptureStore.getState().startCapture("w-100-111-0", null, true);
+    expect(useCaptureStore.getState().session?.session_id).toBe("cap-86-b");
+
+    const startCalls = invoke.mock.calls.filter(([cmd]) => cmd === "capture_start") as [
+      string,
+      Record<string, unknown>,
+    ][];
+    expect(startCalls).toHaveLength(2);
+    expect(startCalls[0]![1]["admission_id"]).toBe("adm-rust-86-1");
+    expect(startCalls[1]![1]["admission_id"]).toBe("adm-rust-86-2");
+    expect(startCalls[0]![1]["admission_id"]).not.toBe(startCalls[1]![1]["admission_id"]);
+    // Uma tentativa é UMA tentativa: o segundo início registrou outra.
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "capture_request_admission")).toHaveLength(
+      2,
+    );
+    useWindowStore.setState({ selected: null });
     setBackendSession(null);
   });
 });

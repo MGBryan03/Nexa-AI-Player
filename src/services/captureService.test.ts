@@ -4,6 +4,7 @@ import {
   parsePreviewResponse,
   subscribeCaptureEvents,
 } from "@/services/captureService";
+import type { CaptureConfig } from "@/types/capture";
 
 const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
@@ -66,7 +67,7 @@ function buildPreviewResponse(
 }
 
 const statusPayload = {
-  contract_version: "0.8.5",
+  contract_version: "0.8.6",
   state: "CAPTURING",
   session: {
     session_id: "cap-1",
@@ -339,6 +340,89 @@ describe("captureService — IPC tipado da Fase 08", () => {
     await expect(subscribeCaptureEvents(() => {})).rejects.toThrow(/falha no segundo evento/);
     expect(listen).toHaveBeenCalledTimes(2);
     expect(firstUnlisten).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("captureService — Fase 08.6 (item 6)", () => {
+  const lowConfig: CaptureConfig = {
+    profile: "low",
+    target_fps: 15,
+    max_width: 416,
+    max_height: 416,
+    max_buffers: 3,
+    preserve_aspect_ratio: true,
+  };
+
+  it("requestAdmission registra a tentativa no Rust e valida a resposta", async () => {
+    native();
+    invoke.mockResolvedValueOnce({
+      admission_id: "adm-rust-1",
+      window_id: "w-100-111-0",
+      requested: lowConfig,
+      ram_bytes: 6_000_000,
+      vram_bytes: 30_000_000,
+    });
+    const info = await captureService.requestAdmission("w-100-111-0", lowConfig, true);
+    expect(info.admission_id).toBe("adm-rust-1");
+    expect(info.requested).toEqual(lowConfig);
+    expect(invoke).toHaveBeenCalledWith("capture_request_admission", {
+      windowId: "w-100-111-0",
+      config: lowConfig,
+      authorized: true,
+    });
+
+    // Resposta fora do contrato: rejeitada, nunca presumida como registrada.
+    invoke.mockResolvedValueOnce({ admission_id: "adm-rust-2" });
+    await expect(captureService.requestAdmission("w-100-111-0", lowConfig, true)).rejects.toThrow(
+      /Resposta inválida/,
+    );
+  });
+
+  it("requestAdmission exige janela e autorização antes do IPC", async () => {
+    native();
+    await expect(captureService.requestAdmission("  ", lowConfig, true)).rejects.toThrow(/vazio/);
+    await expect(captureService.requestAdmission("w-100-111-0", lowConfig, false)).rejects.toThrow(
+      /autorização explícita/,
+    );
+    await expect(
+      captureService.requestAdmission("w-100-111-0", { ...lowConfig, target_fps: 0 }, true),
+    ).rejects.toThrow(/configuração inválida/);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("cancelAdmission invoca capture_cancel_admission com o Admission ID", async () => {
+    native();
+    invoke.mockResolvedValueOnce(null);
+    await captureService.cancelAdmission("adm-rust-1");
+    expect(invoke).toHaveBeenCalledWith("capture_cancel_admission", {
+      admission_id: "adm-rust-1",
+    });
+
+    invoke.mockClear();
+    await expect(captureService.cancelAdmission("  ")).rejects.toThrow(/não pode estar vazio/);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("startCapture envia admission_id quando a tentativa foi registrada no Rust", async () => {
+    native();
+    invoke.mockResolvedValueOnce(statusPayload.session);
+    await captureService.startCapture("w-100-111-0", lowConfig, true, "adm-rust-1");
+    expect(invoke).toHaveBeenCalledWith("capture_start", {
+      windowId: "w-100-111-0",
+      config: lowConfig,
+      authorized: true,
+      admission_id: "adm-rust-1",
+    });
+
+    // Sem Admission ID (admissão local / tentativa implícita): os
+    // parâmetros são exatamente os anteriores — sem chave extra.
+    invoke.mockResolvedValueOnce(statusPayload.session);
+    await captureService.startCapture("w-100-111-0", lowConfig, true);
+    expect(invoke).toHaveBeenCalledWith("capture_start", {
+      windowId: "w-100-111-0",
+      config: lowConfig,
+      authorized: true,
+    });
   });
 });
 

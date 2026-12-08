@@ -1,12 +1,12 @@
 # Nexa AI Player — Relatório da Fase 08: Motor de captura visual em tempo real
 
-## Resumo consolidado — estado atual (v0.8.5, 2026-12-08)
+## Resumo consolidado — estado atual (v0.8.6, 2026-12-08)
 
-**Versão atual do app/contrato de captura: 0.8.5** (Fase 08.5 — hotfix de segurança operacional e homologação definitiva; ver adendo, seção 19). O protocolo Python↔Rust continua **0.8.1** (nenhum envelope mudou) e o backend Python continua se identificando como 0.8.1.
+**Versão atual do app/contrato de captura: 0.8.6** (Fase 08.6 — patch de encerramento da Fase 08; ver adendo, seção 20). O protocolo Python↔Rust continua **0.8.1** (nenhum envelope mudou) e o backend Python continua se identificando como 0.8.1.
 
-**Histórico preservado abaixo:** Fase 08 (v0.8.0, seções 0–13) → Fase 08.1 (v0.8.1, seções 14.0–14.15) → hotfix v0.8.2 (seções 15.0–15.6) → homologação Windows da v0.8.2 executada pelo Miguel (seção 16) → Fase 08.3 (v0.8.3, seção 17) → Fase 08.4 (v0.8.4, seção 18) → homologação Windows da v0.8.4 e fechamento da Fase 08 executados pelo Miguel (commit `e8cdc3d`, registrados na seção 18.12) → Fase 08.5 (v0.8.5, seção 19). Nada do histórico foi reescrito — só foram acrescentados o resumo atual e o adendo da 0.8.5.
+**Histórico preservado abaixo:** Fase 08 (v0.8.0, seções 0–13) → Fase 08.1 (v0.8.1, seções 14.0–14.15) → hotfix v0.8.2 (seções 15.0–15.6) → homologação Windows da v0.8.2 executada pelo Miguel (seção 16) → Fase 08.3 (v0.8.3, seção 17) → Fase 08.4 (v0.8.4, seção 18) → homologação Windows da v0.8.4 e fechamento da Fase 08 executados pelo Miguel (commit `e8cdc3d`, registrados na seção 18.12) → Fase 08.5 (v0.8.5, seção 19) → homologação Windows da v0.8.5 executada pelo Miguel (commit `8975cc7`, seção "Homologação Física no Windows — v0.8.5") → Fase 08.6 (v0.8.6, seção 20). Nada do histórico foi reescrito — só foram acrescentados o resumo atual e o adendo da 08.6.
 
-**Estado da homologação:** a v0.8.2 foi homologada no Windows do Miguel (seção 16: `cargo test` 186 passed, `cargo check --locked` OK, build Tauri com instalador NSIS de 3,65 MiB e SHA-256 `2557FFAD52B09FA5FC13CCF81D65AF573593AB80954D1E949C2DA7B81E9FF0EE`, captura real WGC validada ao vivo). A v0.8.4 foi homologada no Windows do Miguel e a Fase 08 foi fechada por ele (commit `e8cdc3d`, seção 18.12: `cargo test` 251/251, `cargo check --locked` OK, build Tauri com instalador NSIS de 3,73 MiB — SHA-256 do instalador 0.8.4 não registrado no relatório — e benchmark real WGC/D3D11 em `docs/benchmark-fase-08-windows.json`: inicialização 211,92 ms; Minimal 10,0 FPS; Low 15,09 FPS com todas as metas batidas; Balanced 23,59 FPS; High 23,53 FPS; Extreme 16,44 FPS — teto efetivo ~23–24 FPS em build debug, limitado pelo downscale de software; zero sessões abandonadas, zero consumidores experimentais). A v0.8.5 **ainda não foi homologada**: `cargo test` (incluindo os testes Rust novos desta fase), `cargo check --locked`, build Tauri Windows, testes de integração no Windows e o benchmark (rápido primeiro, completo só após estabilidade) estão **pendentes** — nenhum número foi inventado. Ambiente de implementação desta fase: VM Linux sem `cargo` nem toolchain Windows.
+**Estado da homologação:** a v0.8.2 foi homologada no Windows do Miguel (seção 16: `cargo test` 186 passed, `cargo check --locked` OK, build Tauri com instalador NSIS de 3,65 MiB e SHA-256 `2557FFAD52B09FA5FC13CCF81D65AF573593AB80954D1E949C2DA7B81E9FF0EE`, captura real WGC validada ao vivo). A v0.8.4 foi homologada no Windows do Miguel e a Fase 08 foi fechada por ele (commit `e8cdc3d`, seção 18.12: `cargo test` 251/251, `cargo check --locked` OK, build Tauri com instalador NSIS de 3,73 MiB — SHA-256 do instalador 0.8.4 não registrado no relatório — e benchmark real WGC/D3D11 em `docs/benchmark-fase-08-windows.json`: inicialização 211,92 ms; Minimal 10,0 FPS; Low 15,09 FPS com todas as metas batidas; Balanced 23,59 FPS; High 23,53 FPS; Extreme 16,44 FPS — teto efetivo ~23–24 FPS em build debug, limitado pelo downscale de software; zero sessões abandonadas, zero consumidores experimentais). A v0.8.5 **foi homologada** no Windows do Miguel (commit `8975cc7`, seção "Homologação Física no Windows — v0.8.5"): `cargo test` 275/275, vitest 258/258, pytest 87/87, `tsc --noEmit` 0 erros; build Tauri com instalador NSIS `Nexa AI Player_0.8.5_x64-setup.exe` de 3.918.615 bytes (3,74 MiB) — **gerado**; o SHA-256 registrado no adendo continha um caractere NUL no início e foi removido sem reconstrução por suposição — **hash a recalcular sobre o instalador real (pendente)**; benchmark rápido WGC/D3D11 em `docs/benchmark-fase-08-windows.json` (preservado intacto): inicialização 199,17 ms; Minimal 10,15 FPS recebidos (10,01 processados); Low 15,1 FPS recebidos (15,01 processados); Balanced 24,12 FPS recebidos (24,17 processados); High 24,11 FPS recebidos (24,10 processados); Extreme 16,88 FPS; estabilidade Balanced 24,29 FPS — teto efetivo ~24 FPS em build debug; zero sessões abandonadas, zero consumidores experimentais. A Fase 08.6 **não otimiza o motor para 60 FPS** e não estabelece 60 FPS como condição de aprovação: registra como **pendentes** o benchmark completo, o benchmark integrado e a comparação debug/release (ver seção 20.2). Ambiente de implementação desta fase: VM Linux sem `cargo` nem toolchain Windows.
 
 **Versão:** 0.8.0
 **Data:** 2026-12-08
@@ -997,14 +997,22 @@ Resumo (working tree sobre a base `e8cdc3d`, sem push nesta etapa): núcleo Rust
 - A Fase 09 só é liberada após aprovação (o PDF condiciona a liberação à aprovação desta fase).
 - O checklist de homologação está em `docs/windows.md`.
 
+> **Atualização (homologação v0.8.5, commit `8975cc7`):** a homologação foi concluída pelo Miguel — `cargo test` 275/275, `cargo check --locked` OK, build Tauri Windows/NSIS com instalador gerado (3.918.615 bytes, 3,74 MiB), testes de integração e benchmark rápido executados (ver seção "Homologação Física no Windows — v0.8.5" abaixo). Resta apenas o **recálculo do SHA-256 do instalador 0.8.5** sobre o instalador real (o hash registrado continha um caractere NUL no início e foi removido sem reconstrução — ver item 11 da Fase 08.6, seção 20.1).
+
 
 ## Homologação Física no Windows — v0.8.5 (Definitiva)
 
 - **Sistema Operacional / Toolchain:** Windows 10.0.26300 x64 · WebView2 158.0.4370.61 · MSVC 2026 · rustc 1.100.1 · Tauri 2.13.0 · Bun 1.4.5
-- **Suítes automatizadas:** Rust (275 passed; 0 failed), Frontend Vitest (258 passed; 0 failed), Python Pytest (87 passed; 0 failed), 	sc --noEmit (  erros).
+- **Suítes automatizadas:** Rust (275 passed; 0 failed), Frontend Vitest (258 passed; 0 failed), Python Pytest (87 passed; 0 failed), tsc --noEmit (0 erros).
 - **Artefato Instalador NSIS:** Nexa AI Player_0.8.5_x64-setup.exe
   - **Tamanho:** 3.918.615 bytes (3,74 MiB)
-  - **SHA-256:**  6596E3BEFA45DFCBF3D517301099EC1072205F76F76C646D89C724FEDFF57AD
+  - **SHA-256:** a recalcular sobre o instalador real — pendente
+
+> **Nota (Fase 08.6, item 11):** o SHA-256 registrado acima continha um caractere NUL no início do hash e não pode ser confiado — o valor foi removido e **não** foi reconstruído por suposição. O instalador 0.8.5 **foi gerado** pelo Miguel (3.918.615 bytes, 3,74 MiB); só o hash está pendente de recálculo sobre o instalador real:
+>
+> ```powershell
+> Get-FileHash "Nexa AI Player_0.8.5_x64-setup.exe" -Algorithm SHA256
+> ```
 
 | Indicador | Meta | Valor medido (WGC nativo v0.8.5) | Status |
 |---|---|---|---|
@@ -1015,4 +1023,138 @@ Resumo (working tree sobre a base `e8cdc3d`, sem push nesta etapa): núcleo Rust
 | Latência de processamento (Low) | < 20 ms | **19,86 ms** (16,68 ms em Minimal) | Aprovado |
 | CPU adicional — Low | < 5 p.p. | **+2,61 p.p.** (+1,42 p.p. em Minimal) | Aprovado |
 | RAM adicional — Low | < 50 MB | **+37,47 MB** (+36,98 MB em Minimal) | Aprovado |
-| Sessões abandonadas |   | **0** | Aprovado |
+| Sessões abandonadas | 0 | **0** | Aprovado |
+
+
+# Adendo — Fase 08.6: Patch de encerramento da Fase 08 (v0.8.6)
+
+## 20.0 Resumo
+
+A Fase 08.6 é o patch de encerramento da Fase 08 (complexidade baixa a moderada, prioridade alta), sem novos módulos e sem novas funcionalidades: encerrar as pendências residuais de segurança e concluir a homologação de desempenho. A auditoria (nota **95**) encontrou diferenças entre as garantias descritas no relatório e o comportamento efetivamente implementado — as correções de código (itens 6–9 e os testes do item 12) fazem parte da integração desta fase e **não** fazem parte desta entrega de documentação; os itens de documentação (10, 11 e 13) estão registrados neste adendo e em `RELEASE_NOTES_v0.8.6.md`.
+
+**O que esta entrega documenta:** correção definitiva da documentação com remoção dos 3 caracteres NUL introduzidos pelo adendo de homologação da v0.8.5 (item 11, crítico); homologação de desempenho registrada como pendente — benchmark completo, benchmark integrado e comparação debug/release (item 10); configuração recomendada inicial (item 13). **Não otimizar o motor para 60 FPS nesta fase** — haverá fases específicas de otimização; 60 FPS **não** é condição obrigatória de aprovação desta fase.
+
+**Base:** commit `8975cc7` (homologação Windows da v0.8.5 pelo Miguel — ver seção "Homologação Física no Windows — v0.8.5"). O trabalho do Miguel foi preservado integralmente; nenhuma reversão. `docs/benchmark-fase-08-windows.json` (artefato real do benchmark rápido da v0.8.5) foi **preservado intacto** — nenhum byte alterado nesta fase.
+
+## 20.1 Correção definitiva da documentação (item 11, crítico)
+
+O adendo de homologação da v0.8.5 removeu os 4 caracteres NUL anteriores do relatório, mas introduziu outros **3 caracteres NUL em cada um** de `docs/relatorio-fase-08.md` e `RELEASE_NOTES_v0.8.5.md` — os mesmos 3 trechos nos dois arquivos:
+
+| # | Trecho | Correção aplicada |
+|---|---|---|
+| 1 | `tsc --noEmit (␀ erros)` | `tsc --noEmit (0 erros)` — o valor 0 é o registrado na homologação (suítes automatizadas da v0.8.5) |
+| 2 | `SHA-256: ␀<valor removido>` | Hash **removido integralmente, sem reconstrução por suposição** — passa a constar como "a recalcular sobre o instalador real — pendente" |
+| 3 | `\| Sessões abandonadas \| ␀ \|` | `\| Sessões abandonadas \| 0 \|` — meta 0, valor medido 0 |
+
+(␀ marca a posição do caractere NUL removido; o caractere em si não existe mais nos arquivos.)
+
+**Sobre o SHA-256 do instalador 0.8.5:** o NUL estava justamente no início do hash informado, de modo que o primeiro caractere do valor registrado não pode ser confiado — e nenhum caractere ausente foi reconstruído por suposição. O instalador 0.8.5 **foi gerado** pelo Miguel (3.918.615 bytes, 3,74 MiB — isso pode ser afirmado); **só o hash está pendente de recálculo** sobre o instalador real:
+
+```powershell
+Get-FileHash "Nexa AI Player_0.8.5_x64-setup.exe" -Algorithm SHA256
+```
+
+Para o instalador 0.8.6 (pendente de build na integração), o comando de recálculo é o mesmo, com o nome do novo artefato:
+
+```powershell
+Get-FileHash "Nexa AI Player_0.8.6_x64-setup.exe" -Algorithm SHA256
+```
+
+**Verificação binária (esta fase):** leitura binária dos dois arquivos antes e depois da correção — antes: **3 caracteres NUL em cada arquivo** (só `\x00`; nenhum outro caractere de controle `\x01`–`\x08`, `\x0b`, `\x0c`, `\x0e`–`\x1f` encontrado); depois: **zero caracteres de controle** em ambos os arquivos, UTF-8 preservado. A contradição do item 11 foi resolvida: a documentação não informa mais simultaneamente que o instalador foi gerado e que sua geração permanece pendente — **0.8.5 gerado (hash a recalcular); 0.8.6 pendente (artefato e hash)**.
+
+Os resumos iniciais dos dois documentos foram atualizados para distinguir as pendências antigas (da etapa de implementação da 08.5, quando o build ainda não existia) da homologação mais recente (v0.8.5 homologada pelo Miguel, commit `8975cc7`).
+
+## 20.2 Homologação de desempenho — cenários pendentes (item 10)
+
+Nenhum cenário desta seção foi executado aqui (ambiente Linux, sem `cargo` nem toolchain Windows) e **nenhum número foi inventado**. Todos os cenários só podem rodar no Windows do Miguel (hardware i7-11800H / GTX 1650 / 8 GB RAM, 16 processadores lógicos). Não estabelecer 60 FPS como condição obrigatória de aprovação desta fase.
+
+### 20.2.1 Benchmark completo (10.1)
+
+Executar no PowerShell, no Windows do Miguel:
+
+```powershell
+$env:NEXA_BENCHMARK_MODE = "full"
+cargo test --manifest-path src-tauri/Cargo.toml benchmark_real_wgc_scenarios -- --ignored --nocapture
+Remove-Item Env:NEXA_BENCHMARK_MODE
+```
+
+Duração estimada: ~75 min (rápido: 43 s). **Antes de executar o completo, preservar o JSON do benchmark rápido** (`docs/benchmark-fase-08-windows.json`, artefato real da v0.8.5, modo `quick`) — copiar para um arquivo separado (por exemplo, `docs/benchmark-fase-08-windows-quick-v0.8.5.json`) — o artefato atual **não deve ser alterado** pela execução do benchmark completo.
+
+### 20.2.2 Benchmark integrado (10.2)
+
+Utilizar o aplicativo desktop completo, com o backend Python conectado, a prévia visual ativa e uma janela de teste própria.
+
+| Cenário | Duração sugerida |
+|---|---|
+| Aplicativo aberto, captura inativa | 5 minutos |
+| Minimal | 5 minutos |
+| Low | 10 minutos |
+| Balanced | 10 minutos |
+| Estabilidade contínua | 30 minutos |
+| Captura encerrada | 5 minutos |
+
+Registrar por cenário: CPU, RAM, FPS recebidos, FPS processados, prévia, latência e estado operacional dos recursos. O consumo deve incluir **todos os processos pertencentes ao Nexa, inclusive o backend Python e o WebView** — diferentemente do benchmark nativo (isolado), cujo JSON registra só o processo do teste Rust (ver `measurement_notes` do artefato).
+
+### 20.2.3 Comparação debug e release (10.3)
+
+O relatório atribui parte do limite de FPS ao build debug — hipótese razoável, ainda a confirmar. Executar o benchmark rápido também com otimizações de release:
+
+```powershell
+cargo test --release --manifest-path src-tauri/Cargo.toml benchmark_real_wgc_scenarios -- --ignored --nocapture
+```
+
+| Perfil | Debug atual | Release |
+|---|---|---|
+| Minimal | 10,01 FPS | Medir |
+| Low | 15,01 FPS | Medir |
+| Balanced | 24,17 FPS | Medir |
+| High | 24,10 FPS | Medir |
+| Extreme | 16,88 FPS | Medir |
+
+Os valores da coluna debug são os FPS **processados** do benchmark rápido da v0.8.5 (ver JSON do artefato e seção "Homologação Física no Windows — v0.8.5"); os FPS **recebidos** correspondentes foram Minimal 10,15, Low 15,1, Balanced 24,12, High 24,11 e Extreme 16,88. A coluna release é "Medir" — nenhum valor foi preenchido por estimativa.
+
+## 20.3 Configuração recomendada (item 13)
+
+Política inicial recomendada pelo PDF da Fase 08.6 para o equipamento de homologação (Intel Core i7-11800H, NVIDIA GTX 1650, 8 GB de RAM, 16 processadores lógicos). O objetivo é preservar recursos para os futuros módulos de visão computacional e inteligência artificial, em vez de consumir toda a capacidade disponível somente com a captura.
+
+| Configuração | Recomendação |
+|---|---|
+| Perfil padrão | Low |
+| FPS de processamento | 15 |
+| Resolução processada | Até 416 × 416 |
+| Prévia | Até 10 FPS |
+| Buffers | 3 |
+| Modo sem telemetria | 10 FPS, até 2 buffers |
+| Balanced | Adaptativo |
+| High | Opcional |
+| Extreme | Experimental |
+
+## 20.4 Testes — o que é simulado, nativo, isolado e integrado
+
+Para não confundir os níveis de evidência, os resultados desta fase (e das anteriores) se dividem em quatro tipos:
+
+- **Testes simulados:** executados no ambiente Linux de implementação, com provedores simulados (mock), relógios controlados e barreiras de sincronização. Cobrem a lógica (vitest 258/258, pytest 87/87, `tsc --noEmit` 0 erros na etapa de implementação da 08.5) e os testes Rust **escritos** — os testes Rust não são considerados aprovados antes da execução no Windows.
+- **Testes nativos:** `cargo test` executado no Windows do Miguel, com o código Rust real compilado (275/275 na homologação da v0.8.5, incluindo os 24 testes novos da 08.5). São eles que validam o comportamento do motor nativo.
+- **Benchmark isolado (nativo):** `benchmark_real_wgc_scenarios` (modo rápido, 43 s) executado via `cargo test`, com WGC/D3D11 reais contra janela externa animada, mas medindo só o processo do teste Rust, com concessão sintética de 1 GiB e sem o aplicativo desktop, o backend Python, a prévia WebView nem o gerenciamento real de recursos. Artefato: `docs/benchmark-fase-08-windows.json` (modo `quick`, v0.8.5). O benchmark completo (~75 min) é a versão longa do mesmo procedimento — ainda pendente.
+- **Homologação integrada:** o aplicativo desktop completo em uso real (backend Python conectado, prévia ativa, janela de teste própria), com consumo medido em todos os processos do Nexa. É o benchmark integrado da seção 20.2.2 — ainda pendente; o benchmark isolado não o substitui.
+
+**Testes adicionais obrigatórios (item 12 do PDF) — registro; execução pendente no Windows do Miguel:** concessão de tentativa desconhecida → rejeitada; concessão após cancelamento → descartada; reutilização de Admission ID → rejeitada; cancelamento durante início → sessão não confirmada indevidamente; concessão de backend desconectado → descartada; resposta antiga após reconexão → descartada; revogação durante publicação visual → resultado invalidado; consulta após revogação → cache indisponível; VRAM concedida abaixo das superfícies existentes → liberação controlada; benchmark release → resultados registrados; estabilidade de 30 minutos → comprovada; benchmark integrado → resultados registrados. A execução e os resultados desses testes pertencem à homologação da v0.8.6 (integração + Windows do Miguel); nenhum resultado foi antecipado aqui.
+
+## 20.5 Versão padronizada (0.8.6)
+
+A padronização da versão 0.8.6 no código (app em `src-tauri/Cargo.toml`, `tauri.conf.json`, `Cargo.lock` — só a entrada do pacote `nexa-ai-player` — rodapé, `appVersion` do relatório de diagnóstico e `CAPTURE_CONTRACT_VERSION` 0.8.6 no Rust e no frontend) faz parte da **integração** desta fase e **não** desta entrega de documentação — nenhum arquivo de código foi tocado aqui. **Não muda nesta versão:** o protocolo Python↔Rust continua `0.8.1` (nenhum envelope mudou) — o backend Python continua se identificando como 0.8.1 e o Rust valida essa versão literalmente na conexão; subir só um dos lados quebraria a conexão, como já ocorria na 0.8.2/0.8.3/0.8.4/0.8.5.
+
+## 20.6 Arquivos alterados/criados (Fase 08.6 — documentação)
+
+Resumo (working tree sobre a base `8975cc7`, sem push nesta etapa — só documentação, nenhum arquivo de código tocado): `docs/relatorio-fase-08.md` (este adendo + resumo consolidado atualizado para v0.8.6 + remoção dos 3 caracteres NUL do adendo de homologação + atualização das pendências da 08.5 + nota de recálculo do SHA-256 do instalador 0.8.5), `RELEASE_NOTES_v0.8.5.md` (remoção dos 3 caracteres NUL + resumo inicial atualizado para a homologação concluída + SHA-256 do instalador 0.8.5 marcado como "a recalcular sobre o instalador real — pendente" + seções de verificação de integridade, medições e pendências atualizadas) e `RELEASE_NOTES_v0.8.6.md` (novo). `docs/benchmark-fase-08-windows.json` **preservado intacto** (zero diff).
+
+## 20.7 Pendências
+
+- **SHA-256 do instalador 0.8.5 a recalcular** sobre o instalador real, no Windows do Miguel (`Get-FileHash "Nexa AI Player_0.8.5_x64-setup.exe" -Algorithm SHA256`) — o hash registrado continha um NUL no início e foi removido sem reconstrução por suposição.
+- **Instalador 0.8.6 e seu SHA-256** — pendentes do build Tauri Windows/NSIS na integração; recálculo com `Get-FileHash "Nexa AI Player_0.8.6_x64-setup.exe" -Algorithm SHA256`.
+- **Benchmark completo** (~75 min, `$env:NEXA_BENCHMARK_MODE = "full"`), **benchmark integrado** (aplicativo desktop completo + backend Python + prévia ativa) e **comparação debug/release** — pendentes no Windows do Miguel; nenhum número inventado. Preservar o JSON do benchmark rápido antes de executar o completo.
+- **Causa da telemetria defasada no Windows do Miguel ainda não determinada a partir daqui** — o diagnóstico por etapas (item 7 da 08.3) continua instrumentado; a recuperação automática a cada 15 s existe, mas não se considera o problema resolvido só por ela — a investigação precisa dos dados do runtime dele.
+- **Interpretação do item 8 a confirmar pelo Miguel:** a flag de informe de telemetria indisponível só muda após sucesso confirmado do IPC (ver seção 18.5); se a intenção era marcar a política conservadora como confirmada mesmo com falha no IPC, ajustar na próxima fase.
+- Se o backend reiniciar com o WebSocket fora do ar, o `resourcesStatus` antigo permanece visível até a próxima carga ou pacote — o hook reporta indisponível (degradado, não bloqueado) até lá.
+- A Fase 09 só é liberada após aprovação (o PDF condiciona a liberação à aprovação desta fase).
+- O checklist de homologação está em `docs/windows.md`.

@@ -167,6 +167,28 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
         // sessão conhecida, nada é aceito.
         const currentSession = get().status?.session_id;
         if (currentSession == null || currentSession !== latestFrame.vision_session_id) return;
+        // Fase 08.6, item 8: descartar eventos antigos já em trânsito.
+        // Mesma sessão de captura: geração processada e sequência são
+        // monótonas — nada igual ou mais antigo que o último quadro
+        // aceito é republicado. Outra sessão de captura: só vale se foi
+        // analisado depois do último aceito (um evento atrasado da
+        // sessão anterior tem `analyzed_at` mais antigo). Não usamos
+        // `status.capture_session_id` aqui: ele só é atualizado quando
+        // um quadro é aceito, então um status defasado travaria o
+        // primeiro evento de uma sessão nova.
+        const prev = get().latestFrame;
+        if (prev != null) {
+          if (prev.capture_session_id === latestFrame.capture_session_id) {
+            if (latestFrame.capture_generation < prev.capture_generation) return;
+            if (
+              latestFrame.capture_generation === prev.capture_generation &&
+              latestFrame.frame_sequence <= prev.frame_sequence
+            )
+              return;
+          } else if (Date.parse(latestFrame.analyzed_at) <= Date.parse(prev.analyzed_at)) {
+            return;
+          }
+        }
         set({ latestFrame });
         void visionService
           .getStatus()

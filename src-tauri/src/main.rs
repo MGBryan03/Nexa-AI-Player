@@ -382,6 +382,10 @@ fn window_get_diagnostics(
 // `capture_note_preview_presented` com identificação OBRIGATÓRIA
 // (item 13) e `capture_set_resource_budget` com identidade da sessão
 // (item 7.2) — 16 comandos de captura.
+// Fase 08.6: +2 comandos (`capture_request_admission` e
+// `capture_cancel_admission`, item 6), `capture_start` com
+// `admission_id` (roteia para `start_with_admission`) e identidade
+// completa obrigatória nas concessões — 18 comandos de captura.
 // ---------------------------------------------------------------------------
 
 /// Converte um erro controlado do Capture Manager em `NativeError`.
@@ -417,13 +421,69 @@ fn capture_start(
     window_id: String,
     config: Option<crate::capture::CaptureConfig>,
     authorized: bool,
+    admission_id: Option<String>,
 ) -> NativeResult<crate::capture::CaptureSessionInfo> {
     check_main(&window)?;
     ready(&runtime)?;
     if window_id.trim().is_empty() {
         return Err(NativeError::invalid("Identificador da janela não pode estar vazio."));
     }
-    manager.start(&window_id, config, authorized).map_err(capture_error)
+    // Fase 08.6 (item 6): o caminho de produção carrega o Admission ID
+    // da tentativa registrada por `capture_request_admission` e roteia
+    // para `start_with_admission` — a concessão negociada é vinculada à
+    // tentativa exata, transferida para a sessão e consumida
+    // definitivamente. Sem `admission_id`, vale o `start` legado (sem
+    // vínculo de admissão: nenhuma tentativa pendente é consumida e
+    // nenhuma concessão pré-sessão vaza para a sessão) — compatibilidade
+    // com o frontend anterior à migração para o fluxo de admissão.
+    match admission_id.as_deref() {
+        Some(id) if !id.trim().is_empty() => manager
+            .start_with_admission(id, &window_id, authorized)
+            .map_err(capture_error),
+        _ => manager.start(&window_id, config, authorized).map_err(capture_error),
+    }
+}
+
+/// Registra uma tentativa única de admissão pré-sessão
+/// (Fase 08.6, item 6): a negociação de orçamento acontece ANTES de
+/// `capture_start` — o frontend registra a tentativa, negocia a
+/// concessão (`capture_set_resource_budget` com o `admission_id`) e
+/// inicia com o mesmo id (`capture_start` com `admission_id`).
+#[tauri::command]
+fn capture_request_admission(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::capture::CaptureManager>>,
+    window_id: String,
+    config: Option<crate::capture::CaptureConfig>,
+    authorized: bool,
+) -> NativeResult<crate::capture::AdmissionInfo> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    if window_id.trim().is_empty() {
+        return Err(NativeError::invalid("Identificador da janela não pode estar vazio."));
+    }
+    manager.request_admission(&window_id, config, authorized).map_err(capture_error)
+}
+
+/// Cancela uma tentativa de admissão pendente (Fase 08.6, item 6): a
+/// reserva negociada para a tentativa é INVALIDADA — a concessão
+/// vinculada não pode mais ser transferida para nenhuma sessão, e um
+/// `capture_start` posterior com esse Admission ID é rejeitado.
+#[tauri::command]
+fn capture_cancel_admission(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::capture::CaptureManager>>,
+    admission_id: String,
+) -> NativeResult<Ack> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    if admission_id.trim().is_empty() {
+        return Err(NativeError::invalid("Admission ID não pode estar vazio."));
+    }
+    manager.cancel_admission(&admission_id).map_err(capture_error)?;
+    Ok(Ack { ok: true })
 }
 
 #[tauri::command]
@@ -726,6 +786,15 @@ fn main() {
             app.manage(vision_manager);
             let bridge = BackendBridge::new();
             let bridge_boot = bridge.clone();
+            // Fase 08.6 (item 7): o Capture Manager valida as concessões
+            // contra a instância do backend VIGENTE, lida do bridge
+            // (`current_backend_session_id()`), e exige identidade
+            // COMPLETA das concessões no caminho de produção
+            // (`backend_session_id` + sessão com geração, ou tentativa
+            // de admissão). Contratos simplificados (sem identidade)
+            // continuam valendo só nos testes Rust.
+            capture_manager.set_backend_bridge(Arc::new(bridge.clone()));
+            capture_manager.set_require_full_grant_identity(true);
             let app_boot = app.handle().clone();
             app.manage(bridge);
             tauri::async_runtime::spawn(async move {
@@ -733,7 +802,7 @@ fn main() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, app_shutdown_outcome, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_post, backend_refresh_hardware, backend_logs, window_list, window_select, window_deselect, window_get_selected, window_refresh, window_get_geometry, window_get_monitors, window_get_status, window_get_diagnostics, capture_get_capabilities, capture_start, capture_stop, capture_pause, capture_resume, capture_get_status, capture_get_statistics, capture_get_config, capture_update_config, capture_get_diagnostics, capture_get_preview_frame, capture_note_preview_presented, capture_report_backend_unavailable, capture_apply_resource_state, capture_set_resource_budget, capture_estimate_session_cost,
+        .invoke_handler(tauri::generate_handler![desktop_diagnostics, storage_read_all, storage_write, set_window_preferences, window_action, app_shutdown_outcome, backend_status, backend_start, backend_stop, backend_restart, backend_fetch, backend_post, backend_refresh_hardware, backend_logs, window_list, window_select, window_deselect, window_get_selected, window_refresh, window_get_geometry, window_get_monitors, window_get_status, window_get_diagnostics, capture_get_capabilities, capture_start, capture_request_admission, capture_cancel_admission, capture_stop, capture_pause, capture_resume, capture_get_status, capture_get_statistics, capture_get_config, capture_update_config, capture_get_diagnostics, capture_get_preview_frame, capture_note_preview_presented, capture_report_backend_unavailable, capture_apply_resource_state, capture_set_resource_budget, capture_estimate_session_cost,
             vision_commands::vision_get_status,
             vision_commands::vision_start,
             vision_commands::vision_stop,

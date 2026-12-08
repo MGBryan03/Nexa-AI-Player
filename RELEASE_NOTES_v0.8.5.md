@@ -2,10 +2,10 @@
 
 **Data:** 2026-12-08
 **Plataforma:** Windows x64 (NSIS Setup)
-**Artefato:** `Nexa AI Player_0.8.5_x64-setup.exe` — **pendente** (tamanho a preencher após o build)
-**SHA-256:** **pendente** (hash a preencher após o build)
+**Artefato:** `Nexa AI Player_0.8.5_x64-setup.exe` — **gerado** (3.918.615 bytes, 3,74 MiB)
+**SHA-256:** **a recalcular sobre o instalador real — pendente**
 
-> **Nota:** o build Tauri (alvo Windows NSIS) não foi executado nesta etapa — o ambiente de implementação é Linux e não possui `cargo`/toolchain Rust nem alvo Windows. O artefato e o hash serão preenchidos após o build na máquina Windows. Nada aqui foi inventado: sem build, não há tamanho nem hash.
+> **Nota:** o build Tauri (alvo Windows NSIS) não foi executado na etapa de implementação — o ambiente de implementação é Linux e não possui `cargo`/toolchain Rust nem alvo Windows. O build foi executado depois pelo Miguel no Windows, na homologação (commit `8975cc7`): o instalador **foi gerado** (3.918.615 bytes, 3,74 MiB). O SHA-256 registrado no adendo de homologação continha um caractere NUL no início do hash e não pode ser confiado: o valor foi removido, **não** foi reconstruído por suposição, e está pendente de recálculo sobre o instalador real (ver seção "Homologação Física no Windows — v0.8.5" e o comando de recálculo). Nada aqui foi inventado: sem recálculo, não há hash verificado.
 
 ---
 
@@ -83,19 +83,21 @@ A v0.8.4 deixou as garantias operacionais efetivas na prática e foi homologada 
 
 ## Verificação de Integridade (PowerShell)
 
-**Pendente** — sem artefato nesta etapa (build Tauri Windows não executado aqui). Após o build, preencher:
+**Instalador gerado; hash pendente de recálculo** — o instalador `Nexa AI Player_0.8.5_x64-setup.exe` (3.918.615 bytes, 3,74 MiB) foi gerado pelo Miguel no Windows (homologação, commit `8975cc7`). O SHA-256 registrado no adendo de homologação continha um caractere NUL no início e foi removido sem reconstrução por suposição. Recalcular sobre o instalador real, no Windows do Miguel:
 
 ```powershell
-(Get-FileHash "Nexa AI Player_0.8.5_x64-setup.exe" -Algorithm SHA256).Hash -eq "<SHA-256 do build>"
+Get-FileHash "Nexa AI Player_0.8.5_x64-setup.exe" -Algorithm SHA256
 ```
+
+Após o recálculo, registrar o hash aqui e na seção "Homologação Física no Windows — v0.8.5" de `docs/relatorio-fase-08.md`.
 
 ## Medições
 
-Ver `docs/relatorio-fase-08.md` (adendo da v0.8.5) — diagnóstico completo, o que mudou por arquivo, resultados reais desta etapa (vitest, tsc, eslint, pytest, build do frontend desktop) e a homologação pendente. As medições reais da homologação da v0.8.4 (seção 18.12 do relatório) continuam válidas como referência: inicialização 211,92 ms; Minimal 10,0 FPS; Low 15,09 FPS com todas as metas batidas; Balanced 23,59 FPS; High 23,53 FPS; Extreme 16,44 FPS — teto efetivo ~23–24 FPS em build debug; zero sessões abandonadas; zero consumidores experimentais. As medições da v0.8.5 só podem ser feitas no Windows do Miguel (hardware i7-11800H / GTX 1650 / 8 GB RAM) — **nenhum número foi inventado**. O perfil Extreme permanece experimental; não é preciso atingir 60 FPS para aprovar a infraestrutura, desde que os limites efetivamente suportados sejam documentados.
+Ver `docs/relatorio-fase-08.md` (adendo da v0.8.5 e seção "Homologação Física no Windows — v0.8.5") — diagnóstico completo, o que mudou por arquivo, resultados reais desta etapa (vitest, tsc, eslint, pytest, build do frontend desktop) e a homologação executada pelo Miguel no Windows (commit `8975cc7`): `cargo test` 275/275, vitest 258/258, pytest 87/87, `tsc --noEmit` 0 erros; benchmark rápido WGC/D3D11 — inicialização 199,17 ms; Minimal 10,15 FPS recebidos (10,01 processados); Low 15,1 FPS recebidos (15,01 processados); Balanced 24,12 FPS recebidos (24,17 processados); High 24,11 FPS recebidos (24,10 processados); Extreme 16,88 FPS; estabilidade Balanced 24,29 FPS — teto efetivo ~24 FPS em build debug. As medições reais da homologação da v0.8.4 (seção 18.12 do relatório) continuam válidas como referência: inicialização 211,92 ms; Minimal 10,0 FPS; Low 15,09 FPS com todas as metas batidas; Balanced 23,59 FPS; High 23,53 FPS; Extreme 16,44 FPS — teto efetivo ~23–24 FPS em build debug; zero sessões abandonadas; zero consumidores experimentais. **Nenhum número foi inventado.** O perfil Extreme permanece experimental; não é preciso atingir 60 FPS para aprovar a infraestrutura, desde que os limites efetivamente suportados sejam documentados.
 
 ## Pendências conhecidas (não bloqueiam o uso)
 
-* **`cargo test` (incluindo os 24 testes Rust novos), `cargo check --locked`, build Tauri Windows/NSIS + SHA-256, testes de integração no Windows e benchmark rápido/completo** — pendentes da homologação do Miguel; nenhum número inventado.
+* **SHA-256 do instalador 0.8.5 a recalcular** — o instalador foi gerado (3.918.615 bytes, 3,74 MiB), mas o hash registrado continha um caractere NUL no início e foi removido sem reconstrução por suposição; recalcular com `Get-FileHash "Nexa AI Player_0.8.5_x64-setup.exe" -Algorithm SHA256` sobre o instalador real (ver "Verificação de Integridade"). A homologação da v0.8.5 foi concluída pelo Miguel (commit `8975cc7`): `cargo test` 275/275, `cargo check --locked` OK, build Tauri Windows/NSIS, testes de integração e benchmark rápido executados — ver seção "Homologação Física no Windows — v0.8.5". Restam pendentes (Fase 08.6, item 10): benchmark completo, benchmark integrado e comparação debug/release.
 * **Causa da telemetria defasada no Windows do Miguel ainda não determinada a partir daqui** — o diagnóstico por etapas (item 7 da 08.3) continua instrumentado; a recuperação automática a cada 15 s existe, mas o problema não se considera resolvido só por ela.
 * **Interpretação do item 8 a confirmar pelo Miguel:** a flag de informe de telemetria indisponível só muda após sucesso confirmado do IPC (ver seção 18.5 do relatório); se a intenção era marcar a política conservadora como confirmada mesmo com falha no IPC, ajustar na próxima fase.
 * Se o backend reiniciar com o WebSocket fora do ar, o `resourcesStatus` antigo permanece visível até a próxima carga ou pacote — o hook reporta indisponível (degradado, não bloqueado) até lá.
@@ -105,10 +107,16 @@ Ver `docs/relatorio-fase-08.md` (adendo da v0.8.5) — diagnóstico completo, o 
 ## Homologação Física no Windows — v0.8.5 (Definitiva)
 
 - **Sistema Operacional / Toolchain:** Windows 10.0.26300 x64 · WebView2 158.0.4370.61 · MSVC 2026 · rustc 1.100.1 · Tauri 2.13.0 · Bun 1.4.5
-- **Suítes automatizadas:** Rust (275 passed; 0 failed), Frontend Vitest (258 passed; 0 failed), Python Pytest (87 passed; 0 failed), 	sc --noEmit (  erros).
+- **Suítes automatizadas:** Rust (275 passed; 0 failed), Frontend Vitest (258 passed; 0 failed), Python Pytest (87 passed; 0 failed), tsc --noEmit (0 erros).
 - **Artefato Instalador NSIS:** Nexa AI Player_0.8.5_x64-setup.exe
   - **Tamanho:** 3.918.615 bytes (3,74 MiB)
-  - **SHA-256:**  6596E3BEFA45DFCBF3D517301099EC1072205F76F76C646D89C724FEDFF57AD
+  - **SHA-256:** a recalcular sobre o instalador real — pendente
+
+> **Nota (Fase 08.6, item 11):** o SHA-256 registrado acima continha um caractere NUL no início do hash e não pode ser confiado — o valor foi removido e **não** foi reconstruído por suposição. O instalador 0.8.5 **foi gerado** pelo Miguel (3.918.615 bytes, 3,74 MiB); só o hash está pendente de recálculo sobre o instalador real:
+>
+> ```powershell
+> Get-FileHash "Nexa AI Player_0.8.5_x64-setup.exe" -Algorithm SHA256
+> ```
 
 | Indicador | Meta | Valor medido (WGC nativo v0.8.5) | Status |
 |---|---|---|---|
@@ -119,4 +127,4 @@ Ver `docs/relatorio-fase-08.md` (adendo da v0.8.5) — diagnóstico completo, o 
 | Latência de processamento (Low) | < 20 ms | **19,86 ms** (16,68 ms em Minimal) | Aprovado |
 | CPU adicional — Low | < 5 p.p. | **+2,61 p.p.** (+1,42 p.p. em Minimal) | Aprovado |
 | RAM adicional — Low | < 50 MB | **+37,47 MB** (+36,98 MB em Minimal) | Aprovado |
-| Sessões abandonadas |   | **0** | Aprovado |
+| Sessões abandonadas | 0 | **0** | Aprovado |

@@ -1214,6 +1214,32 @@ impl BackendBridge {
         Self::build_snapshot_locked(&guard, self.port, self.timing.telemetry_stale_after)
     }
 
+    /// Instância do backend AUTENTICADA e ATUALMENTE CONECTADA
+    /// (Fase 08.6, item 7) — o Backend Session ID VIGENTE.
+    ///
+    /// Devolve `Some(instance_id)` SOMENTE quando há sessão ativa com
+    /// `instance_id` conhecido E o estado é `Connected`: a instância
+    /// vigente é a da conexão atual, confirmada pelo ciclo de conexão
+    /// do backend (o `instance_id` só é conhecido após o handshake de
+    /// saúde com o backend). `None` quando desconectado, reconectando,
+    /// sem sessão ativa ou sem identidade confirmada.
+    ///
+    /// É ESTA a fonte da verdade sobre "qual instância está conectada
+    /// agora" — nunca o histórico de instâncias que já concederam algo.
+    /// Uma concessão que chegue com outro identificador, ou quando não
+    /// há instância vigente, não pode ser validada contra a instância
+    /// atual e é descartada pelo Capture Manager. A troca de instância
+    /// é confirmada pelo ciclo de conexão do backend (uma nova conexão
+    /// com handshake), não pela chegada de uma concessão com outro
+    /// identificador.
+    pub fn current_backend_session_id(&self) -> Option<String> {
+        let guard = self.inner.lock().ok()?;
+        if guard.state != ConnectionState::Connected {
+            return None;
+        }
+        guard.active_session.as_ref()?.instance_id.clone()
+    }
+
     pub fn recent_logs(&self, limit: usize) -> Vec<BackendLogEntry> {
         let guard = self.inner.lock().unwrap();
         let take = limit.clamp(1, MAX_LOG_ENTRIES);

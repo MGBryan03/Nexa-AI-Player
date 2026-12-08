@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { z } from "zod";
 import { isTauriRuntime } from "@/shared/backendBridge";
 import {
+  AdmissionInfoSchema,
   BudgetApplicationResultSchema,
   CaptureBudgetIdentitySchema,
   CaptureCapabilitiesSchema,
@@ -19,6 +20,7 @@ import {
   SessionCostEstimateSchema,
 } from "@/shared/captureContracts";
 import type {
+  AdmissionInfo,
   CaptureBudgetIdentity,
   PreviewConfirmation,
   SessionCostEstimate,
@@ -40,18 +42,27 @@ import type {
 /**
  * Fase 08.1 — sem fallback HTTP e sem comando genérico.
  *
- * Os dezesseis comandos IPC (`capture_get_capabilities`, `capture_start`,
+ * Os dezoito comandos IPC (`capture_get_capabilities`, `capture_start`,
  * `capture_stop`, `capture_pause`, `capture_resume`, `capture_get_status`,
  * `capture_get_statistics`, `capture_get_config`, `capture_update_config`,
  * `capture_get_diagnostics`, `capture_get_preview_frame`,
  * `capture_apply_resource_state`, `capture_note_preview_presented`,
  * `capture_report_backend_unavailable`, `capture_set_resource_budget`,
- * `capture_estimate_session_cost`) são os únicos pontos de entrada do
+ * `capture_estimate_session_cost`, `capture_request_admission`,
+ * `capture_cancel_admission`) são os únicos pontos de entrada do
  * Capture Manager. No ambiente web o backend nativo não existe: as
  * chamadas falham explicitamente com `CaptureUnavailableError` em vez de
  * tentar um HTTP sem autenticação. Todas as respostas passam por
  * validação Zod; payloads inválidos são rejeitados em vez de sofrerem
  * cast genérico (`as T`).
+ *
+ * Fase 08.6 (item 6) — `capture_request_admission` e
+ * `capture_cancel_admission` estão registrados como comandos Tauri
+ * em `src-tauri/src/main.rs`; `capture_start` envia `admission_id`
+ * quando a tentativa foi registrada no Rust e o comando Rust roteia
+ * para `start_with_admission` nesse caso; sem o parâmetro, vale o
+ * `start` legado — que NÃO consome nenhuma tentativa pendente
+ * (a criação e o consumo implícitos foram removidos).
  *
  * Nenhum quadro trafega por eventos JSON: a prévia é servida sob demanda
  * por `capture_get_preview_frame` como bytes brutos (`tauri::ipc::Response`,
@@ -232,10 +243,70 @@ export const captureService = {
   getCapabilities: (): Promise<CaptureCapabilities> =>
     invokeCaptureCommand("capture_get_capabilities", {}, CaptureCapabilitiesSchema),
 
+  /**
+   * Fase 08.6 (item 6) — registra a tentativa de admissão no Rust
+   * ANTES da negociação (`CaptureManager::request_admission`): vincula
+   * janela + configuração solicitada e devolve o Admission ID cunhado
+   * pelo Rust com o custo estimado nas dimensões nativas. Sem esse
+   * registro não há concessão vinculada nem início com Admission ID.
+   */
+  requestAdmission: async (
+    windowId: string,
+    config: CaptureConfig | null,
+    authorized: boolean,
+  ): Promise<AdmissionInfo> => {
+    assertWindowId(windowId);
+    if (!authorized) {
+      throw new CaptureContractError(
+        "capture_request_admission",
+        "a captura exige autorização explícita do usuário",
+      );
+    }
+    if (config !== null) {
+      const checked = CaptureConfigSchema.safeParse(config);
+      if (!checked.success) {
+        throw new CaptureContractError(
+          "capture_request_admission",
+          `configuração inválida: ${checked.error.issues.map((i) => i.message).join("; ")}`,
+        );
+      }
+    }
+    return invokeCaptureCommand(
+      "capture_request_admission",
+      { windowId, config, authorized },
+      AdmissionInfoSchema,
+    );
+  },
+
+  /**
+   * Fase 08.6 (item 6) — cancela a tentativa de admissão pendente no
+   * Rust (`CaptureManager::cancel_admission`): a reserva negociada para
+   * a tentativa é INVALIDADA e a concessão vinculada não pode mais ser
+   * transferida para nenhuma sessão. Tentativa desconhecida ou já
+   * consumida/invalidada → erro do Rust (quem chama ignora: a
+   * invalidação local já vale para o fluxo em voo).
+   */
+  cancelAdmission: (admissionId: string): Promise<void> => {
+    if (typeof admissionId !== "string" || admissionId.trim() === "") {
+      return Promise.reject(
+        new CaptureContractError(
+          "capture_cancel_admission",
+          "identificador da tentativa não pode estar vazio",
+        ),
+      );
+    }
+    return invokeCaptureCommand(
+      "capture_cancel_admission",
+      { admission_id: admissionId },
+      NativeAckSchema,
+    );
+  },
+
   startCapture: async (
     windowId: string,
     config: CaptureConfig | null,
     authorized: boolean,
+    admissionId?: string,
   ): Promise<CaptureSessionInfo> => {
     assertWindowId(windowId);
     if (!authorized) {
@@ -244,11 +315,17 @@ export const captureService = {
         "a captura exige autorização explícita do usuário",
       );
     }
-    return invokeCaptureCommand(
-      "capture_start",
-      { windowId, config, authorized },
-      CaptureSessionInfoSchema,
-    );
+    // Fase 08.6 (item 6) — com Admission ID de tentativa registrada no
+    // Rust, o comando roteia para `start_with_admission`: a tentativa
+    // precisa existir, ser da mesma janela e ainda estar pendente, e é
+    // consumida definitivamente (sucesso ou falha). Sem o parâmetro,
+    // vale o `start` legado, que não consome nenhuma tentativa
+    // pendente (consumo implícito removido).
+    const params: Record<string, unknown> = { windowId, config, authorized };
+    if (typeof admissionId === "string" && admissionId.trim() !== "") {
+      params["admission_id"] = admissionId;
+    }
+    return invokeCaptureCommand("capture_start", params, CaptureSessionInfoSchema);
   },
 
   stopCapture: (): Promise<void> =>

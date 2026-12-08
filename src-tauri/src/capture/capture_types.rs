@@ -18,8 +18,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Versão do contrato de captura (padronizada com a versão do app, 0.8.5).
-pub const CAPTURE_CONTRACT_VERSION: &str = "0.8.5";
+/// Versão do contrato de captura (padronizada com a versão do app, 0.8.6).
+pub const CAPTURE_CONTRACT_VERSION: &str = "0.8.6";
 
 /// Buffers de aplicação por padrão (item 24: até 3 por padrão).
 pub const DEFAULT_BUFFER_SLOTS: usize = 3;
@@ -485,6 +485,34 @@ pub struct AdmissionInfo {
     pub requested: CaptureConfig,
     pub ram_bytes: u64,
     pub vram_bytes: u64,
+}
+
+/// Identidade LEVE do quadro mais recente para um consumidor
+/// (Fase 08.6, item 8 — interface do Vision Manager).
+///
+/// É a identidade SEM pixels: o consumidor (Vision Manager) valida a
+/// identidade do quadro que já tem em mãos sem clonar outro quadro
+/// inteiro só para verificar se ele ainda é o vigente. Os campos são
+/// os da sessão ativa + o quadro mais recente retido no buffer:
+/// - `capture_session_id` / `session_generation`: a sessão que produziu
+///   o quadro;
+/// - `processed_generation`: a geração do pipeline de processamento
+///   (resolução de saída) do quadro — uma mudança só na resolução de
+///   saída invalida o quadro anterior sem recriar o frame pool;
+/// - `frame_sequence`: a sequência do quadro mais recente retido;
+/// - `authorized`: a autorização VIGENTE segundo o portão central
+///   (`authorize_frame_delivery`): `true` só quando a sessão está em
+///   CAPTURING, sem revogação e com a seleção ainda válida. Uma
+///   identidade com `authorized: false` continua identificando o
+///   quadro — para que o consumidor invalide resultados pendentes —
+///   mas nenhum resultado derivado dela pode ser publicado.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsumerFrameIdentity {
+    pub capture_session_id: String,
+    pub session_generation: u64,
+    pub processed_generation: u64,
+    pub frame_sequence: u64,
+    pub authorized: bool,
 }
 
 /// Metadados estruturados de um quadro capturado (item 12).
