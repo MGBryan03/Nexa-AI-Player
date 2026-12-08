@@ -66,7 +66,7 @@ function buildPreviewResponse(
 }
 
 const statusPayload = {
-  contract_version: "0.8.2",
+  contract_version: "0.8.3",
   state: "CAPTURING",
   session: {
     session_id: "cap-1",
@@ -211,11 +211,21 @@ describe("captureService — IPC tipado da Fase 08", () => {
     await expect(captureService.getPreviewFrame()).rejects.toThrow(/truncada/);
   });
 
-  it("invoca capture_note_preview_presented e capture_report_backend_unavailable", async () => {
+  it("invoca capture_note_preview_presented com a identidade completa do quadro (Fase 08.3, item 13)", async () => {
     native();
     invoke.mockResolvedValueOnce(null);
-    await captureService.notePreviewPresented(7);
-    expect(invoke).toHaveBeenCalledWith("capture_note_preview_presented", { sequence: 7 });
+    await captureService.notePreviewPresented({
+      sequence: 7,
+      session_id: "cap-1",
+      session_generation: 1,
+      config_generation: 2,
+    });
+    expect(invoke).toHaveBeenCalledWith("capture_note_preview_presented", {
+      sequence: 7,
+      session_id: "cap-1",
+      session_generation: 1,
+      config_generation: 2,
+    });
 
     invoke.mockResolvedValueOnce({ ok: true });
     await captureService.reportBackendUnavailable(true);
@@ -227,6 +237,25 @@ describe("captureService — IPC tipado da Fase 08", () => {
     await captureService.reportBackendUnavailable(false);
     expect(invoke).toHaveBeenCalledWith("capture_report_backend_unavailable", {
       unavailable: false,
+    });
+  });
+
+  it("invoca capture_set_resource_budget com a concessão em bytes (Fase 08.3, item 10)", async () => {
+    native();
+    invoke.mockResolvedValueOnce(statusPayload);
+    const status = await captureService.setResourceBudget(50 * 1024 * 1024, 12 * 1024 * 1024);
+    expect(invoke).toHaveBeenCalledWith("capture_set_resource_budget", {
+      ram_bytes: 52428800,
+      vram_bytes: 12582912,
+    });
+    expect(status.state).toBe("CAPTURING");
+
+    // Concessão desconhecida: null (nunca zero) é repassado como None.
+    invoke.mockResolvedValueOnce(statusPayload);
+    await captureService.setResourceBudget(null, null);
+    expect(invoke).toHaveBeenCalledWith("capture_set_resource_budget", {
+      ram_bytes: null,
+      vram_bytes: null,
     });
   });
 

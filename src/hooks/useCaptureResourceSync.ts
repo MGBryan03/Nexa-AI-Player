@@ -6,8 +6,8 @@ import type { ResourceOperationalState } from "@/shared/backendBridge";
 import type { ResourcePressure } from "@/types/capture";
 
 /**
- * Fase 08.1 — sincroniza o estado operacional do backend (item 11) com o
- * Capture Manager.
+ * Fase 08.3 (itens 6 e 7) — sincroniza o estado operacional do backend
+ * (item 11) com o Capture Manager.
  *
  * Monta no AppShell, ao lado do `useWindowResourceSync`. O backend emite
  * `operational_state` em `resourcesStatus`; aqui ele é aplicado como
@@ -15,19 +15,23 @@ import type { ResourcePressure } from "@/types/capture";
  * pausa manual ou a revogação de autorização nunca é anulada
  * automaticamente.
  *
- * Comportamento conservador quando o backend está desconectado: sem
- * `resourcesStatus` ou com telemetria defasada (`isResourcesStale()`), o
- * hook avisa o Capture Manager com `capture_report_backend_unavailable`
- * (`unavailable: true`) e NÃO aplica NORMAL — um NORMAL inventado
- * esconderia a falta de telemetria. Quando a telemetria volta, reporta
- * `unavailable: false` e aplica o `operational_state` real.
+ * Três coisas distintas, nunca misturadas:
+ * - condição operacional do Resource Engine (`operational_state` real);
+ * - disponibilidade da telemetria (status ausente ou defasado);
+ * - configuração efetiva da captura (vive no Capture Manager / Rust).
+ * A falta de telemetria NÃO vira estado operacional inventado: sem
+ * `resourcesStatus` ou com telemetria defasada, o hook avisa o Capture
+ * Manager com `capture_report_backend_unavailable` (`unavailable: true`)
+ * e NÃO aplica NORMAL.
  *
  * v0.8.2 (modo degradado): o aviso acima continua verdadeiro, mas o
  * Capture Manager NÃO bloqueia mais o início da captura nem suspende a
  * sessão ativa só por falta de telemetria — o espelhamento é nativo
  * (WGC) e funciona sem o backend Python. O bloqueio continua valendo
  * apenas para pressão crítica confirmada. A interface exibe o aviso a
- * partir de `CaptureStatus.telemetry_unavailable`.
+ * partir de `CaptureStatus.telemetry_unavailable`. O modo degradado
+ * continua existindo; a correção da 08.3 é sobre a fidelidade do estado,
+ * não sobre voltar a bloquear o espelhamento por falta de telemetria.
  *
  * v0.8.2 (carga do status): a Central de captura nunca carregava o
  * status de recursos — `refreshResources()` só era chamado pela
@@ -35,40 +39,40 @@ import type { ResourcePressure } from "@/types/capture";
  * nesta página e o hook reportava "backend indisponível" mesmo com o
  * backend conectado. Com o backend conectado e sem status, este hook
  * dispara uma carga HTTP (uma vez por sessão de backend).
+ *
+ * v0.8.3 (item 6): o estado operacional real é preservado (identidade
+ * 1:1 — sem converter INITIALIZING em NORMAL, PAUSED em nada ou ERROR
+ * em DEGRADED). O Rust já aceita os oito estados e tem tratamento
+ * específico para ERROR, que deve impedir captura insegura. As chamadas
+ * IPC são serializadas na ordem de emissão (resposta atrasada nunca
+ * reordena a aplicação) e o último estado aplicado só é atualizado após
+ * sucesso confirmado; em caso de falha, novas tentativas controladas
+ * (backoff, no máximo 3) são agendadas enquanto o estado desejado não
+ * mudar.
+ *
+ * v0.8.3 (item 7): enquanto a telemetria está defasada, o hook tenta a
+ * recuperação automática (re-solicitar o status) em intervalo fixo, com
+ * cooldown na store — independente da página aberta, pois o hook é
+ * montado no AppShell.
  */
+
+/** Tentativas de sincronização por estado desejado (além da primeira). */
+const MAX_SYNC_RETRIES = 3;
+/** Backoff entre tentativas (ms). */
+const SYNC_RETRY_DELAYS_MS = [250, 500, 1000] as const;
+/** Intervalo de recuperação da telemetria enquanto defasada (ms). */
+const TELEMETRY_RECOVERY_INTERVAL_MS = 15000;
 
 /**
  * Mapeia o estado operacional do backend Python para a pressão de recursos
- * do Capture Manager. Os cinco estados diretos passam como estão; os
- * demais existem no enum Rust, mas a tradução aqui é uma escolha
- * deliberada (não um mapeamento 1:1):
- * - `INITIALIZING`: nenhuma pressão medida ainda — trata como NORMAL.
- * - `PAUSED`: motor de recursos pausado não emite pressão nova — não
- *   aplica nada (`null`) e mantém o último estado aplicado.
- * - `ERROR`: backend em erro — pressão conservadora (DEGRADED), sem
- *   suspender a captura por conta própria.
+ * do Capture Manager. Identidade 1:1 deliberada (Fase 08.3, item 6): o
+ * enum Rust já aceita os oito estados, então nenhuma conversão é feita —
+ * em especial, `INITIALIZING` NÃO vira `NORMAL`, `PAUSED` é aplicado
+ * (não ignorado) e `ERROR` NÃO vira `DEGRADED` (o Rust tem tratamento
+ * específico para ERROR, que deve impedir uma captura insegura).
  */
-export function mapOperationalStateToPressure(
-  state: ResourceOperationalState,
-): ResourcePressure | null {
-  switch (state) {
-    case "NORMAL":
-      return "NORMAL";
-    case "CONSTRAINED":
-      return "CONSTRAINED";
-    case "DEGRADED":
-      return "DEGRADED";
-    case "CRITICAL":
-      return "CRITICAL";
-    case "RECOVERING":
-      return "RECOVERING";
-    case "INITIALIZING":
-      return "NORMAL";
-    case "PAUSED":
-      return null;
-    case "ERROR":
-      return "DEGRADED";
-  }
+export function mapOperationalStateToPressure(state: ResourceOperationalState): ResourcePressure {
+  return state;
 }
 
 export function useCaptureResourceSync(): void {
@@ -76,11 +80,26 @@ export function useCaptureResourceSync(): void {
   const resourcesStatus = useBackendStore((state) => state.resourcesStatus);
   const resourcesLoading = useBackendStore((state) => state.resourcesLoading);
   const refreshResources = useBackendStore((state) => state.refreshResources);
+  const recoverResourceTelemetry = useBackendStore((state) => state.recoverResourceTelemetry);
   const backendStale = useBackendStore((state) => state.isResourcesStale());
   const applyResourceState = useCaptureStore((state) => state.applyResourceState);
   const lastApplied = useRef<ResourcePressure | null>(null);
   const lastReportedUnavailable = useRef<boolean | null>(null);
   const lastRefreshForSession = useRef<string | null>(null);
+  /** Sequência das tentativas de sincronização (descarta resposta atrasada). */
+  const syncSeq = useRef(0);
+  const retryTimer = useRef<number | null>(null);
+  /** Cadeia que serializa as chamadas IPC deste hook na ordem de emissão. */
+  const ipcChain = useRef(Promise.resolve());
+
+  const enqueueIpc = <T>(fn: () => Promise<T>): Promise<T> => {
+    const p = ipcChain.current.then(fn, fn);
+    ipcChain.current = p.then(
+      () => undefined,
+      () => undefined,
+    );
+    return p;
+  };
 
   // v0.8.2: com o backend conectado e sem status de recursos, carrega o
   // status via HTTP (uma vez por sessão de backend). Sem isso, a Central
@@ -94,27 +113,84 @@ export function useCaptureResourceSync(): void {
     void refreshResources();
   }, [snapshot, resourcesStatus, resourcesLoading, refreshResources]);
 
+  // v0.8.3 (item 7): recuperação automática da telemetria enquanto
+  // defasada — re-solicita o status em intervalo fixo, com cooldown na
+  // store. Não depende da Central de captura estar aberta: este hook é
+  // montado no AppShell. A primeira tentativa após ficar defasado ocorre
+  // no primeiro intervalo (a carga inicial de status nulo é o efeito
+  // acima, uma vez por sessão).
+  useEffect(() => {
+    if (snapshot.state !== "CONNECTED" || !backendStale) return;
+    const timer = window.setInterval(() => {
+      recoverResourceTelemetry();
+    }, TELEMETRY_RECOVERY_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [snapshot, backendStale, recoverResourceTelemetry]);
+
   useEffect(() => {
     const unavailable = resourcesStatus === null || backendStale;
     if (unavailable) {
       // Backend desconectado ou telemetria defasada: avisa o Capture
       // Manager (uma vez por transição) e não aplica estado algum — em
-      // especial, nunca aplica um NORMAL sem dado real.
+      // especial, nunca aplica um NORMAL sem dado real. A tentativa de
+      // sincronização pendente é invalidada: o estado desejado deixou de
+      // ser confiável.
+      syncSeq.current += 1;
+      if (retryTimer.current !== null) {
+        window.clearTimeout(retryTimer.current);
+        retryTimer.current = null;
+      }
       if (lastReportedUnavailable.current !== true) {
         lastReportedUnavailable.current = true;
         // Sem telemetria não há estado para reaplicar quando ela voltar.
         lastApplied.current = null;
-        void captureService.reportBackendUnavailable(true).catch(() => {});
+        void enqueueIpc(() => captureService.reportBackendUnavailable(true)).catch(() => {});
       }
       return;
     }
     if (lastReportedUnavailable.current !== false) {
       lastReportedUnavailable.current = false;
-      void captureService.reportBackendUnavailable(false).catch(() => {});
+      void enqueueIpc(() => captureService.reportBackendUnavailable(false)).catch(() => {});
     }
-    const pressure = mapOperationalStateToPressure(resourcesStatus.operational_state);
-    if (pressure === null || pressure === lastApplied.current) return;
-    lastApplied.current = pressure;
-    void applyResourceState(pressure);
+    const desired = mapOperationalStateToPressure(resourcesStatus.operational_state);
+    if (desired === lastApplied.current) return;
+    const seq = ++syncSeq.current;
+    let cancelled = false;
+    const scheduleRetry = (attempt: number) => {
+      if (attempt >= MAX_SYNC_RETRIES) return;
+      const delay = SYNC_RETRY_DELAYS_MS[Math.min(attempt, SYNC_RETRY_DELAYS_MS.length - 1)];
+      retryTimer.current = window.setTimeout(() => {
+        if (cancelled || seq !== syncSeq.current) return;
+        run(attempt + 1);
+      }, delay);
+    };
+    const run = (attempt: number) => {
+      void enqueueIpc(() => applyResourceState(desired)).then(
+        (ok) => {
+          // Resposta atrasada (estado desejado já mudou) ou efeito
+          // desmontado/trocado: ignora — nunca atualiza `lastApplied`
+          // com um sucesso que não é do estado corrente.
+          if (cancelled || seq !== syncSeq.current) return;
+          if (ok) {
+            // Só após sucesso confirmado o estado passa a "aplicado".
+            lastApplied.current = desired;
+            return;
+          }
+          scheduleRetry(attempt);
+        },
+        () => {
+          if (cancelled || seq !== syncSeq.current) return;
+          scheduleRetry(attempt);
+        },
+      );
+    };
+    run(0);
+    return () => {
+      cancelled = true;
+      if (retryTimer.current !== null) {
+        window.clearTimeout(retryTimer.current);
+        retryTimer.current = null;
+      }
+    };
   }, [resourcesStatus, backendStale, applyResourceState]);
 }

@@ -30,6 +30,12 @@ pub enum CaptureErrorKind {
     InitializationFailed,
     /// Quadro com formato inválido — descartado, não propagado (item 25).
     InvalidFrame,
+    /// Falha do frame pool do provedor sem dispositivo removido
+    /// (Fase 08.3, item 12): ausência temporária de quadro NÃO é este
+    /// erro — é `Ok(None)`; `PoolError` é uma falha real do pool, que
+    /// exige diagnóstico, recuperação limitada ou encerramento
+    /// controlado, nunca silêncio.
+    PoolError,
     /// Nenhuma sessão ativa.
     SessionNotFound,
     /// Já existe uma sessão ativa (item 25: inicializações simultâneas →
@@ -83,6 +89,10 @@ impl CaptureError {
 
     pub fn invalid_frame(detail: impl Into<String>) -> Self {
         Self::new(CaptureErrorKind::InvalidFrame, detail)
+    }
+
+    pub fn pool_error(detail: impl Into<String>) -> Self {
+        Self::new(CaptureErrorKind::PoolError, detail)
     }
 
     pub fn session_not_found() -> Self {

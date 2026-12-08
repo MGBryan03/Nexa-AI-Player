@@ -58,6 +58,17 @@ pub trait CaptureSessionHandle: Send {
     fn native_bytes(&self) -> u64 {
         0
     }
+    /// ContentSize divergente informado pelo provedor (Fase 08.3,
+    /// item 11): o tamanho real do conteúdo difere do tamanho
+    /// configurado do frame pool — sinal de NECESSIDADE de
+    /// redimensionamento, diferente de um quadro inválido isolado.
+    /// `None` = sem divergência pendente. Não consome o sinal: o
+    /// manager o consulta na rejeição de quadros e no tick (nova
+    /// tentativa após backoff); o provedor o limpa quando o ContentSize
+    /// volta a coincidir ou quando reconfigura.
+    fn pending_resize(&self) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 /// Provedor de captura (WGC no Windows, simulado nos testes).
@@ -121,6 +132,23 @@ pub struct MockCaptureConfig {
     /// Fase 08.1 (item 9/17): os quadros carregam a geração ANTERIOR à
     /// reconfiguração (quadro de configuração antiga — deve ser descartado).
     pub stale_generation: bool,
+    /// Fase 08.3 (item 11): o ContentSize real do provedor diverge das
+    /// dimensões configuradas da sessão — o provedor sinaliza a
+    /// necessidade de redimensionamento (`pending_resize`) e emite
+    /// quadros nestas dimensões até a reconfiguração.
+    pub content_size: Option<(u32, u32)>,
+    /// Fase 08.3 (item 12): `try_next_frame` devolve erro de pool
+    /// (`PoolError`, sem dispositivo removido) estas vezes seguidas,
+    /// antes de voltar a entregar quadros — simula falha transitória do
+    /// frame pool.
+    pub pool_errors: usize,
+    /// Fase 08.3 (item 12): `try_next_frame` devolve erro de pool
+    /// SEMPRE (falha persistente) — simula pool emperrado.
+    pub persistent_pool_errors: bool,
+    /// Fase 08.3 (item 12): atraso simulado em cada `try_next_frame`
+    /// (ms) — simula operação gráfica ativa/lenta durante o
+    /// encerramento.
+    pub poll_delay_ms: u64,
 }
 
 impl Default for MockCaptureConfig {
@@ -133,6 +161,10 @@ impl Default for MockCaptureConfig {
             fail_reconfigure: false,
             fail_stop: false,
             stale_generation: false,
+            content_size: None,
+            pool_errors: 0,
+            persistent_pool_errors: false,
+            poll_delay_ms: 0,
         }
     }
 }
@@ -207,11 +239,17 @@ pub struct MockCaptureSession {
     sequence: u64,
     invalid_remaining: usize,
     valid_produced: usize,
+    /// Fase 08.3 (item 11): ContentSize divergente pendente, espelho do
+    /// `pending_resize` do WGC real.
+    pending_resize: Option<(u32, u32)>,
+    /// Fase 08.3 (item 12): erros de pool restantes nesta sessão.
+    pool_errors_remaining: usize,
 }
 
 impl MockCaptureSession {
     fn new(request: CaptureSessionRequest, config: std::sync::Arc<std::sync::Mutex<MockCaptureConfig>>) -> Self {
         let invalid_remaining = config.lock().map(|c| c.invalid_frames).unwrap_or(0);
+        let pool_errors_remaining = config.lock().map(|c| c.pool_errors).unwrap_or(0);
         let (width, height) = (request.width, request.height);
         Self {
             request: request.clone(),
@@ -224,15 +262,22 @@ impl MockCaptureSession {
             sequence: 0,
             invalid_remaining,
             valid_produced: 0,
+            pending_resize: None,
+            pool_errors_remaining,
         }
     }
 
     /// Conteúdo visual conhecido (item 25): gradiente B/G por posição e
     /// canal R variando com a sequência (animação simples e verificável).
+    ///
+    /// Fase 08.3 (item 11): quando `content_size` está configurado, os
+    /// quadros usam ESSAS dimensões (o ContentSize real do provedor) e
+    /// o sinal de redimensionamento pendente é registrado — igual ao
+    /// WGC, cujo `ContentSize()` diverge da textura durante o
+    /// redimensionamento.
     fn build_frame(&self, sequence: u64) -> RawCaptureFrame {
-        let width = self.width;
-        let height = self.height;
         let cfg = self.config.lock().map(|c| c.clone()).unwrap_or_default();
+        let (width, height) = cfg.content_size.unwrap_or((self.width, self.height));
         let row_pitch = cfg.row_pitch.unwrap_or(width * 4);
         let mut bytes = vec![0u8; row_pitch as usize * height as usize];
         for y in 0..height as usize {
@@ -283,6 +328,10 @@ impl CaptureSessionHandle for MockCaptureSession {
             return Ok(None);
         }
         let cfg = self.config.lock().map(|c| c.clone()).unwrap_or_default();
+        // Fase 08.3 (item 12): atraso simulado de operação gráfica.
+        if cfg.poll_delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(cfg.poll_delay_ms));
+        }
         if let Some(fail_after) = cfg.fail_after {
             if self.valid_produced >= fail_after {
                 self.alive = false;
@@ -290,6 +339,15 @@ impl CaptureSessionHandle for MockCaptureSession {
                     "falha simulada do dispositivo gráfico após N quadros.",
                 ));
             }
+        }
+        // Fase 08.3 (item 12): falha do frame pool SEM dispositivo
+        // removido — erro transitório (`PoolError`), não ausência de
+        // quadro (`Ok(None)`) nem falha de dispositivo.
+        if cfg.persistent_pool_errors || self.pool_errors_remaining > 0 {
+            if self.pool_errors_remaining > 0 {
+                self.pool_errors_remaining -= 1;
+            }
+            return Err(CaptureError::pool_error("falha simulada do frame pool."));
         }
         if cfg.frames_per_poll == 0 {
             return Ok(None);
@@ -309,6 +367,13 @@ impl CaptureSessionHandle for MockCaptureSession {
         }
         self.sequence += 1;
         self.valid_produced += 1;
+        // Fase 08.3 (item 11): o sinal de redimensionamento acompanha o
+        // ContentSize real — diverge das dimensões configuradas enquanto
+        // a reconfiguração não acontece; coincide (limpo) depois dela.
+        self.pending_resize = match cfg.content_size {
+            Some(size) if size != (self.width, self.height) => Some(size),
+            _ => None,
+        };
         Ok(Some(self.build_frame(self.sequence)))
     }
 
@@ -323,7 +388,14 @@ impl CaptureSessionHandle for MockCaptureSession {
         self.height = height;
         // O `row_pitch` configurado é descartado na reconfiguração: o
         // provedor volta a `width × 4` até nova configuração explícita.
-        if let Ok(mut c) = self.config.lock() { c.row_pitch = None; }
+        // Fase 08.3 (item 11): a reconfiguração consome o ContentSize
+        // divergente — os quadros passam a usar as novas dimensões e o
+        // sinal de redimensionamento pendente é limpo.
+        if let Ok(mut c) = self.config.lock() {
+            c.row_pitch = None;
+            c.content_size = None;
+        }
+        self.pending_resize = None;
         // Fase 08.1 (item 9): a reconfiguração bem-sucedida cria uma
         // NOVA geração de configuração — os quadros passam a carregá-la.
         self.geometry_revision += 1;
@@ -337,6 +409,10 @@ impl CaptureSessionHandle for MockCaptureSession {
     fn native_bytes(&self) -> u64 {
         // Textura de staging simulada (mesmo tamanho do quadro nativo).
         self.width as u64 * self.height as u64 * 4
+    }
+
+    fn pending_resize(&self) -> Option<(u32, u32)> {
+        self.pending_resize
     }
 }
 
@@ -436,6 +512,46 @@ mod tests {
         session.start().expect("start");
         let frame = session.try_next_frame().expect("quadro").expect("algum quadro");
         assert_eq!(frame.geometry_revision, 0);
+    }
+
+    #[test]
+    fn mock_content_size_signals_pending_resize() {
+        // Fase 08.3 (item 11): ContentSize divergente → quadros com as
+        // dimensões reais e sinal `pending_resize` até a reconfiguração.
+        let provider = MockCaptureProvider::new(MockCaptureConfig {
+            content_size: Some((1280, 720)),
+            ..Default::default()
+        });
+        let mut session = provider.create_session(&request()).expect("sessão");
+        session.start().expect("start");
+        assert_eq!(session.pending_resize(), None);
+        let frame = session.try_next_frame().expect("quadro").expect("algum quadro");
+        assert_eq!((frame.width, frame.height), (1280, 720));
+        assert_eq!(session.pending_resize(), Some((1280, 720)));
+        session.reconfigure(1280, 720).expect("reconfigure");
+        assert_eq!(session.pending_resize(), None);
+        let frame = session.try_next_frame().expect("quadro").expect("algum quadro");
+        assert_eq!((frame.width, frame.height), (1280, 720));
+        assert_eq!(session.pending_resize(), None);
+    }
+
+    #[test]
+    fn mock_pool_errors_are_transient_not_device_failures() {
+        // Fase 08.3 (item 12): erro de pool (`PoolError`) não é falha
+        // de dispositivo — após N erros, os quadros voltam.
+        let provider = MockCaptureProvider::new(MockCaptureConfig {
+            pool_errors: 2,
+            ..Default::default()
+        });
+        let mut session = provider.create_session(&request()).expect("sessão");
+        session.start().expect("start");
+        for _ in 0..2 {
+            let err = session.try_next_frame().expect_err("erro de pool");
+            assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::PoolError);
+            assert!(session.is_alive());
+        }
+        let frame = session.try_next_frame().expect("quadro").expect("algum quadro");
+        assert_eq!(frame.pixel_format, PixelFormat::Bgra8);
     }
 
     #[test]

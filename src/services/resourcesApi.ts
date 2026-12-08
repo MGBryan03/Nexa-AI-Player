@@ -155,6 +155,19 @@ export const resourcesApi = {
     ram_mb?: number;
     vram_mb?: number;
     session_id?: string | null;
+    /**
+     * Fase 08.3 (item 10) — a VRAM enviada é sempre a estimativa
+     * fundamentada de `estimateCaptureVramMb` (o frontend não mede
+     * VRAM); este campo marca a estimativa como tal no registro, para
+     * nunca ser lida como ausência de consumo gráfico.
+     */
+    vram_estimated?: boolean;
+    /**
+     * Fase 08.3 (item 10) — geração da sessão de captura que originou
+     * a transição; o backend descarta transições atrasadas de uma
+     * sessão anterior.
+     */
+    session_generation?: number | null;
   }): Promise<ConsumerModuleEntry> =>
     requestPost(
       `${R}/consumers/visual_capture/state`,
@@ -163,6 +176,8 @@ export const resourcesApi = {
         ram_mb: payload.ram_mb ?? 0,
         vram_mb: payload.vram_mb ?? 0,
         session_id: payload.session_id ?? null,
+        vram_estimated: payload.vram_estimated ?? false,
+        session_generation: payload.session_generation ?? null,
       },
       VisualCaptureStateRequestSchema,
       ConsumerModuleEntrySchema,

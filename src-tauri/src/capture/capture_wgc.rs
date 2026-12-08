@@ -217,6 +217,12 @@ mod windows_impl {
         /// forem compatíveis (Fase 08.1, item 12): criar uma nova por
         /// quadro era alocação desnecessária. Invalidada na reconfiguração.
         staging: Option<(D3D11_TEXTURE2D_DESC, ID3D11Texture2D)>,
+        /// ContentSize divergente pendente (Fase 08.3, item 11): o
+        /// tamanho real do conteúdo difere do tamanho configurado do
+        /// frame pool — sinal de necessidade de redimensionamento (não
+        /// um quadro inválido isolado). Limpo quando o ContentSize volta
+        /// a coincidir ou quando o pool é reconfigurado.
+        pending_resize: Option<(u32, u32)>,
     }
 
     impl WgcCaptureSession {
@@ -280,6 +286,7 @@ mod windows_impl {
                     started: false,
                     alive: true,
                     staging: None,
+                    pending_resize: None,
                 })
             }
         }
@@ -441,17 +448,41 @@ mod windows_impl {
             let frame = match self.pool.TryGetNextFrame() {
                 Ok(frame) => frame,
                 Err(err) => {
-                    // Fase 08.1 (item 15): distingue ausência temporária de
-                    // quadro de falha real do dispositivo — dispositivo
-                    // removido é erro controlado (a sessão é encerrada);
-                    // qualquer outro erro do pool significa "sem quadro
-                    // disponível no momento" (aguardar, não encerrar).
+                    // Fase 08.1 (item 15) + Fase 08.3 (item 12): distingue
+                    // ausência temporária de quadro de falha real do
+                    // dispositivo — e, agora, de falha real do POOL.
+                    // - Dispositivo removido → erro controlado (a sessão
+                    //   é encerrada).
+                    // - Pool vazio: a API WinRT devolve quadro NULO
+                    //   (documentado: "if the pool is empty, this method
+                    //   returns null") — o windows-rs representa o nulo
+                    //   como erro sem código de falha (S_OK). É ausência
+                    //   temporária de quadro (janela estática), NÃO falha
+                    //   — aguardar, sem diagnóstico nem recuperação.
+                    // - Qualquer outro erro do pool → `PoolError`: falha
+                    //   real, com diagnóstico, recuperação limitada e
+                    //   encerramento controlado no manager.
+                    // PENDENTE DE HOMOLOGAÇÃO NO WINDOWS: o código exato
+                    // do "pool vazio" no windows-rs deve ser confirmado
+                    // no equipamento (se for outro HRESULT, ajustar a
+                    // comparação abaixo) — o tratamento do manager é
+                    // limitado por projeto (diagnóstico + uma recuperação
+                    // por janela de 30 s; encerramento só se a
+                    // recuperação falhar ou o dispositivo sumir), então
+                    // uma classificação errada degrada sem encerrar
+                    // sessões de janelas estáticas.
                     if self.device_removed() {
                         return Err(CaptureError::device_failed(format!(
                             "dispositivo gráfico removido durante a captura: {err}"
                         )));
                     }
-                    return Ok(None);
+                    if err.code() == windows::core::HRESULT(0) {
+                        return Ok(None);
+                    }
+                    return Err(CaptureError::pool_error(format!(
+                        "falha do frame pool (HRESULT {:?}): {err}",
+                        err.code()
+                    )));
                 }
             };
             let size = frame.ContentSize().map_err(|err| {
@@ -461,6 +492,18 @@ mod windows_impl {
             let height = size.Height.max(0) as u32;
             if width == 0 || height == 0 {
                 return Err(CaptureError::invalid_frame("quadro com dimensão zero."));
+            }
+            // Fase 08.3 (item 11): o ContentSize é o sinal de
+            // redimensionamento do PROVEDOR — qualquer divergência do
+            // tamanho configurado do pool é registrada (não só acima da
+            // tolerância de 48 px, que existe para a contabilidade de
+            // bordas do DWM na geometria externa, não para a
+            // compatibilidade do pool). O sinal é limpo quando o
+            // ContentSize volta a coincidir ou na reconfiguração.
+            if width != self.width || height != self.height {
+                self.pending_resize = Some((width, height));
+            } else {
+                self.pending_resize = None;
             }
             let surface = frame.Surface().map_err(|err| {
                 CaptureError::invalid_frame(format!("quadro sem superfície: {err}"))
@@ -514,6 +557,9 @@ mod windows_impl {
             self.height = height;
             // A textura de staging é invalidada: as dimensões mudaram.
             self.staging = None;
+            // Fase 08.3 (item 11): a reconfiguração consome o sinal de
+            // redimensionamento pendente.
+            self.pending_resize = None;
             self.geometry_revision += 1;
             Ok(())
         }
@@ -528,6 +574,10 @@ mod windows_impl {
                 .as_ref()
                 .map(|(desc, _)| desc.Width as u64 * desc.Height as u64 * 4)
                 .unwrap_or(0)
+        }
+
+        fn pending_resize(&self) -> Option<(u32, u32)> {
+            self.pending_resize
         }
     }
 }

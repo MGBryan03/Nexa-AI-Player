@@ -256,6 +256,44 @@ pub struct SelectedWindowInfo {
     pub state: WindowTrackingState,
 }
 
+/// Snapshot ATÔMICO da origem autorizada (Fase 08.3, item 8).
+///
+/// É a leitura CONSISTENTE que o Capture Manager usa para validar e
+/// revalidar a autorização: identidade, geração da seleção, estado,
+/// geometria, revisão e dados nativos relevantes — todos lidos sob a
+/// MESMA proteção da seleção (`selection_guard`), sem que uma troca de
+/// seleção possa se intercalar entre eles (o defeito de `validate_source`
+/// na Fase 08.1, que lia `get_selected` e `selection_generation` em
+/// duas consultas separadas).
+///
+/// Tipo interno (sem serialização): nunca trafega por IPC — só entre o
+/// Window Manager e o validador de captura.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthorizedSourceSnapshot {
+    pub window_id: String,
+    pub hwnd: u64,
+    pub pid: u32,
+    /// Horário de criação do processo dono (parte da identidade: PID
+    /// reutilizado por outro processo não confirma a mesma janela).
+    pub process_start_time: u64,
+    pub title: String,
+    pub class_name: String,
+    pub process_name: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub client_width: u32,
+    pub client_height: u32,
+    pub state: WindowTrackingState,
+    /// Revisão do inventário no momento do snapshot.
+    pub revision: u64,
+    /// Geração da identidade da janela no momento do snapshot.
+    pub identity_generation: u32,
+    /// Geração da seleção no momento do snapshot.
+    pub selection_generation: u64,
+    pub monitor_id: Option<String>,
+    pub dpi: u32,
+}
+
 /// Geometria atual de uma janela (item 20: `window_get_geometry`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowGeometryResponse {

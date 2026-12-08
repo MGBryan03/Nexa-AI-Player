@@ -22,7 +22,7 @@ import type {
   PreviewFrameMetadata,
 } from "@/types/capture";
 
-export const CAPTURE_CONTRACT_VERSION = "0.8.2" as const;
+export const CAPTURE_CONTRACT_VERSION = "0.8.3" as const;
 
 export const CaptureContractVersionSchema = z.literal(CAPTURE_CONTRACT_VERSION);
 

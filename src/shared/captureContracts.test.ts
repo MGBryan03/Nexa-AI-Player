@@ -15,7 +15,7 @@ import {
 } from "@/shared/captureContracts";
 
 const status = {
-  contract_version: "0.8.2",
+  contract_version: "0.8.3",
   state: "CAPTURING",
   session: {
     session_id: "cap-1",
@@ -66,8 +66,8 @@ const statistics = {
 };
 
 describe("captureContracts (Fase 08)", () => {
-  it("usa a versão do contrato 0.8.2", () => {
-    expect(CAPTURE_CONTRACT_VERSION).toBe("0.8.2");
+  it("usa a versão do contrato 0.8.3", () => {
+    expect(CAPTURE_CONTRACT_VERSION).toBe("0.8.3");
   });
 
   it("aceita status válido", () => {
@@ -149,7 +149,7 @@ describe("captureContracts (Fase 08)", () => {
     ).toBe(true);
     expect(
       CaptureDiagnosticsSchema.safeParse({
-        contract_version: "0.8.2",
+        contract_version: "0.8.3",
         status,
         statistics,
         event_history: [],

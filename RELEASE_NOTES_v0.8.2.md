@@ -5,7 +5,7 @@
 **Artefato:** `Nexa AI Player_0.8.2_x64-setup.exe` (3.65 MiB)
 **SHA-256:** `2557FFAD52B09FA5FC13CCF81D65AF573593AB80954D1E949C2DA7B81E9FF0EE`
 
-> **Nota:** o build Tauri (alvo Windows NSIS) não foi executado nesta etapa — o ambiente de implementação é Linux e não possui `cargo`/toolchain Rust nem alvo Windows. O artefato e o hash serão preenchidos após o build na máquina Windows. Nada aqui foi inventado: sem build, não há tamanho nem hash.
+> **Nota (corrigida na Fase 08.3):** o build Tauri (alvo Windows NSIS) **foi executado** — pelo Miguel, na máquina Windows dele (commit `ebe6725`, "Captura visual"). O artefato e o hash abaixo são reais: instalador `Nexa AI Player_0.8.2_x64-setup.exe` (3,65 MiB), SHA-256 `2557FFAD52B09FA5FC13CCF81D65AF573593AB80954D1E949C2DA7B81E9FF0EE`, verificável com o comando de `Get-FileHash` da seção "Verificação de Integridade". A nota anterior ("o build não foi executado nesta etapa") estava desatualizada: o ambiente de implementação desta fase é Linux e não possui `cargo`/toolchain Rust nem alvo Windows, mas o build foi executado no Windows do Miguel e os valores foram preenchidos por ele. Ver `docs/relatorio-fase-08.md`, seção 16 (homologação Windows concluída).
 
 ---
 
@@ -66,7 +66,7 @@ A investigação encontrou uma cadeia de três falhas, nenhuma delas no backend 
 * **Python — 73 testes passando**: sem mudança de comportamento no backend; a suíte agora também roda neste ambiente Linux (73/73).
 * **TypeScript — `tsc --noEmit` limpo; eslint limpo nos arquivos alterados** (o `eslint src` completo aponta 176 erros de formatação prettier pré-existentes em 18 arquivos não tocados por esta etapa — não introduzidos aqui).
 * **`bun run desktop:frontend` com build OK.**
-* **Rust — testes atualizados** (`backend_telemetry_loss_is_degraded_not_blocking` substitui `backend_disconnected_uses_conservative_policy`; o bloqueio sob pressão crítica continua coberto por `start_under_critical_pressure_is_rejected`) — **não executados aqui** (sem `cargo` nesta VM; rodar `cargo test` no Windows antes do release). Não considerar aprovados antes da execução.
+* **Rust — testes executados no Windows do Miguel (homologação, ver `docs/relatorio-fase-08.md`, seção 16): `cargo test` 186 passed, 0 failed; `cargo check --locked` OK.** Antes desta correção, esta seção dizia que os testes Rust não haviam sido executados aqui (sem `cargo` nesta VM) — o que continua verdadeiro para o ambiente Linux de implementação, mas a homologação Windows os executou e aprovou.
 
 ---
 

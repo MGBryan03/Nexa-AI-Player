@@ -21,14 +21,32 @@
 //! (mesma chamada), T3 processamento concluído, T4 apresentação no canvas
 //! (confirmada pelo frontend via `capture_note_preview_presented`).
 //!
-//! Janelas temporais limitadas para médias e percentis
-//! (`STATS_WINDOW_MS`): amostras antigas saem da janela. Taxas e
-//! latências indisponíveis são `None` — nunca zero como substituto de
-//! uma métrica indisponível (item 18).
+//! Fase 08.3 (item 13): T4 mede o DESENHO confirmado no canvas — NÃO a
+//! apresentação física efetiva pelo compositor do Windows, que o sistema
+//! não consegue medir (não há callback do compositor). Nenhuma métrica
+//! deste motor afirma precisão sobre a apresentação física: onde ela
+//! seria necessária, o valor é a ausência da métrica, nunca um número.
+//! Uma confirmação só é contabilizada quando corresponde a um quadro
+//! EFETIVAMENTE SERVIDO na sessão atual e ainda não contabilizado
+//! (deduplicação por sequência; confirmações repetidas, atrasadas, de
+//! sessão anterior ou de quadro nunca servido são descartadas).
 
 use super::capture_types::{CaptureStatistics, STATS_WINDOW_MS};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
+
+/// Resultado da validação de uma confirmação de prévia (Fase 08.3,
+/// item 13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentedConfirmation {
+    /// Quadro servido e ainda não contabilizado: `presented_frames` + 1.
+    Counted,
+    /// O mesmo quadro já havia sido confirmado: descartado, sem contar.
+    Duplicate,
+    /// O quadro nunca foi servido (sequência desconhecida ou já
+    /// expirada da janela de deduplicação): descartado, sem contar.
+    NotServed,
+}
 
 /// Motor de estatísticas com janelas temporais limitadas.
 #[derive(Debug)]
@@ -44,6 +62,12 @@ pub struct CaptureStatisticsEngine {
     invalid: u64,
     received: u64,
     presented: u64,
+    /// Sequências de prévia EFETIVAMENTE SERVIDAS ao frontend
+    /// (`take_preview`) nesta sessão — só estas podem ser confirmadas
+    /// (Fase 08.3, item 13). Janela limitada (ver `note_preview_served`).
+    served_sequences: HashSet<u64>,
+    /// Sequências já confirmadas como apresentadas (deduplicação).
+    presented_sequences: HashSet<u64>,
     reconfigurations: u64,
     session_started_at: Option<Instant>,
     last_frame_at: Option<Instant>,
@@ -64,6 +88,8 @@ impl CaptureStatisticsEngine {
             invalid: 0,
             received: 0,
             presented: 0,
+            served_sequences: HashSet::new(),
+            presented_sequences: HashSet::new(),
             reconfigurations: 0,
             session_started_at: None,
             last_frame_at: None,
@@ -122,8 +148,48 @@ impl CaptureStatisticsEngine {
     }
 
     /// Prévia APRESENTADA no canvas (T4), confirmada pelo frontend.
+    ///
+    /// Contagem sem validação de sequência — mantida para compatibilidade
+    /// dos testes existentes; o caminho de produção usa
+    /// `confirm_presented` (Fase 08.3, item 13), que deduplica e exige
+    /// quadro servido.
     pub fn record_presented(&mut self, _at: Instant) {
         self.presented += 1;
+    }
+
+    /// Registra que uma prévia foi SERVIDA ao frontend (Fase 08.3,
+    /// item 13): a sequência passa a ser confirmável. As sequências são
+    /// monotônicas e crescentes; a janela é podada para no máximo ~1024
+    /// sequências recentes — uma confirmação muito atrasada (fora da
+    /// janela) é descartada como `NotServed`, nunca contada duas vezes.
+    pub fn note_preview_served(&mut self, sequence: u64) {
+        self.served_sequences.insert(sequence);
+        if self.served_sequences.len() > 2048 {
+            let cutoff = sequence.saturating_sub(1024);
+            self.served_sequences.retain(|s| *s > cutoff);
+        }
+    }
+
+    /// Valida uma confirmação de prévia (Fase 08.3, item 13).
+    ///
+    /// Conta UMA vez cada quadro efetivamente servido: confirmação
+    /// repetida → `Duplicate`; sequência nunca servida (ou fora da
+    /// janela de deduplicação) → `NotServed`. A identidade da sessão e
+    /// das gerações é validada pelo manager ANTES desta chamada — aqui
+    /// só vale a sequência dentro da sessão atual.
+    pub fn confirm_presented(&mut self, sequence: u64, _at: Instant) -> PresentedConfirmation {
+        if !self.served_sequences.contains(&sequence) {
+            return PresentedConfirmation::NotServed;
+        }
+        if !self.presented_sequences.insert(sequence) {
+            return PresentedConfirmation::Duplicate;
+        }
+        self.presented += 1;
+        if self.presented_sequences.len() > 2048 {
+            let cutoff = sequence.saturating_sub(1024);
+            self.presented_sequences.retain(|s| *s > cutoff);
+        }
+        PresentedConfirmation::Counted
     }
 
     pub fn record_dropped(&mut self, count: u64) {
@@ -288,5 +354,33 @@ mod tests {
         assert_eq!(stats.reconfigurations, 1);
         assert_eq!(stats.received_frames, 1);
         assert_eq!(stats.presented_frames, 1);
+    }
+
+    #[test]
+    fn repeated_preview_confirmation_is_counted_once() {
+        // Fase 08.3 (item 13/15): confirmação repetida de prévia → NÃO
+        // contabilizada duas vezes.
+        let mut engine = CaptureStatisticsEngine::default();
+        let now = Instant::now();
+        engine.note_preview_served(7);
+        assert_eq!(engine.confirm_presented(7, now), PresentedConfirmation::Counted);
+        assert_eq!(engine.confirm_presented(7, now), PresentedConfirmation::Duplicate);
+        assert_eq!(engine.confirm_presented(7, now), PresentedConfirmation::Duplicate);
+        assert_eq!(engine.snapshot(now).presented_frames, 1);
+    }
+
+    #[test]
+    fn confirmation_of_never_served_frame_is_discarded() {
+        // Fase 08.3 (item 13/15): confirmação de quadro nunca servido
+        // (sequência desconhecida) → descartada, sem contar.
+        let mut engine = CaptureStatisticsEngine::default();
+        let now = Instant::now();
+        engine.note_preview_served(3);
+        assert_eq!(engine.confirm_presented(4, now), PresentedConfirmation::NotServed);
+        assert_eq!(engine.confirm_presented(0, now), PresentedConfirmation::NotServed);
+        assert_eq!(engine.snapshot(now).presented_frames, 0);
+        // O quadro servido confirma normalmente.
+        assert_eq!(engine.confirm_presented(3, now), PresentedConfirmation::Counted);
+        assert_eq!(engine.snapshot(now).presented_frames, 1);
     }
 }

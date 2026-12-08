@@ -30,12 +30,12 @@ import type {
 /**
  * Fase 08.1 — sem fallback HTTP e sem comando genérico.
  *
- * Os quatorze comandos IPC (`capture_get_capabilities`, `capture_start`,
+ * Os quinze comandos IPC (`capture_get_capabilities`, `capture_start`,
  * `capture_stop`, `capture_pause`, `capture_resume`, `capture_get_status`,
  * `capture_get_statistics`, `capture_get_config`, `capture_update_config`,
  * `capture_get_diagnostics`, `capture_get_preview_frame`,
  * `capture_apply_resource_state`, `capture_note_preview_presented`,
- * `capture_report_backend_unavailable`) são os únicos pontos de entrada do
+ * `capture_report_backend_unavailable`, `capture_set_resource_budget`) são os únicos pontos de entrada do
  * Capture Manager. No ambiente web o backend nativo não existe: as
  * chamadas falham explicitamente com `CaptureUnavailableError` em vez de
  * tentar um HTTP sem autenticação. Todas as respostas passam por
@@ -289,12 +289,49 @@ export const captureService = {
   },
 
   /**
-   * Fase 08.1 — confirma ao Rust que o quadro `sequence` foi desenhado, para
-   * as métricas de apresentação (`presented_frames`, latência fim a fim).
-   * Retorna `NativeResult<null>` no Rust.
+   * Fase 08.3 (item 13) — confirma ao Rust que o quadro foi desenhado,
+   * para as métricas de apresentação (`presented_frames`, latência fim
+   * a fim). A confirmação é identificada por sessão, gerações e
+   * sequência (vindos do cabeçalho binário da prévia): o Rust só conta
+   * quadros efetivamente servidos na sessão ativa e ainda não
+   * contabilizados — confirmação repetida, de sessão anterior ou de
+   * quadro nunca servido é descartada. Retorna `NativeResult<null>`.
+   *
+   * O comando Rust aceita chamada parcial (os três campos de identidade
+   * são opcionais por compatibilidade), mas este frontend sempre envia
+   * os quatro campos.
    */
-  notePreviewPresented: (sequence: number): Promise<void> =>
-    invokeCaptureCommand("capture_note_preview_presented", { sequence }, NativeAckSchema),
+  notePreviewPresented: (confirmation: {
+    sequence: number;
+    session_id: string;
+    session_generation: number;
+    config_generation: number;
+  }): Promise<void> =>
+    invokeCaptureCommand(
+      "capture_note_preview_presented",
+      {
+        sequence: confirmation.sequence,
+        session_id: confirmation.session_id,
+        session_generation: confirmation.session_generation,
+        config_generation: confirmation.config_generation,
+      },
+      NativeAckSchema,
+    ),
+
+  /**
+   * Fase 08.3 (item 10) — informa ao Capture Manager o orçamento
+   * CONCEDIDO pelo Resource Management Engine ao consumidor
+   * `visual_capture` (RAM/VRAM em bytes). `null` = concessão
+   * desconhecida para aquele recurso (nunca zero — sem concessão
+   * conhecida, só o teto global de 256 MiB limita a admissão).
+   * Retorna o `CaptureStatus` atualizado.
+   */
+  setResourceBudget: (ramBytes: number | null, vramBytes: number | null): Promise<CaptureStatus> =>
+    invokeCaptureCommand(
+      "capture_set_resource_budget",
+      { ram_bytes: ramBytes, vram_bytes: vramBytes },
+      CaptureStatusSchema,
+    ),
 
   /**
    * Fase 08.1 — avisa o Capture Manager que o backend Python está

@@ -319,6 +319,10 @@ export const ConsumerModuleEntrySchema = z.object({
   granted_ram_mb: z.number(),
   requested_vram_mb: z.number(),
   granted_vram_mb: z.number(),
+  // Fase 08.3 (item 10) — VRAM concedida a partir de estimativa (não
+  // medida) e geração da sessão de captura que originou o registro.
+  vram_estimated: z.boolean().optional().default(false),
+  session_generation: z.number().int().nullable().optional().default(null),
   supports_load_reduction: z.boolean(),
   supports_cancellation: z.boolean(),
 });
@@ -345,6 +349,13 @@ export const VisualCaptureStateRequestSchema = z.object({
   ram_mb: z.number().nonnegative().default(0),
   vram_mb: z.number().nonnegative().default(0),
   session_id: z.string().nullable().default(null),
+  // Fase 08.3 (item 10) — opcionais, compatíveis com o contrato anterior:
+  // `vram_estimated` marca a VRAM como estimativa (nunca 0 como ausência
+  // de consumo); `session_generation` permite ao backend descartar uma
+  // transição atrasada de sessão anterior. O envio efetivo destes campos
+  // depende de `resourcesApi` repassá-los (ver relatório da Fase 08.3).
+  vram_estimated: z.boolean().optional().default(false),
+  session_generation: z.number().int().nonnegative().nullable().optional().default(null),
 });
 
 export const SchedulerStatsSnapshotSchema = z.object({
@@ -458,6 +469,13 @@ export const ResourceStreamSummarySchema = z.object({
   session_id: z.string().default(""),
   evaluation_sequence: z.number().int().default(0),
   is_stale: z.boolean().default(false),
+  // Fase 08.3 (item 7) — indicadores da cadeia de telemetria (opcionais:
+  // backends anteriores não os enviam). Permitem localizar em qual etapa
+  // a informação deixa de avançar no Windows.
+  last_hardware_sample_sequence: z.number().int().nullable().default(null),
+  last_hardware_sample_age_seconds: z.number().nullable().default(null),
+  last_evaluation_at: z.string().nullable().default(null),
+  last_stream_summary_served_at: z.string().nullable().default(null),
   restriction_reasons: z.array(z.string()),
   recent_decisions: z.array(ResourceDecisionRecordSchema),
   budget: ResourceBudgetResponseSchema.nullable().default(null),
@@ -600,6 +618,12 @@ export const TelemetryPacketSchema = z.preprocess(
   z.object({
     type: z.literal("telemetry"),
     timestamp: z.string(),
+    // Fase 08.3 (item 7) — sequência da amostra de hardware do envelope
+    // (== metrics.cache.sample_sequence no backend) e sessão do backend.
+    // Opcionais: envelopes antigos não os trazem; sem eles, a detecção
+    // de perda/inversão de pacotes fica indisponível (não inventada).
+    sequence: z.number().int().optional(),
+    instance_id: z.string().optional(),
     health: z
       .object({
         status: z.string(),
@@ -741,6 +765,13 @@ export async function subscribeBackendEvents(handlers: {
   onState: (snapshot: BackendBridgeSnapshot) => void;
   onTelemetry: (packet: TelemetryPacket) => void;
   onLog: (entry: BackendLogEntry) => void;
+  /**
+   * Fase 08.3 (item 7) — chamado quando um evento chega fora do contrato
+   * e é descartado (nunca quebra a assinatura). `where` é o nome do
+   * evento (`nexa://telemetry`, ...); sem ele, rejeições de contrato
+   * seriam invisíveis no diagnóstico.
+   */
+  onContractError?: (where: string, detail: string) => void;
 }): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   const unlisteners: UnlistenFn[] = [];
@@ -749,6 +780,11 @@ export async function subscribeBackendEvents(handlers: {
     await listen<unknown>("nexa://backend-state", (event) => {
       const parsed = BackendBridgeSnapshotSchema.safeParse(event.payload);
       if (parsed.success) handlers.onState(parsed.data);
+      else
+        handlers.onContractError?.(
+          "nexa://backend-state",
+          parsed.error.issues.map((i) => i.message).join("; "),
+        );
     }),
   );
 
@@ -756,6 +792,11 @@ export async function subscribeBackendEvents(handlers: {
     await listen<unknown>("nexa://telemetry", (event) => {
       const parsed = TelemetryPacketSchema.safeParse(event.payload);
       if (parsed.success) handlers.onTelemetry(parsed.data);
+      else
+        handlers.onContractError?.(
+          "nexa://telemetry",
+          parsed.error.issues.map((i) => i.message).join("; "),
+        );
     }),
   );
 
@@ -763,6 +804,11 @@ export async function subscribeBackendEvents(handlers: {
     await listen<unknown>("nexa://backend-log", (event) => {
       const parsed = BackendLogEntrySchema.safeParse(event.payload);
       if (parsed.success) handlers.onLog(parsed.data);
+      else
+        handlers.onContractError?.(
+          "nexa://backend-log",
+          parsed.error.issues.map((i) => i.message).join("; "),
+        );
     }),
   );
 
@@ -781,7 +827,7 @@ export function buildSanitizedDiagnosticsReport(params: {
 }): string {
   const report = {
     generatedAt: new Date().toISOString(),
-    appVersion: "0.8.2",
+    appVersion: "0.8.3",
     runtime: isTauriRuntime() ? "tauri-desktop" : "browser-preview",
     connection: {
       state: params.snapshot.state,

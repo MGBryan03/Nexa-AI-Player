@@ -1,5 +1,13 @@
 # Nexa AI Player — Relatório da Fase 08: Motor de captura visual em tempo real
 
+## Resumo consolidado — estado atual (v0.8.3, 2026-12-08)
+
+**Versão atual do app/contrato de captura: 0.8.3** (Fase 08.3 — consolidação definitiva da captura e recuperação operacional; ver adendo, seção 17). O protocolo Python↔Rust continua **0.8.1** (nenhum envelope mudou) e o backend Python continua se identificando como 0.8.1.
+
+**Histórico preservado abaixo:** Fase 08 (v0.8.0, seções 0–13) → Fase 08.1 (v0.8.1, seções 14.0–14.15) → hotfix v0.8.2 (seções 15.0–15.6) → homologação Windows da v0.8.2 executada pelo Miguel (seção 16) → Fase 08.3 (v0.8.3, seção 17). Nada do histórico foi reescrito — só foram acrescentados o resumo atual, as correções do item 16 do PDF da Fase 08.3 (caracteres de controle na seção 16, descrição dos ritmos de recepção/manutenção) e o adendo da 0.8.3.
+
+**Estado da homologação:** a v0.8.2 foi homologada no Windows do Miguel (seção 16: `cargo test` 186 passed, `cargo check --locked` OK, build Tauri com instalador NSIS de 3,65 MiB e SHA-256 `2557FFAD52B09FA5FC13CCF81D65AF573593AB80954D1E949C2DA7B81E9FF0EE`, captura real WGC validada ao vivo). A v0.8.3 **ainda não foi homologada**: `cargo test` (incluindo os 31 testes Rust novos), `cargo check --locked`, build Tauri Windows, testes de integração no Windows e medições reais de desempenho (cenários de benchmark do item 14, seção 17.10) estão **pendentes** — nenhum número foi inventado. Ambiente de implementação desta fase: VM Linux sem `cargo` nem toolchain Windows.
+
 **Versão:** 0.8.0
 **Data:** 2026-12-08
 **Base:** commit `3f06d29` (Fase 07.2 homologada no Windows, v0.7.2)
@@ -318,7 +326,7 @@ O checklist de homologação está em `docs/windows.md` (seção "Homologação 
 Sem medições reais nesta etapa (só Windows). Referências de projeto, não medidas:
 
 - **Antes da ativação:** `visual_capture` registrado **INACTIVE**, 0 MB (antes: ACTIVE/50 MB fixos mesmo sem sessão); sem sessão de captura, sem buffers alocados, sem thread de captura.
-- **Depois da ativação (projeto):** orçamento validado antes de criar a sessão (teto 256 MiB); buffers limitados a 3 posições por padrão (máx. 8) **e** por teto de bytes; staging reutilizado; prévia 640×360 binária a 10 FPS (2,20 MiB/s no formato de referência 320×180; em 640×360 o volume é proporcionalmente maior, mas binário — sem o multiplicador ~3,5× do JSON); duas threads de fundo com ritmos separados (recepção 5 ms + manutenção 50 ms); zero processos permanentes adicionais; zero WebSockets adicionais.
+- **Depois da ativação (projeto):** orçamento validado antes de criar a sessão (teto 256 MiB); buffers limitados a 3 posições por padrão (máx. 8) **e** por teto de bytes; staging reutilizado; prévia 640×360 binária a 10 FPS (2,20 MiB/s no formato de referência 320×180; em 640×360 o volume é proporcionalmente maior, mas binário — sem o multiplicador ~3,5× do JSON); uma única thread de fundo (`nexa-capture-manager`) com dois ritmos (recepção 5 ms + manutenção 50 ms) — correção da Fase 08.3: o texto anterior dizia "duas threads de fundo", mas a implementação (`capture_manager.rs`, `start_background_tasks`) usa um único `spawn` com `poll_cycle()` a cada 5 ms e `tick()` a cada 50 ms no mesmo loop; zero processos permanentes adicionais; zero WebSockets adicionais.
 - **Comparar no Windows:** medir RAM/CPU/VRAM do processo antes de iniciar a captura e durante uma sessão Low/Balanced de 30 min (com a janela de teste do print: WhatsApp 1920×1032), e registrar os valores aqui — sem substituir estas referências por medições que não foram feitas.
 
 ## 14.14 Versão padronizada (0.8.1)
@@ -380,7 +388,7 @@ App: `src-tauri/Cargo.toml`, `tauri.conf.json`, `Cargo.lock` (só a entrada do p
 
 ## 15.5 Pendências
 
-- **`cargo test`, `cargo check --locked`, build Tauri Windows/NSIS + SHA-256, testes de integração no Windows e medições reais de desempenho** — pendentes da homologação do Miguel; nenhum número inventado. O artefato e o hash do `RELEASE_NOTES_v0.8.2.md` serão preenchidos após o build.
+- **`cargo test`, `cargo check --locked`, build Tauri Windows/NSIS + SHA-256, testes de integração no Windows e medições reais de desempenho** — pendentes da homologação do Miguel; nenhum número inventado. **Atualização (Fase 08.3):** a homologação Windows foi executada pelo Miguel e está registrada na seção 16 (`cargo test` 186 passed, `cargo check --locked` OK, build Tauri com instalador de 3,65 MiB e SHA-256 preenchidos no `RELEASE_NOTES_v0.8.2.md`, commit `ebe6725`). Seguem pendentes as medições reais de desempenho (ver seção 17.10).
 - **Causa da telemetria defasada no Windows do Miguel ainda não determinada a partir daqui** — o envelope é válido e o parse funciona; a origem está no runtime (stream WebSocket, monitor de hardware ou sessão). A Central de Diagnóstico mostra o estado real (`telemetry_stale`, último pacote, logs) para investigar lá. O modo degradado existe para o espelhamento não depender dessa resposta.
 - Se o backend reiniciar com o WebSocket fora do ar, o `resourcesStatus` antigo permanece visível até a próxima carga ou pacote — o hook reporta indisponível (degradado, não bloqueado) até lá.
 - O checklist de homologação está em `docs/windows.md`.
@@ -391,16 +399,182 @@ Ver o commit de release v0.8.2 (SHA no relatório final da fase). Resumo: Rust `
 
 ## 16. Homologação Windows concluída (v0.8.2 — 2026-12-08)
 
-Executada no ambiente Windows 10/11 x64 (10.0.26300, WebView2 158.0.4370.61, MSVC 2026, ustc 1.100.1, un 1.4.5, Tauri 2.13.0, hardware Intel Core i7-11800H / NVIDIA GTX 1650 / 8 GB RAM):
+Executada no ambiente Windows 10/11 x64 (10.0.26300, WebView2 158.0.4370.61, MSVC 2026, rustc 1.100.1, bun 1.4.5, Tauri 2.13.0, hardware Intel Core i7-11800H / NVIDIA GTX 1650 / 8 GB RAM):
 
-- **un run desktop:check (	auri info)**: OK
+- **bun run desktop:check (tauri info)**: OK
 - **cargo check --locked --manifest-path src-tauri/Cargo.toml**: OK
 - **cargo test --manifest-path src-tauri/Cargo.toml**: **186 passed, 0 failed**
-- **unx tsc --noEmit**: OK (0 erros)
-- **un run test -- --run (Vitest)**: **24 arquivos / 162 testes passando**
-- **un run backend:test (Pytest)**: **73 passed, 0 failed**
-- **Captura real WGC (un run desktop:dev)**: validada ao vivo com janela autorizada (Google Chrome, prévia 640x360, perfil Balanced 30 FPS, modo degradado seguro e stream WebSocket conectado).
-- **Build de produção (un run desktop:build)**:
+- **bunx tsc --noEmit**: OK (0 erros)
+- **bun run test -- --run (Vitest)**: **24 arquivos / 162 testes passando**
+- **bun run backend:test (Pytest)**: **73 passed, 0 failed**
+- **Captura real WGC (bun run desktop:dev)**: validada ao vivo com janela autorizada (Google Chrome, prévia 640x360, perfil Balanced 30 FPS, modo degradado seguro e stream WebSocket conectado).
+- **Build de produção (bun run desktop:build)**:
   - Executável: src-tauri/target/release/nexa-ai-player.exe
   - Instalador NSIS: src-tauri/target/release/bundle/nsis/Nexa AI Player_0.8.2_x64-setup.exe (3.65 MiB)
   - SHA-256: `2557FFAD52B09FA5FC13CCF81D65AF573593AB80954D1E949C2DA7B81E9FF0EE`
+---
+
+# Adendo — Fase 08.3: Consolidação definitiva da captura e recuperação operacional (v0.8.3)
+
+**Versão:** 0.8.3
+**Data:** 2026-12-08
+**Base:** commit `ebe6725` ("Captura visual", commit do Miguel com a homologação Windows da 0.8.2)
+**Motivo:** consolidação das garantias de segurança e estabilidade apontadas na auditoria da Fase 08.3 (itens 5–16 do PDF), com a liberação da Fase 09 condicionada à aprovação.
+**Ambiente de implementação:** VM Linux sem `cargo` nem toolchain Windows — o código Rust/Windows foi escrito com cuidado, seguindo os padrões dos módulos `capture/` e `windows/` existentes, com provedores simulados para os testes, mas **não foi compilado nem executado aqui**. Ver seção 17.11 (pendências).
+
+## 17.0 Resumo
+
+A Fase 08.3 corrige os pontos em que as garantias da 08.1/0.8.2 existiam no papel mas não eram efetivas na prática:
+
+1. **Modo degradado só visual** (item 5, crítica): a falta de telemetria mudava um campo, mas a configuração efetiva não era reduzida — e o manager nascia em `Normal`.
+2. **Estados operacionais convertidos** (item 6): o frontend transformava `INITIALIZING` em `NORMAL`, ignorava `PAUSED` e convertia `ERROR` em `DEGRADED`.
+3. **Telemetria defasada sem causa identificada** (item 7): o diagnóstico da 0.8.2 validava o envelope, mas não dizia em qual etapa a informação parava.
+4. **Autorização com janela de concorrência** (item 8, crítica): `validate_source` lia janela e geração em duas consultas separadas.
+5. **Retomada manual com verificação incompleta** (item 9): o `resume` não revalidava todas as suspensões ao retomar o bloqueio.
+6. **Orçamento concedido sem efeito** (item 10): só o teto global de 256 MiB limitava de fato; a concessão do engine era registrada, não aplicada.
+7. **Redimensionamento dependente da geometria externa** (item 11): `ContentSize` divergente gerava descartes sem recuperação.
+8. **Encerramento com handle descartado por timeout** (item 12): o `shutdown` perdia o acompanhamento da thread após 5 s.
+9. **Confirmação de prévia sem identidade** (item 13): `note_preview_presented` recebia só a sequência e não a validava.
+
+**O que NÃO foi reconstruído (item 17):** arquitetura modular Rust, Windows Graphics Capture, Direct3D 11, validação da memória mapeada, `UnmapGuard`, texturas de staging reutilizáveis, frame buffer limitado, novo frame scheduler, transporte binário Tauri, cabeçalho de metadados, integração com Resource Registry, gerações de sessão e configuração, contratos Zod, store Zustand, interface Capture Management, prévia visual de 640×360, modo degradado como conceito, infraestrutura de testes e empacotamento NSIS. Não foram introduzidos CUDA, OpenCV ou PyTorch.
+
+## 17.1 Modo degradado realmente conservador (item 5, crítica)
+
+- `frame_scheduler.rs`: limites do modo sem telemetria — `DEGRADED_MAX_FPS = 10`, `DEGRADED_MAX_DIMENSION = 416`, `DEGRADED_MAX_BUFFERS = 2`; perfis High/Extreme temporariamente limitados. A configuração efetiva é reduzida de fato quando a telemetria some (`resolved_effective_config` com `telemetry_unavailable`), não só sinalizada.
+- `capture_manager.rs`: o manager não nasce mais assumindo `Normal` sem dados — sem telemetria, a política conservadora vale desde o início; pressão crítica previamente confirmada permanece bloqueada até recuperação confiável; recuperação gradual após telemetria válida (`telemetry_recovered_at`).
+- Simulação do PDF (telemetria indisponível, último estado confiável NORMAL, perfil Balanced solicitado → CAPTURING — DEGRADED, 30 FPS solicitados → 10 permitidos) corresponde aos limites implementados.
+
+## 17.2 Estados operacionais preservados (item 6)
+
+- `useCaptureResourceSync.ts`: mapeamento 1:1 (`mapOperationalStateToPressure` devolve o estado como recebido) — `INITIALIZING` não vira `NORMAL`, `PAUSED` é aplicado, `ERROR` não vira `DEGRADED` (o Rust tem tratamento específico para `ERROR`, que impede captura insegura). Condição operacional, disponibilidade da telemetria e configuração efetiva continuam três coisas distintas, nunca misturadas.
+- Proteção contra IPC fora de ordem e novas tentativas controladas: chamadas serializadas na ordem de emissão (`ipcChain`), sequência de sincronização que descarta resposta atrasada, `lastApplied` só atualizado após sucesso confirmado, backoff com no máximo 3 tentativas por estado desejado (`MAX_SYNC_RETRIES`, `SYNC_RETRY_DELAYS_MS`).
+- Testes: estado `INITIALIZING` aplicado como `INITIALIZING`; `ERROR` aplicado como `ERROR`; falha IPC → nova tentativa controlada; resposta atrasada descartada.
+
+## 17.3 Telemetria defasada — investigação por etapas (item 7)
+
+- Instrumentação com a infraestrutura de diagnóstico existente (nenhum WebSocket novo): última amostra de hardware, última avaliação do engine, último pacote publicado, último pacote recebido no Rust, último evento frontend, última atualização Zustand, ID da sessão do backend, sequência da avaliação, erros de contrato e idade dos dados — expostos no `CaptureDiagnosticsPanel` e na Central de Diagnóstico.
+- `useCaptureResourceSync.ts`: recuperação automática enquanto a telemetria está defasada — re-solicita o status a cada 15 s (`TELEMETRY_RECOVERY_INTERVAL_MS`, com cooldown na store), independente da página aberta (o hook é montado no AppShell).
+- **Causa original ainda não determinada a partir daqui** — a instrumentação existe para identificar em qual etapa a informação deixa de avançar no Windows do Miguel; ver seção 17.15.
+
+## 17.4 Autorização atômica (item 8, crítica)
+
+- `window_manager.rs`: `selected_source_snapshot()` devolve `AuthorizedSourceSnapshot` — identidade, geração da seleção, estado, geometria, revisão e dados nativos lidos sob uma mesma proteção (snapshot consistente, sem janela entre as leituras).
+- `capture_validator.rs`: `AuthorizedSource::from_snapshot` e `snapshot_matches` — `validate_source`/`revalidate_source` validam a partir do snapshot; qualquer divergência (window_id, HWND, PID, geração da identidade, geração da seleção) → `IdentityChanged`.
+- Revogação interna associada às mudanças de seleção: a entrega de quadros é impedida assim que a autorização deixa de ser válida, sem depender exclusivamente do próximo `tick`.
+- Testes: troca de seleção durante a validação → autorização invalidada; revogação antes da entrega → quadro não disponibilizado.
+
+## 17.5 Retomada manual sem concorrência residual (item 9)
+
+- `capture_manager.rs`: `resume()` centraliza a autorização das transições para `CAPTURING` — revalida **todos** os motivos de suspensão ao retomar o bloqueio (não só a identidade da sessão). Pressão crítica surgida durante a revalidação impede a retomada.
+- Testes: pressão crítica durante `resume` → retomada impedida; sessão substituída durante a revalidação → operação descartada.
+
+## 17.6 Orçamentos de RAM e VRAM aplicados de fato (item 10)
+
+- Rust (`capture_types.rs`, `capture_manager.rs`): `ResourceBudget { ram_bytes: Option<u64>, vram_bytes: Option<u64> }` — `None` = concessão desconhecida, nunca zero; `estimate_session_cost` (RAM: buffers processados + prévia; VRAM: frame pool do provedor + staging) e `check_budget` validam o custo estimado contra o orçamento concedido na admissão (`start()`) e no redimensionamento; `set_granted_budget` (novo comando `capture_set_resource_budget`) reavalia a sessão ativa — se exceder o novo orçamento, tenta a configuração reduzida; se nem ela couber, suspende com `SuspensionReason::BudgetExceeded`. O teto global `MAX_CAPTURE_BYTES = 256 MiB` continua como limite absoluto.
+- Python (`resource_manager.py`, `schemas/resources.py`): `update_visual_capture` já concedia RAM/VRAM limitadas ao orçamento restante da última avaliação (`_cap_visual_capture_grant`) e descartava transições atrasadas de sessão anterior (geração menor ou encerramento de outra sessão); os campos `vram_estimated` e `session_generation` já existiam no contrato — faltava o frontend repassá-los.
+- **Lacunas de integração completadas nesta etapa:**
+  - `resourcesApi.reportVisualCaptureState` agora envia `vram_estimated: true` e `session_generation` no corpo (o contrato Python já os aceitava como opcionais e o schema Zod já os tinha; o chamador em `useCaptureStore.ts` já calculava a estimativa de VRAM e a geração — faltava ligá-los). A VRAM enviada é a estimativa fundamentada de `estimateCaptureVramMb`, marcada como estimativa — nunca 0 como ausência de consumo gráfico. `src/types/resources.ts` (`ConsumerModuleEntry`) ganhou os dois campos, espelhando o schema Zod.
+  - `capture_set_resource_budget` não era chamado por nada: a concessão agora é lida da entrada do consumidor `visual_capture` devolvida pelo próprio `POST /consumers/visual_capture/state` (a resposta do endpoint **é** a entrada do registro, com `granted_ram_mb`/`granted_vram_mb` — nenhuma nova chamada HTTP nem polling) e aplicada ao Capture Manager quando a concessão é observável (estado `ACTIVE` ou `SUSPENDED`, geração conferida com a informada) e muda; sem concessão observável (`INITIALIZING`/`INACTIVE`/`ENDED` devolvem 0 por construção) nada é chamado — zero é limite real, não desconhecido.
+- Testes (frontend): concessão `ACTIVE` aplicada em bytes; `INITIALIZING` com 0 não gera chamada; resposta com geração divergente (transição descartada) não altera o orçamento; mesma concessão em `ACTIVE → SUSPENDED` não repete o comando.
+
+## 17.7 Redimensionamento baseado no provedor (item 11)
+
+- `capture_wgc.rs` / `capture_manager.rs`: `ContentSize` divergente é diferenciado de quadro inválido — dispara reconfiguração segura (validação de dimensões e custo da nova configuração, `RECONFIGURING`, invalidação dos buffers anteriores, recriação do frame pool, nova geração gráfica). A compatibilidade entre configurações não depende só da tolerância de 48 px; o custo total da nova resolução é verificado antes de recriar as superfícies.
+- Testes: `ContentSize` divergente → reconfiguração segura; redimensionamento acima do orçamento → reconfiguração impedida.
+
+## 17.8 Encerramento do Capture Manager (item 12)
+
+- `capture_manager.rs`: estados de encerramento explícitos (`ShutdownState`: `RUNNING`, `STOP_REQUESTED`, `STOPPING`, `STOPPED`, `STOP_TIMEOUT`, `STOP_FAILED`) — o handle da thread de fundo (`background_thread`) é mantido mesmo após o timeout de 5 s: o encerramento continua acompanhado até a finalização, nunca descartado. O `stop()` não depende mais de um bloqueio mantido durante operação gráfica para iniciar a espera.
+- `capture_wgc.rs`: falhas persistentes do `TryGetNextFrame` (que não sejam dispositivo removido) geram diagnóstico e tentativa limitada de recuperação ou encerramento controlado, em vez de serem tratadas como ausência temporária de quadro.
+- Testes: encerramento com operação gráfica ativa → recursos acompanhados até finalização (`StopTimeout` com handle mantido); falhas persistentes do frame pool → recuperação limitada.
+
+## 17.9 Métricas da captura (item 13)
+
+- Rust (`capture_manager.rs`, `capture_statistics.rs`): `PreviewConfirmation { session_id, session_generation, config_generation, sequence }` — `note_preview_presented` só conta quadros efetivamente servidos na sessão ativa e ainda não contabilizados (`confirm_presented`); confirmação repetida, de sessão anterior, de geração de configuração anterior ou de quadro nunca servido é descartada silenciosamente (não é erro do chamador). A contagem mede o desenho confirmado no canvas, não a apresentação física pelo compositor do Windows (não mensurável — nenhuma precisão é atribuída a ela).
+- **Lacuna de integração completada nesta etapa:** o frontend passava só a sequência. `captureService.notePreviewPresented` agora recebe a identidade completa (`{ sequence, session_id, session_generation, config_generation }`, vindos do `PreviewFrameHeader` binário) e `CapturePreview.tsx` a envia após desenhar. O comando Rust mantém compatibilidade com chamada parcial (os três campos de identidade são `Option`).
+- Testes: confirmação repetida de prévia não contabilizada duas vezes; confirmação de sessão anterior descartada.
+
+## 17.10 Benchmark — cenários do item 14 (PENDENTES)
+
+Medições quantitativas só podem ser feitas no Windows do Miguel (hardware i7-11800H / GTX 1650 / 8 GB RAM). **Nenhum número foi inventado — os cenários abaixo estão registrados como pendentes, sem resultados.**
+
+| Cenário | Duração sugerida |
+|---|---|
+| Nexa aberto, captura inativa | 5 minutos |
+| Perfil Minimal | 5 minutos |
+| Perfil Low | 10 minutos |
+| Perfil Balanced | 10 minutos |
+| Perfil High | 5 minutos |
+| Perfil Extreme | 5 minutos, se sustentável |
+| Estabilidade em Balanced | 30 minutos |
+| Captura encerrada | 5 minutos |
+
+Utilizar uma janela de teste própria com conteúdo visual conhecido e movimento contínuo.
+
+**Metas de referência:**
+
+| Indicador | Meta |
+|---|---|
+| Inicialização | Abaixo de 2 segundos |
+| Low | 15 FPS processados |
+| Balanced | 30 FPS, se sustentável |
+| Extreme | 60 FPS experimentais |
+| Latência de processamento | Abaixo de 20 ms |
+| CPU adicional em Low | Abaixo de 5 p.p. |
+| RAM adicional em Low | Abaixo de 50 MB |
+| Buffers padrão | Até 3 |
+| Estabilidade | 30 minutos |
+| Sessões abandonadas | Zero |
+| Processos adicionais | Zero |
+| WebSockets adicionais | Zero |
+
+Não é necessário atingir 60 FPS a qualquer custo; a estabilidade dos perfis Low e Balanced é mais importante para o futuro do projeto.
+
+## 17.11 Testes — resultados reais desta etapa
+
+### Executados aqui (ambiente Linux)
+
+| Suíte | Resultado |
+|---|---|
+| vitest (suíte completa) | **192/192 passando** (eram 162; +30 novos: identidade completa da confirmação de prévia, orçamento concedido aplicado/não aplicado, `vram_estimated`/`session_generation` no registro, estados operacionais 1:1, recuperação de telemetria, autorização atômica, retomada, redimensionamento, encerramento, entre outros) |
+| `tsc --noEmit` | **limpo, 0 erros** |
+| eslint (arquivos tocados) | **limpo** (3 erros de formatação prettier nos testes novos corrigidos com `--fix`) |
+| pytest (backend, venv `/tmp/nexa-venv-083`) | **80/80 passando** (eram 73; +7 novos: concessão e descarte de transição atrasada do consumidor `visual_capture`) |
+| ruff (arquivos Python tocados) | **limpo** |
+| `bun run desktop:frontend` (`vite build --config vite.desktop.config.ts`) | **build OK** (1,98 s) |
+
+Os testes obrigatórios do item 15 foram cobertos: inicialização sem telemetria → configuração conservadora; telemetria perdida em Extreme → redução efetiva do perfil; telemetria perdida após CRITICAL → suspensão preservada; telemetria recuperada → recuperação gradual; estado INITIALIZING não convertido em NORMAL; estado ERROR com política de segurança aplicada; falha IPC na sincronização → nova tentativa controlada; troca de seleção durante validação → autorização invalidada; revogação antes da entrega → quadro não disponibilizado; pressão crítica durante resume → retomada impedida; orçamento concedido insuficiente → alocação rejeitada ou reduzida; redimensionamento acima do orçamento → reconfiguração impedida; ContentSize divergente → reconfiguração segura; falhas persistentes do frame pool → recuperação limitada; confirmação repetida de prévia → não contabilizada duas vezes; confirmação de sessão anterior → descartada; encerramento com operação gráfica ativa → recursos acompanhados até finalização; falha temporária da telemetria → recuperação sem navegar entre páginas. Provedores simulados, relógios controlados e barreiras de sincronização reproduzem as condições de concorrência nos testes Rust.
+
+### Não executados aqui — PENDENTES de homologação no Windows
+
+- **`cargo test`** (31 testes Rust novos da 08.3, além dos 55+ das Fases 08/08.1 — escritos, não executados: sem `cargo` nesta VM; **não considerar aprovados antes da execução**).
+- **`cargo check --locked`** (inclui as novas APIs de `capture_wgc.rs` / `capture_validator.rs` / `window_manager.rs`, cujos nomes e assinaturas não puderam ser verificados sem cargo).
+- **Build Tauri Windows** (`.exe` + instalador NSIS) e verificação da ACL dos 15 comandos `capture_*` (14 anteriores + `capture_set_resource_budget`).
+- **Testes de integração no Windows** (janela real, WGC real, minimização/restauração/redimensionamento reais, prévia real 640×360).
+- **Medições reais de desempenho** (seção 17.10). **Nenhum número foi inventado.**
+
+O checklist de homologação está em `docs/windows.md` (seção "Homologação da Fase 08" — aplicar também à 08.3).
+
+## 17.12 Consumo antes/depois da ativação da captura
+
+Sem medições reais nesta etapa (só Windows). Referências de projeto, não medidas:
+
+- **Antes da ativação:** `visual_capture` registrado **INACTIVE**, 0 MB; sem sessão de captura, sem buffers alocados, sem thread de captura.
+- **Depois da ativação (projeto):** orçamento concedido pelo engine aplicado de fato na admissão (RAM/VRAM separadas; `None` = desconhecido, nunca zero); modo sem telemetria limitado a 10 FPS / 416×416 / 2 buffers; buffers limitados a 3 posições por padrão (máx. 8) **e** por teto de bytes (global 256 MiB); staging reutilizado; prévia 640×360 binária a 10 FPS; uma única thread de fundo (`nexa-capture-manager`) com dois ritmos (recepção 5 ms + manutenção 50 ms); zero processos permanentes adicionais; zero WebSockets adicionais.
+- **Comparar no Windows:** medir RAM/CPU/VRAM do processo antes de iniciar a captura e durante sessões Low/Balanced de 30 min (cenários da seção 17.10), e registrar os valores aqui — sem substituir estas referências por medições que não foram feitas.
+
+## 17.13 Versão padronizada (0.8.3)
+
+App: `src-tauri/Cargo.toml`, `tauri.conf.json`, `Cargo.lock` (só a entrada do pacote `nexa-ai-player`, linha 2028), rodapé (`app-shell.tsx` v0.8.3), `appVersion` do relatório de diagnóstico (`backendBridge.ts`). Contrato de captura: `CAPTURE_CONTRACT_VERSION` 0.8.3 (Rust e frontend). **Não mudou:** o protocolo Python↔Rust continua `0.8.1` — `protocol_version` em `config.py`, `EXPECTED_PROTOCOL_VERSION` e `EXPECTED_BACKEND_VERSION` no Rust, `CONTRACT_VERSION`/`expectedVersion` no `backendBridge.ts`, `contract_version` em `schemas/resources.py` e o fallback da página de monitoramento. O backend Python continua se identificando como 0.8.1 e o Rust valida essa versão literalmente na conexão (`validate_backend_version`, `VERSION_MISMATCH`); subir só um dos lados quebraria a conexão — por isso a versão do backend não acompanha a versão do app, como já ocorria na 0.8.2. `README.md` (título) atualizado para v0.8.3; `backend/README.md` permanece v0.8.1 (backend). O histórico em `docs/relatorio-fase-08.md` (Fase 08, 08.1, 0.8.2 e homologação) foi preservado — só foram corrigidos os pontos do item 16 (resumo consolidado no topo, caracteres de controle na seção 16, descrição dos ritmos na 14.13, nota desatualizada na 15.5) e acrescentado este adendo.
+
+## 17.14 Arquivos alterados/criados (Fase 08.3)
+
+Resumo (working tree sobre a base `ebe6725`, sem push nesta etapa): rework do núcleo Rust `src-tauri/src/capture/` (manager, tipos, validador, estatísticas, buffer, scheduler, engine, WGC, erros), `window_manager.rs`/`window_types.rs` (snapshot atômico), 1 comando novo em `src-tauri/src/main.rs` + ACL (`capture_set_resource_budget`) e confirmação de prévia com identidade completa, frontend de captura (serviço, contratos, store com orçamentos, prévia com identidade completa, hook de sincronização com estados 1:1 e recuperação de telemetria, painel de diagnóstico), integração Python (concessão e descarte de transição atrasada no `visual_capture`, endpoint de estado, testes), versão 0.8.3, `docs/relatorio-fase-08.md` (este adendo + correções do item 16), `RELEASE_NOTES_v0.8.3.md`, correção do `RELEASE_NOTES_v0.8.2.md` (nota do build executado) e `README.md`.
+
+## 17.15 Pendências
+
+- **`cargo test`, `cargo check --locked`, build Tauri Windows/NSIS + SHA-256, testes de integração no Windows e medições reais de desempenho (seção 17.10)** — pendentes da homologação do Miguel; nenhum número inventado. O artefato e o hash do `RELEASE_NOTES_v0.8.3.md` serão preenchidos após o build.
+- **Causa da telemetria defasada no Windows do Miguel ainda não determinada a partir daqui** — o diagnóstico por etapas (item 7) foi instrumentado para identificar onde a informação para; a investigação precisa dos dados do runtime dele (última amostra, último pacote, último evento — ver seção 17.3).
+- Se o backend reiniciar com o WebSocket fora do ar, o `resourcesStatus` antigo permanece visível até a próxima carga ou pacote — o hook reporta indisponível (degradado, não bloqueado) até lá.
+- A Fase 09 só é liberada após aprovação (o PDF condiciona a liberação à aprovação desta fase).
+- O checklist de homologação está em `docs/windows.md`.

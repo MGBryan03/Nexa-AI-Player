@@ -18,6 +18,8 @@ export function useBackendTelemetry() {
   const actionBusy = useBackendStore((s) => s.actionBusy);
   const nowTick = useBackendStore((s) => s.nowTick);
   const lastPacketReceivedAt = useBackendStore((s) => s.lastPacketReceivedAt);
+  // Fase 08.3 (item 7) — diagnóstico da cadeia de telemetria.
+  const telemetryChain = useBackendStore((s) => s.telemetryChain);
 
   const startBackend = useBackendStore((s) => s.startBackend);
   const stopBackend = useBackendStore((s) => s.stopBackend);
@@ -25,6 +27,7 @@ export function useBackendTelemetry() {
   const refreshMetadata = useBackendStore((s) => s.refreshMetadata);
   const refreshLogs = useBackendStore((s) => s.refreshLogs);
   const buildReportJson = useBackendStore((s) => s.buildReportJson);
+  const recoverResourceTelemetry = useBackendStore((s) => s.recoverResourceTelemetry);
 
   useEffect(() => {
     return acquireBackendTelemetrySubscription();
@@ -47,11 +50,13 @@ export function useBackendTelemetry() {
     isTelemetryStale,
     actionBusy,
     isDesktopRuntime: isTauriRuntime(),
+    telemetryChain,
     startBackend,
     stopBackend,
     restartBackend,
     refreshMetadata,
     refreshLogs,
     buildReportJson,
+    recoverResourceTelemetry,
   };
 }

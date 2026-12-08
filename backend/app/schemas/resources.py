@@ -290,12 +290,21 @@ class VisualCaptureState(str, Enum):
 
 class VisualCaptureStateRequest(BaseModel):
     """Transição de estado da sessão de captura visual, enviada pelo hook do
-    frontend quando o estado da sessão muda (Fase 08.1, item 11)."""
+    frontend quando o estado da sessão muda (Fase 08.1, item 11).
+
+    Fase 08.3 (item 10): ``vram_estimated`` marca a VRAM informada como
+    estimativa (o frontend não mede VRAM — nunca 0 como "sem consumo");
+    ``session_generation`` é a geração da sessão no Capture Manager e
+    permite descartar transições atrasadas de uma sessão anterior.
+    Ambos são opcionais para compatibilidade com clientes antigos.
+    """
 
     state: VisualCaptureState
     ram_mb: float = Field(default=0.0, ge=0.0)
     vram_mb: float = Field(default=0.0, ge=0.0)
     session_id: str | None = None
+    vram_estimated: bool = False
+    session_generation: int | None = Field(default=None, ge=0)
 
 
 class ConsumerModuleEntry(BaseModel):
@@ -310,6 +319,10 @@ class ConsumerModuleEntry(BaseModel):
     granted_ram_mb: float = 0.0
     requested_vram_mb: float = 0.0
     granted_vram_mb: float = 0.0
+    # Fase 08.3 (item 10): VRAM concedida a partir de estimativa (não
+    # medida) e geração da sessão de captura que originou o registro.
+    vram_estimated: bool = False
+    session_generation: int | None = None
     supports_load_reduction: bool = True
     supports_cancellation: bool = True
 
@@ -433,6 +446,16 @@ class ResourceStreamSummary(BaseModel):
     session_id: str = ""
     evaluation_sequence: int = 0
     is_stale: bool = False
+    # Fase 08.3 (item 7) — indicadores da cadeia de telemetria, para
+    # localizar em qual etapa a informação deixa de avançar no Windows:
+    # última amostra de hardware vista pelo engine, idade dela, carimbo
+    # da última avaliação e carimbo do último resumo servido ao stream
+    # WebSocket (proxy do "último pacote publicado", pois o loop do WS
+    # chama ``get_stream_summary`` imediatamente antes de enviar).
+    last_hardware_sample_sequence: int | None = None
+    last_hardware_sample_age_seconds: float | None = None
+    last_evaluation_at: str | None = None
+    last_stream_summary_served_at: str | None = None
     restriction_reasons: list[str]
     recent_decisions: list[ResourceDecisionRecord]
     budget: ResourceBudgetResponse | None = None

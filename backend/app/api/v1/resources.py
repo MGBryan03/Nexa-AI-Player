@@ -81,4 +81,8 @@ async def update_visual_capture_state(payload: VisualCaptureStateRequest) -> Con
         ram_mb=payload.ram_mb,
         vram_mb=payload.vram_mb,
         session_id=payload.session_id,
+        # Fase 08.3 (item 10): VRAM estimada (nunca 0 como "sem consumo")
+        # e geração da sessão (descarte de transição atrasada).
+        vram_estimated=payload.vram_estimated,
+        session_generation=payload.session_generation,
     )

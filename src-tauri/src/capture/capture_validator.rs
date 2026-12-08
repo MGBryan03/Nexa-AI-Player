@@ -11,7 +11,7 @@
 //! encerra a sessão — nunca a reassocia.
 
 use super::capture_errors::{CaptureError, CaptureResult};
-use crate::windows::window_types::WindowTrackingState;
+use crate::windows::window_types::{AuthorizedSourceSnapshot, WindowTrackingState};
 use crate::windows::WindowManager;
 
 /// Origem autorizada e validada para captura.
@@ -28,6 +28,9 @@ pub struct AuthorizedSource {
     pub hwnd: u64,
     /// PID do processo dono da janela (parte da identidade).
     pub pid: u32,
+    /// Horário de criação do processo dono (parte da identidade: PID
+    /// reutilizado por outro processo não confirma a mesma janela).
+    pub process_start_time: u64,
     pub title: String,
     pub width: u32,
     pub height: u32,
@@ -40,7 +43,47 @@ pub struct AuthorizedSource {
     pub selection_generation: u64,
 }
 
+impl AuthorizedSource {
+    /// Constrói a autorização a partir de um snapshot atômico
+    /// (Fase 08.3, item 8): todos os campos vêm da MESMA leitura.
+    pub fn from_snapshot(snapshot: &AuthorizedSourceSnapshot) -> Self {
+        Self {
+            window_id: snapshot.window_id.clone(),
+            hwnd: snapshot.hwnd,
+            pid: snapshot.pid,
+            process_start_time: snapshot.process_start_time,
+            title: snapshot.title.clone(),
+            width: snapshot.width,
+            height: snapshot.height,
+            state: snapshot.state,
+            revision: snapshot.revision,
+            identity_generation: snapshot.identity_generation,
+            selection_generation: snapshot.selection_generation,
+        }
+    }
+}
+
+/// Compara uma autorização com um snapshot ATÔMICO atual (Fase 08.3,
+/// item 8): identidade completa (janela, HWND, PID, horário de criação
+/// do processo, geração da identidade) E geração da seleção. Qualquer
+/// divergência — inclusive remover a seleção e selecionar novamente a
+/// mesma janela — invalida a autorização.
+pub fn snapshot_matches(authorization: &AuthorizedSource, snapshot: &AuthorizedSourceSnapshot) -> bool {
+    snapshot.window_id == authorization.window_id
+        && snapshot.hwnd == authorization.hwnd
+        && snapshot.pid == authorization.pid
+        && snapshot.process_start_time == authorization.process_start_time
+        && snapshot.identity_generation == authorization.identity_generation
+        && snapshot.selection_generation == authorization.selection_generation
+}
+
 /// Valida a origem para INICIAR uma captura (item 10).
+///
+/// Fase 08.3 (item 8): UMA única consulta atômica
+/// (`selected_source_snapshot`) — identidade, geração da seleção,
+/// estado, geometria e revisão vêm do MESMO snapshot. Não há mais duas
+/// consultas separadas (`get_selected` + `selection_generation`) com
+/// uma troca de seleção podendo se intercalar entre elas.
 ///
 /// Exige: uma janela selecionada no Window Manager, com o mesmo
 /// `window_id` solicitado, identidade válida e estado `TRACKING`.
@@ -48,33 +91,22 @@ pub struct AuthorizedSource {
 /// ou indicar indisponibilidade, nunca capturar). Janela encerrada ou sem
 /// seleção → `Unauthorized`.
 pub fn validate_source(manager: &WindowManager, window_id: &str) -> CaptureResult<AuthorizedSource> {
-    let selected = manager
-        .get_selected()
+    let snapshot = manager
+        .selected_source_snapshot()
         .map_err(|err| CaptureError::invalid_source(format!("não foi possível validar a origem: {err}")))?
         .ok_or_else(|| {
             CaptureError::unauthorized(
                 "nenhuma janela selecionada e autorizada para captura. Selecione uma janela na página Janelas e autorize a captura explicitamente.",
             )
         })?;
-    if selected.window.window_id != window_id {
+    if snapshot.window_id != window_id {
         return Err(CaptureError::unauthorized(
             "a janela solicitada não é a janela selecionada e autorizada. A captura nunca migra silenciosamente para outra janela.",
         ));
     }
-    let state = selected.state;
+    let state = snapshot.state;
     match state {
-        WindowTrackingState::Tracking => Ok(AuthorizedSource {
-            window_id: selected.window.window_id.clone(),
-            hwnd: selected.window.hwnd,
-            pid: selected.window.identity.pid,
-            title: selected.window.title.clone(),
-            width: selected.window.window_bounds.width,
-            height: selected.window.window_bounds.height,
-            state,
-            revision: selected.selection.revision,
-            identity_generation: selected.window.identity.generation,
-            selection_generation: manager.selection_generation(),
-        }),
+        WindowTrackingState::Tracking => Ok(AuthorizedSource::from_snapshot(&snapshot)),
         WindowTrackingState::Minimized => Err(CaptureError::invalid_source(
             "janela minimizada: a captura está suspensa até a restauração.",
         )),
@@ -112,33 +144,29 @@ pub enum SourceCheck {
 
 /// Revalida a origem de uma sessão ativa (item 10).
 ///
-/// Usado pelo tick do Capture Manager: a identidade e a disponibilidade
-/// continuam monitoradas durante toda a sessão. A comparação usa a
-/// autorização armazenada na sessão (`authorization`): Window ID, HWND,
-/// PID, geração da identidade e geração da seleção. Qualquer divergência
-/// — inclusive remover a seleção e selecionar novamente a mesma janela —
-/// invalida a autorização (`IdentityChanged`).
+/// Fase 08.3 (item 8): UMA única consulta atômica
+/// (`selected_source_snapshot`) — a comparação usa a autorização
+/// armazenada na sessão (`authorization`): Window ID, HWND, PID,
+/// horário de criação do processo, geração da identidade e geração da
+/// seleção. Qualquer divergência — inclusive remover a seleção e
+/// selecionar novamente a mesma janela — invalida a autorização
+/// (`IdentityChanged`).
 pub fn revalidate_source(manager: &WindowManager, authorization: &AuthorizedSource) -> SourceCheck {
-    let selected = match manager.get_selected() {
-        Ok(Some(selected)) => selected,
+    let snapshot = match manager.selected_source_snapshot() {
+        Ok(Some(snapshot)) => snapshot,
         Ok(None) => return SourceCheck::Revoked,
         Err(_) => return SourceCheck::Unavailable,
     };
-    if selected.window.window_id != authorization.window_id
-        || selected.window.hwnd != authorization.hwnd
-        || selected.window.identity.pid != authorization.pid
-        || selected.window.identity.generation != authorization.identity_generation
-        || manager.selection_generation() != authorization.selection_generation
-    {
+    if !snapshot_matches(authorization, &snapshot) {
         // Seleção substituída ou refeita, ou identidade alterada: a
         // sessão anterior é encerrada, nunca migrada nem reautorizada.
         return SourceCheck::IdentityChanged;
     }
-    match selected.state {
+    match snapshot.state {
         WindowTrackingState::Tracking => SourceCheck::Ok {
-            width: selected.window.window_bounds.width,
-            height: selected.window.window_bounds.height,
-            revision: selected.selection.revision,
+            width: snapshot.width,
+            height: snapshot.height,
+            revision: snapshot.revision,
         },
         WindowTrackingState::Minimized => SourceCheck::Minimized,
         WindowTrackingState::Hidden | WindowTrackingState::Unavailable => SourceCheck::Unavailable,
@@ -248,5 +276,72 @@ mod tests {
         // A nova autorização (nova geração) é válida.
         let auth2 = validate_source(&mgr, &id).expect("nova autorização");
         assert!(matches!(revalidate_source(&mgr, &auth2), SourceCheck::Ok { .. }));
+    }
+
+    #[test]
+    fn snapshot_matches_detects_each_identity_field() {
+        // Fase 08.3 (item 8/15): a comparação do snapshot é por campo —
+        // qualquer divergência de identidade ou geração invalida a
+        // autorização (cenário do PDF: janela A lida com a geração da
+        // seleção nova nunca forma um snapshot consistente).
+        let (mgr, id) = selected_manager();
+        let auth = validate_source(&mgr, &id).expect("autorização");
+        // O snapshot carrega o horário de criação do processo (identidade).
+        assert_eq!(auth.process_start_time, 1_000_000);
+        let snapshot = mgr.selected_source_snapshot().expect("snapshot").expect("snapshot");
+        assert!(snapshot_matches(&auth, &snapshot));
+        let mut changed = snapshot.clone();
+        changed.selection_generation += 1;
+        assert!(!snapshot_matches(&auth, &changed));
+        let mut changed = snapshot.clone();
+        changed.identity_generation += 1;
+        assert!(!snapshot_matches(&auth, &changed));
+        let mut changed = snapshot.clone();
+        changed.process_start_time += 1;
+        assert!(!snapshot_matches(&auth, &changed));
+        let mut changed = snapshot.clone();
+        changed.pid += 1;
+        assert!(!snapshot_matches(&auth, &changed));
+        let mut changed = snapshot.clone();
+        changed.hwnd += 1;
+        assert!(!snapshot_matches(&auth, &changed));
+        // Geometria e revisão NÃO fazem parte da identidade: mudam sem
+        // invalidar a autorização (o redimensionamento é tratado à parte).
+        let mut changed = snapshot.clone();
+        changed.width += 100;
+        changed.revision += 1;
+        assert!(snapshot_matches(&auth, &changed));
+    }
+
+    #[test]
+    fn selection_change_during_validation_invalidates_authorization() {
+        // Fase 08.3 (item 8/15): troca de seleção durante a validação →
+        // autorização invalidada. O snapshot lido ANTES da troca não
+        // casa com o snapshot lido DEPOIS dela: janela antiga + geração
+        // nova nunca validam juntas.
+        let provider = Arc::new(MockWindowProvider::new(vec![
+            RawWindow::test_window(100, 111, "App A"),
+            RawWindow::test_window(200, 222, "App B"),
+        ]));
+        let mgr = Arc::new(WindowManager::with_providers(
+            provider,
+            Box::new(MockMonitorProvider::dual_different_dpi()),
+            Box::new(NoopHook),
+        ));
+        let ids = listed_ids(&mgr);
+        mgr.select(&ids[0]).expect("select A");
+        let auth_a = validate_source(&mgr, &ids[0]).expect("autorização A");
+        let snap_a = mgr.selected_source_snapshot().expect("snapshot").expect("snapshot A");
+        assert!(snapshot_matches(&auth_a, &snap_a));
+        // A seleção muda "durante a validação": o snapshot antigo não
+        // casa com o estado atual, e a revalidação invalida a sessão.
+        mgr.select(&ids[1]).expect("select B");
+        let snap_b = mgr.selected_source_snapshot().expect("snapshot").expect("snapshot B");
+        assert!(!snapshot_matches(&auth_a, &snap_b));
+        assert_eq!(revalidate_source(&mgr, &auth_a), SourceCheck::IdentityChanged);
+        // A autorização da seleção atual é válida e consistente.
+        let auth_b = validate_source(&mgr, &ids[1]).expect("autorização B");
+        assert!(snapshot_matches(&auth_b, &snap_b));
+        assert!(matches!(revalidate_source(&mgr, &auth_b), SourceCheck::Ok { .. }));
     }
 }

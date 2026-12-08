@@ -78,6 +78,16 @@ class ResourceManagementEngine:
         # transição corrente do consumidor ``visual_capture`` (informativo;
         # não é persistido na entrada do registro).
         self._visual_capture_session_id: str | None = None
+        # Fase 08.3 (item 10): geração da sessão de captura aceita por
+        # último (marca d'água contra transições atrasadas) e marca de
+        # que a VRAM registrada é estimada, não medida.
+        self._visual_capture_session_generation: int | None = None
+        self._visual_capture_vram_estimated: bool = False
+        # Fase 08.3 (item 7): indicadores da cadeia de telemetria.
+        self._last_evaluation_at: str | None = None
+        self._last_hardware_sample_sequence: int | None = None
+        self._last_hardware_sample_age_seconds: float | None = None
+        self._last_stream_summary_served_at: str | None = None
         self._hardware_tier: str = "Balanced"
         self._eval_durations_ms: deque[float] = deque(maxlen=100)
         self._eval_count: int = 0
@@ -250,6 +260,17 @@ class ResourceManagementEngine:
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             self._eval_durations_ms.append(elapsed_ms)
             self._eval_count += 1
+            # Fase 08.3 (item 7): carimbos da cadeia de telemetria — a
+            # amostra de hardware que alimentou esta avaliação e o
+            # instante da avaliação. Sem métricas, os campos voltam a
+            # None (nunca reaproveitar amostra antiga como fresca).
+            if metrics is not None:
+                self._last_hardware_sample_sequence = metrics.sample_sequence
+                self._last_hardware_sample_age_seconds = metrics.sample_age_seconds
+            else:
+                self._last_hardware_sample_sequence = None
+                self._last_hardware_sample_age_seconds = None
+            self._last_evaluation_at = datetime.now(timezone.utc).isoformat()
             return self._build_status_unlocked()
     async def select_profile(self, payload: ProfileSelectRequest) -> ResourceStatusResponse:
         async with self._lock:
@@ -360,21 +381,41 @@ class ResourceManagementEngine:
         """Sessão de captura visual corrente (None sem sessão ativa)."""
         return self._visual_capture_session_id
 
-    def _cap_visual_capture_grant(
-        self, requested_mb: float, current_granted_mb: float, remaining_budget_mb: float | None
-    ) -> float:
-        """Limita a concessão ao orçamento interno restante.
+    @property
+    def visual_capture_session_generation(self) -> int | None:
+        """Geração da sessão de captura aceita por último (Fase 08.3)."""
+        return self._visual_capture_session_generation
 
-        O ``remaining_internal_budget_mb`` do último orçamento já desconta
-        tudo o que está alocado (inclusive a concessão corrente deste
-        consumidor), por isso o teto soma a concessão atual de volta. Sem
-        orçamento calculado ainda (motor sem nenhuma avaliação), concede o
-        valor pedido — o teto efetivo de RAM/VRAM, o limite de FPS e a
-        suspensão em estado CRÍTICO são aplicados pelo lado Rust.
+    @property
+    def visual_capture_vram_estimated(self) -> bool:
+        """A VRAM registrada é estimativa (não medida) — Fase 08.3."""
+        return self._visual_capture_vram_estimated
+
+    def _cap_visual_capture_grant(
+        self,
+        requested_mb: float,
+        current_granted_mb: float,
+        total_allocated_mb: float,
+        additional_budget_mb: float | None,
+    ) -> float:
+        """Limita a concessão ao orçamento restante, calculado na hora.
+
+        ``additional_budget_mb`` é o teto do último ``evaluate_once``
+        (SO disponível menos reserva); dele desconta-se tudo o que está
+        alocado AGORA no registro (totais vivos, que já incluem a
+        concessão corrente deste consumidor) e soma-se a concessão
+        corrente de volta — ela está sendo substituída, não somada.
+        Somar a concessão corrente ao ``remaining`` do último orçamento
+        (como antes) superestimava o teto, porque aquele ``remaining``
+        foi calculado antes da concessão existir. Sem nenhuma avaliação
+        ainda (sem orçamento), concede o valor pedido — o teto efetivo
+        de RAM/VRAM, o limite de FPS e a suspensão em estado CRÍTICO
+        são aplicados pelo lado Rust.
         """
-        if remaining_budget_mb is None:
+        if additional_budget_mb is None:
             return round(max(0.0, requested_mb), 2)
-        return round(min(max(0.0, requested_mb), max(0.0, remaining_budget_mb + current_granted_mb)), 2)
+        ceiling = additional_budget_mb - (total_allocated_mb - current_granted_mb)
+        return round(min(max(0.0, requested_mb), max(0.0, ceiling)), 2)
 
     async def update_visual_capture(
         self,
@@ -382,6 +423,8 @@ class ResourceManagementEngine:
         ram_mb: float = 0.0,
         vram_mb: float = 0.0,
         session_id: str | None = None,
+        vram_estimated: bool = False,
+        session_generation: int | None = None,
     ) -> ConsumerModuleEntry:
         """Atualiza o registro do consumidor ``visual_capture`` conforme o
         estado real da sessão de captura (Fase 08.1, item 11).
@@ -399,6 +442,20 @@ class ResourceManagementEngine:
         - ``INITIALIZING``/``INACTIVE``/``ENDED``: operational=False e
           0 MB concedidos (em ``INITIALIZING`` o pedido é registrado, sem
           concessão, até a sessão ficar ativa).
+
+        Fase 08.3 (item 10) — descarte de transição atrasada: uma
+        transição de sessão anterior nunca modifica o estado de uma
+        sessão mais recente. É descartada (devolve a entrada corrente
+        sem alterá-la) quando (a) a geração informada é menor que a
+        última geração aceita, ou (b) é um encerramento (``ENDED`` /
+        ``INACTIVE``) de outra sessão enquanto há uma sessão registrada.
+        Sem ``session_generation`` nem ``session_id`` não há como ordenar
+        — a transição é aceita (compatibilidade com clientes antigos).
+
+        Redimensionamento: uma nova transição ``ACTIVE`` para a mesma
+        sessão revalida o custo pedido contra o orçamento restante (o
+        teto soma a concessão corrente de volta); pedir menos libera a
+        diferença, pedir mais é limitado ao teto.
         """
         try:
             parsed_state = VisualCaptureState(state)
@@ -409,24 +466,46 @@ class ResourceManagementEngine:
             ) from None
         if ram_mb < 0 or vram_mb < 0:
             raise ValueError("ram_mb e vram_mb devem ser maiores ou iguais a zero.")
+        if session_generation is not None and session_generation < 0:
+            raise ValueError("session_generation deve ser maior ou igual a zero.")
 
         async with self._lock:
             current = next(
                 c for c in self._registry.list_consumers() if c.module_id == "visual_capture"
             )
+            # Transição atrasada de sessão anterior: descarta sem tocar
+            # no registro da sessão mais recente.
+            if (
+                session_generation is not None
+                and self._visual_capture_session_generation is not None
+                and session_generation < self._visual_capture_session_generation
+            ):
+                return current.model_copy()
+            if (
+                parsed_state in (VisualCaptureState.ENDED, VisualCaptureState.INACTIVE)
+                and session_id is not None
+                and self._visual_capture_session_id is not None
+                and session_id != self._visual_capture_session_id
+            ):
+                return current.model_copy()
             if parsed_state is VisualCaptureState.ACTIVE:
                 last_budget = self._last_budget
                 granted_ram = self._cap_visual_capture_grant(
                     ram_mb,
                     current.granted_ram_mb,
-                    last_budget.ram.remaining_internal_budget_mb if last_budget else None,
+                    self._registry.total_allocated_ram_mb(),
+                    last_budget.ram.nexa_additional_budget_mb if last_budget else None,
                 )
                 granted_vram = self._cap_visual_capture_grant(
                     vram_mb,
                     current.granted_vram_mb,
-                    last_budget.vram.remaining_internal_budget_mb if last_budget else None,
+                    self._registry.total_allocated_vram_mb(),
+                    last_budget.vram.nexa_additional_budget_mb if last_budget else None,
                 )
                 self._visual_capture_session_id = session_id
+                if session_generation is not None:
+                    self._visual_capture_session_generation = session_generation
+                self._visual_capture_vram_estimated = vram_estimated
                 return self._registry.update_consumer(
                     "visual_capture",
                     implemented=True,
@@ -436,10 +515,15 @@ class ResourceManagementEngine:
                     granted_ram_mb=granted_ram,
                     requested_vram_mb=round(max(0.0, vram_mb), 2),
                     granted_vram_mb=granted_vram,
+                    vram_estimated=vram_estimated,
+                    session_generation=session_generation,
                 )
             if parsed_state is VisualCaptureState.SUSPENDED:
                 # RAM/VRAM retidas: a sessão pausada segue alocada.
                 self._visual_capture_session_id = session_id
+                if session_generation is not None:
+                    self._visual_capture_session_generation = session_generation
+                self._visual_capture_vram_estimated = vram_estimated
                 return self._registry.update_consumer(
                     "visual_capture",
                     implemented=True,
@@ -449,9 +533,14 @@ class ResourceManagementEngine:
                     granted_ram_mb=current.granted_ram_mb,
                     requested_vram_mb=current.requested_vram_mb,
                     granted_vram_mb=current.granted_vram_mb,
+                    vram_estimated=vram_estimated,
+                    session_generation=session_generation,
                 )
             if parsed_state is VisualCaptureState.INITIALIZING:
                 self._visual_capture_session_id = session_id
+                if session_generation is not None:
+                    self._visual_capture_session_generation = session_generation
+                self._visual_capture_vram_estimated = vram_estimated
                 return self._registry.update_consumer(
                     "visual_capture",
                     implemented=True,
@@ -461,9 +550,13 @@ class ResourceManagementEngine:
                     granted_ram_mb=0.0,
                     requested_vram_mb=round(max(0.0, vram_mb), 2),
                     granted_vram_mb=0.0,
+                    vram_estimated=vram_estimated,
+                    session_generation=session_generation,
                 )
             # INACTIVE e ENDED: sem sessão ativa, sem concessão.
             self._visual_capture_session_id = None
+            self._visual_capture_session_generation = None
+            self._visual_capture_vram_estimated = False
             return self._registry.update_consumer(
                 "visual_capture",
                 implemented=True,
@@ -473,6 +566,8 @@ class ResourceManagementEngine:
                 granted_ram_mb=0.0,
                 requested_vram_mb=0.0,
                 granted_vram_mb=0.0,
+                vram_estimated=False,
+                session_generation=None,
             )
 
     def _build_status_unlocked(self) -> ResourceStatusResponse:
@@ -580,6 +675,11 @@ class ResourceManagementEngine:
             assert self._last_analysis is not None and self._last_budget is not None
             a = self._last_analysis
             b = self._last_budget
+            # Fase 08.3 (item 7): cada resumo servido carimba o instante —
+            # o loop do WebSocket chama este método imediatamente antes de
+            # publicar o pacote, então este carimbo é o "último pacote
+            # publicado" da cadeia de diagnóstico.
+            self._last_stream_summary_served_at = datetime.now(timezone.utc).isoformat()
             return ResourceStreamSummary(
                 session_id=getattr(self._metrics_provider, "instance_id", hardware_monitor.instance_id),
                 evaluation_sequence=self._eval_count,
@@ -605,6 +705,10 @@ class ResourceManagementEngine:
                 thermal_state=a.thermal.state,
                 highest_temp_celsius=a.thermal.highest_celsius,
                 power_mode=a.power.mode,
+                last_hardware_sample_sequence=self._last_hardware_sample_sequence,
+                last_hardware_sample_age_seconds=self._last_hardware_sample_age_seconds,
+                last_evaluation_at=self._last_evaluation_at,
+                last_stream_summary_served_at=self._last_stream_summary_served_at,
                 restriction_reasons=list(a.restriction_reasons),
                 recent_decisions=self._decisions.list_decisions(limit=8),
                 # Fase 06.2: o resumo do stream carrega o orçamento completo e o

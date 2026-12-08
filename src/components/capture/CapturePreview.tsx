@@ -107,8 +107,19 @@ export function CapturePreview() {
           lastDrawnSequenceRef.current = frame.metadata.sequence;
           lastDrawnConfigGenerationRef.current = frame.metadata.config_generation;
           // Confirma a apresentação ao Rust (métricas de `presented_frames`
-          // e latência fim a fim). Erro aqui nunca quebra a UI.
-          void captureService.notePreviewPresented(frame.metadata.sequence).catch(() => {});
+          // e latência fim a fim). A confirmação leva a identidade
+          // completa do quadro (sessão, gerações e sequência, vindas do
+          // cabeçalho binário) para o Rust só contar quadros efetivamente
+          // servidos e ainda não contabilizados (Fase 08.3, item 13).
+          // Erro aqui nunca quebra a UI.
+          void captureService
+            .notePreviewPresented({
+              sequence: frame.metadata.sequence,
+              session_id: frame.metadata.session_id,
+              session_generation: frame.metadata.session_generation,
+              config_generation: frame.metadata.config_generation,
+            })
+            .catch(() => {});
         } finally {
           inFlightRef.current = false;
         }

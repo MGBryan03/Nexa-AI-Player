@@ -133,7 +133,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           )}
           <div className="flex justify-between items-center mt-5">
             <span className="sidebar-version code-label">
-              v0.8.2 <span className="text-primary">NATIVE</span>
+              v0.8.3 <span className="text-primary">NATIVE</span>
             </span>
             <Button
               variant="ghost"

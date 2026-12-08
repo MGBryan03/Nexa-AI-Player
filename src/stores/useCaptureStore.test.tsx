@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { acquireCaptureSubscription, useCaptureStore } from "@/stores/useCaptureStore";
+import {
+  acquireCaptureSubscription,
+  estimateCaptureVramMb,
+  useCaptureStore,
+} from "@/stores/useCaptureStore";
 import type { CaptureEventPayload, CaptureStatus } from "@/types/capture";
 
 const { invoke, listen } = vi.hoisted(() => ({
@@ -15,7 +19,7 @@ function native() {
 
 function makeStatus(overrides: Partial<CaptureStatus> = {}): CaptureStatus {
   return {
-    contract_version: "0.8.2",
+    contract_version: "0.8.3",
     state: "IDLE",
     session: null,
     config_requested: {
@@ -513,7 +517,7 @@ describe("useCaptureStore — Fase 08", () => {
     const newSession = activeSession({ session_id: "cap-2", generation: 1 });
     invoke.mockResolvedValueOnce(newSession);
     invoke.mockResolvedValueOnce({
-      contract_version: "0.8.2",
+      contract_version: "0.8.3",
       status: makeStatus({ state: "CAPTURING", revision: 7, session: newSession }),
       statistics: statisticsPayload(),
       event_history: [],
@@ -529,5 +533,292 @@ describe("useCaptureStore — Fase 08", () => {
     expect(useCaptureStore.getState().previewMeta).toBeNull();
     expect(useCaptureStore.getState().previewDimensions).toBeNull();
     expect(useCaptureStore.getState().previewSequence).toBe(0);
+  });
+});
+
+describe("useCaptureStore — Fase 08.3 (item 10)", () => {
+  it("estimateCaptureVramMb estima as superfícies (pool + staging + prévia)", () => {
+    // 640×640 BGRA8 × (3 buffers + staging + prévia) = 7,8125 MiB.
+    expect(
+      estimateCaptureVramMb({
+        profile: "balanced",
+        target_fps: 30,
+        max_width: 640,
+        max_height: 640,
+        max_buffers: 3,
+        preserve_aspect_ratio: true,
+      }),
+    ).toBe(7.81);
+    // 416×416 × (2 + 2) = 2,640625 MiB.
+    expect(
+      estimateCaptureVramMb({
+        profile: "low",
+        target_fps: 15,
+        max_width: 416,
+        max_height: 416,
+        max_buffers: 2,
+        preserve_aspect_ratio: true,
+      }),
+    ).toBe(2.64);
+    expect(
+      estimateCaptureVramMb({
+        profile: "minimal",
+        target_fps: 10,
+        max_width: 0,
+        max_height: 0,
+        max_buffers: 0,
+        preserve_aspect_ratio: true,
+      }),
+    ).toBe(0);
+  });
+
+  it("informa VRAM estimada (nunca 0) ao Resource Registry", () => {
+    invoke.mockReset();
+    useCaptureStore.setState({
+      session: activeSession({ session_id: "cap-vram", generation: 2 }),
+      revision: 0,
+      statistics: null,
+    });
+    useCaptureStore.getState().applyCaptureEvent({
+      event: "state-changed",
+      revision: 1,
+      session_id: "cap-vram",
+      state: "CAPTURING",
+      statistics: null,
+      config: null,
+      reason: null,
+      at: "2026-12-08T00:00:00Z",
+    });
+    const posts = invoke.mock.calls.filter(([cmd]) => cmd === "backend_post");
+    expect(posts).toHaveLength(1);
+    const [, params] = posts[0] as [string, { endpoint: string; body: Record<string, unknown> }];
+    expect(params.endpoint).toBe("/api/v1/resources/consumers/visual_capture/state");
+    expect(params.body["state"]).toBe("ACTIVE");
+    expect(params.body["session_id"]).toBe("cap-vram");
+    // Configuração efetiva padrão do teste: 640×640, 3 buffers → 7,81 MiB.
+    expect(params.body["vram_mb"]).toBe(7.81);
+    expect(params.body["vram_mb"]).not.toBe(0);
+    // Fase 08.3 (item 10) — a estimativa é marcada como tal e a geração
+    // da sessão acompanha a transição, para o backend descartar uma
+    // transição atrasada de sessão anterior.
+    expect(params.body["vram_estimated"]).toBe(true);
+    expect(params.body["session_generation"]).toBe(2);
+  });
+
+  /** Entrada do consumidor `visual_capture` devolvida pelo registro. */
+  function consumerEntry(overrides: Record<string, unknown> = {}) {
+    return {
+      module_id: "visual_capture",
+      display_name: "Captura visual",
+      planned_phase: "08",
+      implemented: true,
+      operational: true,
+      priority: "P2",
+      state: "ACTIVE",
+      requested_ram_mb: 50,
+      granted_ram_mb: 50,
+      requested_vram_mb: 8,
+      granted_vram_mb: 8,
+      vram_estimated: true,
+      session_generation: 5,
+      supports_load_reduction: true,
+      supports_cancellation: true,
+      ...overrides,
+    };
+  }
+
+  it("aplica a concessão do engine ao Capture Manager quando o registro concede (ACTIVE)", async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === "backend_post") return Promise.resolve(consumerEntry());
+      if (command === "capture_set_resource_budget")
+        return Promise.resolve(makeStatus({ state: "CAPTURING", revision: 2 }));
+      return Promise.resolve(null);
+    });
+    useCaptureStore.setState({
+      session: activeSession({ session_id: "cap-budget-1", generation: 5 }),
+      revision: 0,
+      statistics: null,
+    });
+    useCaptureStore.getState().applyCaptureEvent({
+      event: "state-changed",
+      revision: 1,
+      session_id: "cap-budget-1",
+      state: "CAPTURING",
+      statistics: null,
+      config: null,
+      reason: null,
+      at: "2026-12-08T00:00:00Z",
+    });
+    await vi.waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("capture_set_resource_budget", {
+        ram_bytes: 50 * 1024 * 1024,
+        vram_bytes: 8 * 1024 * 1024,
+      });
+    });
+  });
+
+  it("não chama capture_set_resource_budget sem concessão observável (INITIALIZING devolve 0)", async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === "backend_post")
+        return Promise.resolve(
+          consumerEntry({
+            state: "INITIALIZING",
+            operational: false,
+            granted_ram_mb: 0,
+            granted_vram_mb: 0,
+            session_generation: 6,
+          }),
+        );
+      return Promise.resolve(null);
+    });
+    useCaptureStore.setState({
+      session: activeSession({ session_id: "cap-budget-2", generation: 6 }),
+      revision: 0,
+      statistics: null,
+    });
+    useCaptureStore.getState().applyCaptureEvent({
+      event: "state-changed",
+      revision: 1,
+      session_id: "cap-budget-2",
+      state: "INITIALIZING",
+      statistics: null,
+      config: null,
+      reason: null,
+      at: "2026-12-08T00:00:00Z",
+    });
+    // O report é fire-and-forget: espera a promise resolver e confirma
+    // que nenhum orçamento (zero é limite real, não desconhecido) foi enviado.
+    await vi.waitFor(() => {
+      expect(invoke.mock.calls.filter(([cmd]) => cmd === "backend_post")).toHaveLength(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(invoke).not.toHaveBeenCalledWith("capture_set_resource_budget", expect.anything());
+  });
+
+  it("não aplica concessão de resposta descartada (geração diferente da informada)", async () => {
+    invoke.mockImplementation((command: string) => {
+      if (command === "backend_post")
+        return Promise.resolve(consumerEntry({ session_generation: 9 }));
+      return Promise.resolve(null);
+    });
+    useCaptureStore.setState({
+      session: activeSession({ session_id: "cap-budget-3", generation: 8 }),
+      revision: 0,
+      statistics: null,
+    });
+    useCaptureStore.getState().applyCaptureEvent({
+      event: "state-changed",
+      revision: 1,
+      session_id: "cap-budget-3",
+      state: "CAPTURING",
+      statistics: null,
+      config: null,
+      reason: null,
+      at: "2026-12-08T00:00:00Z",
+    });
+    await vi.waitFor(() => {
+      expect(invoke.mock.calls.filter(([cmd]) => cmd === "backend_post")).toHaveLength(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(invoke).not.toHaveBeenCalledWith("capture_set_resource_budget", expect.anything());
+  });
+
+  it("não repete capture_set_resource_budget quando a concessão não muda (ACTIVE → SUSPENDED)", async () => {
+    // Concessão DISTINTA da do teste anterior: o último orçamento aplicado
+    // é módulo-global (dedupe entre transições), então reutilizar os
+    // mesmos 50/8 MB faria este teste passar por motivo errado (sem chamada).
+    invoke.mockImplementation((command: string) => {
+      if (command === "backend_post")
+        return Promise.resolve(
+          consumerEntry({ granted_ram_mb: 40, granted_vram_mb: 6, requested_ram_mb: 40 }),
+        );
+      if (command === "capture_set_resource_budget")
+        return Promise.resolve(makeStatus({ state: "CAPTURING", revision: 2 }));
+      return Promise.resolve(null);
+    });
+    useCaptureStore.setState({
+      session: activeSession({ session_id: "cap-budget-4", generation: 5 }),
+      revision: 0,
+      statistics: null,
+    });
+    useCaptureStore.getState().applyCaptureEvent({
+      event: "state-changed",
+      revision: 1,
+      session_id: "cap-budget-4",
+      state: "CAPTURING",
+      statistics: null,
+      config: null,
+      reason: null,
+      at: "2026-12-08T00:00:00Z",
+    });
+    await vi.waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("capture_set_resource_budget", {
+        ram_bytes: 40 * 1024 * 1024,
+        vram_bytes: 6 * 1024 * 1024,
+      });
+    });
+    // Suspensão: o registro retém a mesma concessão — o comando não é repetido.
+    useCaptureStore.getState().applyCaptureEvent({
+      event: "state-changed",
+      revision: 2,
+      session_id: "cap-budget-4",
+      state: "SUSPENDED",
+      statistics: null,
+      config: null,
+      reason: null,
+      at: "2026-12-08T00:00:01Z",
+    });
+    await vi.waitFor(() => {
+      expect(invoke.mock.calls.filter(([cmd]) => cmd === "backend_post")).toHaveLength(2);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "capture_set_resource_budget")).toHaveLength(
+      1,
+    );
+  });
+
+  it("evento de outra sessão não reescreve o registro da sessão atual", () => {
+    invoke.mockReset();
+    useCaptureStore.setState({
+      session: activeSession({ session_id: "cap-guard", generation: 3 }),
+      revision: 5,
+      statistics: null,
+    });
+    useCaptureStore.getState().applyCaptureEvent({
+      event: "state-changed",
+      revision: 6,
+      session_id: "cap-guard",
+      state: "CAPTURING",
+      statistics: null,
+      config: null,
+      reason: null,
+      at: "2026-12-08T00:00:00Z",
+    });
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "backend_post")).toHaveLength(1);
+    // Evento atrasado de outra sessão: descartado antes de reportar.
+    useCaptureStore.getState().applyCaptureEvent({
+      event: "state-changed",
+      revision: 7,
+      session_id: "cap-outra",
+      state: "STOPPED",
+      statistics: null,
+      config: null,
+      reason: null,
+      at: "2026-12-08T00:00:00Z",
+    });
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "backend_post")).toHaveLength(1);
+    expect(useCaptureStore.getState().captureState).toBe("CAPTURING");
+  });
+
+  it("applyResourceState devolve true no sucesso e false na falha (item 6)", async () => {
+    invoke.mockReset();
+    invoke.mockResolvedValueOnce(makeStatus({ state: "CAPTURING", revision: 1 }));
+    expect(await useCaptureStore.getState().applyResourceState("CRITICAL")).toBe(true);
+    expect(useCaptureStore.getState().captureState).toBe("CAPTURING");
+
+    invoke.mockReset();
+    invoke.mockRejectedValueOnce(new Error("IPC falhou"));
+    expect(await useCaptureStore.getState().applyResourceState("NORMAL")).toBe(false);
+    expect(useCaptureStore.getState().error).toMatch(/IPC falhou/);
   });
 });

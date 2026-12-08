@@ -10,6 +10,19 @@
 use super::capture_types::{profile_limits, scale_to_limit, CaptureConfig, CaptureProfile, ResourcePressure};
 use std::time::{Duration, Instant};
 
+/// Limites CONSERVADORES do modo degradado (Fase 08.3, item 5 — PDF,
+/// para o hardware de referência i7-11800H / GTX 1650 / 8 GB RAM):
+/// sem telemetria confiável, a captura continua (o espelhamento NÃO é
+/// bloqueado), mas com FPS, resolução processada e buffers reduzidos —
+/// o custo das texturas nativas (frame pool + staging) também conta, e
+/// é validado pelo manager na admissão. Perfis High e Extreme ficam
+/// temporariamente limitados a estes tetos.
+pub const DEGRADED_MAX_FPS: u32 = 10;
+/// Resolução processada máxima sem telemetria (416×416).
+pub const DEGRADED_MAX_DIMENSION: u32 = 416;
+/// Buffers máximos sem telemetria.
+pub const DEGRADED_MAX_BUFFERS: usize = 2;
+
 /// Controle de frequência de processamento/apresentação.
 #[derive(Debug)]
 pub struct FrameScheduler {
@@ -125,6 +138,46 @@ pub fn effective_config(requested: &CaptureConfig, pressure: ResourcePressure) -
     effective
 }
 
+/// Configuração efetiva com a disponibilidade da telemetria
+/// (Fase 08.3, item 5).
+///
+/// - Telemetria DISPONÍVEL: aplica o orçamento efetivo
+///   (`effective_config` com a pressão real).
+/// - Telemetria INDISPONÍVEL: aplica os limites conservadores — FPS
+///   até 10, resolução processada até 416×416, buffers até 2 — qualquer
+///   que seja a pressão registrada (que pode estar defasada) e qualquer
+///   que seja o perfil solicitado (High/Extreme temporariamente
+///   limitados). A captura NÃO é bloqueada: continua em CAPTURING com
+///   estes limites. A pressão crítica previamente confirmada continua
+///   bloqueada — mas isso é decisão do manager (suspensão), não desta
+///   função.
+/// - Recuperação GRADUAL (`recovering`, telemetria recém-restabelecida):
+///   o FPS sobe no máximo a 15 até o fim da janela de recuperação, em
+///   vez de saltar direto ao perfil cheio.
+pub fn effective_config_with_telemetry(
+    requested: &CaptureConfig,
+    pressure: ResourcePressure,
+    telemetry_available: bool,
+    recovering: bool,
+) -> CaptureConfig {
+    let mut effective = effective_config(requested, pressure);
+    if !telemetry_available {
+        effective.target_fps = effective.target_fps.min(DEGRADED_MAX_FPS);
+        let (w, h) = scale_to_limit(
+            effective.max_width,
+            effective.max_height,
+            DEGRADED_MAX_DIMENSION,
+            DEGRADED_MAX_DIMENSION,
+        );
+        effective.max_width = w.max(64);
+        effective.max_height = h.max(64);
+        effective.max_buffers = effective.max_buffers.min(DEGRADED_MAX_BUFFERS);
+    } else if recovering {
+        effective.target_fps = effective.target_fps.min(15);
+    }
+    effective
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +281,80 @@ mod tests {
         let error = effective_config(&requested, ResourcePressure::Error);
         assert_eq!(error.target_fps, 10);
         assert_eq!((error.max_width, error.max_height), (320, 320));
+    }
+
+    #[test]
+    fn degraded_mode_applies_pdf_simulation() {
+        // Fase 08.3 (item 5/15): simulação do PDF — telemetria
+        // indisponível, sem pausa manual, último estado confiável
+        // NORMAL, perfil solicitado Balanced → CAPTURING — DEGRADED,
+        // FPS solicitado 30 → FPS permitido 10.
+        let requested = CaptureConfig {
+            profile: CaptureProfile::Balanced,
+            target_fps: 30,
+            max_width: 640,
+            max_height: 640,
+            max_buffers: 3,
+            preserve_aspect_ratio: true,
+        };
+        let degraded =
+            effective_config_with_telemetry(&requested, ResourcePressure::Normal, false, false);
+        assert_eq!(degraded.target_fps, 10);
+        assert_eq!((degraded.max_width, degraded.max_height), (416, 416));
+        assert_eq!(degraded.max_buffers, 2);
+        // Com telemetria, o orçamento efetivo vale integralmente.
+        let live = effective_config_with_telemetry(&requested, ResourcePressure::Normal, true, false);
+        assert_eq!(live.target_fps, 30);
+        assert_eq!((live.max_width, live.max_height), (640, 640));
+        assert_eq!(live.max_buffers, 3);
+    }
+
+    #[test]
+    fn degraded_mode_limits_high_and_extreme_profiles() {
+        // Fase 08.3 (item 5/15): telemetria perdida em Extreme → redução
+        // EFETIVA do perfil (não só aviso visual).
+        let requested = CaptureConfig {
+            profile: CaptureProfile::Extreme,
+            target_fps: 60,
+            max_width: 960,
+            max_height: 960,
+            max_buffers: 3,
+            preserve_aspect_ratio: true,
+        };
+        let degraded =
+            effective_config_with_telemetry(&requested, ResourcePressure::Normal, false, false);
+        assert_eq!(degraded.target_fps, 10);
+        assert_eq!((degraded.max_width, degraded.max_height), (416, 416));
+        assert_eq!(degraded.max_buffers, 2);
+        let high = CaptureConfig {
+            profile: CaptureProfile::High,
+            target_fps: 45,
+            max_width: 640,
+            max_height: 640,
+            max_buffers: 3,
+            preserve_aspect_ratio: true,
+        };
+        let degraded_high =
+            effective_config_with_telemetry(&high, ResourcePressure::Normal, false, false);
+        assert_eq!(degraded_high.target_fps, 10);
+        assert_eq!(degraded_high.max_buffers, 2);
+    }
+
+    #[test]
+    fn recovering_mode_recovers_gradually_not_instantly() {
+        // Fase 08.3 (item 5/15): telemetria recuperada → recuperação
+        // GRADUAL (FPS limitado a 15 na janela de recuperação).
+        let requested = CaptureConfig {
+            profile: CaptureProfile::Balanced,
+            target_fps: 30,
+            max_width: 640,
+            max_height: 640,
+            max_buffers: 3,
+            preserve_aspect_ratio: true,
+        };
+        let recovering =
+            effective_config_with_telemetry(&requested, ResourcePressure::Normal, true, true);
+        assert_eq!(recovering.target_fps, 15);
+        assert_eq!((recovering.max_width, recovering.max_height), (640, 640));
     }
 }

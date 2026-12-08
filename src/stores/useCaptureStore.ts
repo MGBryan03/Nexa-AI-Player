@@ -3,7 +3,7 @@ import { isTauriRuntime } from "@/shared/backendBridge";
 import { useBackendStore } from "@/stores/useBackendStore";
 import { captureService, subscribeCaptureEvents } from "@/services/captureService";
 import { resourcesApi } from "@/services/resourcesApi";
-import type { VisualCaptureState } from "@/types/resources";
+import type { ConsumerModuleEntry, VisualCaptureState } from "@/types/resources";
 import type {
   CaptureCapabilities,
   CaptureConfig,
@@ -82,7 +82,7 @@ export interface CaptureStoreState {
   pauseCapture: () => Promise<void>;
   resumeCapture: () => Promise<void>;
   updateConfig: (config: CaptureConfig) => Promise<void>;
-  applyResourceState: (state: ResourcePressure) => Promise<void>;
+  applyResourceState: (state: ResourcePressure) => Promise<boolean>;
   /** Busca a prévia sob demanda e desenha fora do React (os bytes não entram no estado). */
   requestPreviewFrame: () => Promise<PreviewFrame | null>;
   /** Limpa a prévia local (metadados, dimensões e sequência) sem tocar na sessão. */
@@ -116,21 +116,93 @@ function invalidatePreviewRequests(): void {
  * Fase 08.1 (item 11) — informa ao Resource Registry o estado real da
  * sessão de captura visual (`POST /consumers/visual_capture/state`).
  * Fire-and-forget: falha (backend fora do ar, web) nunca quebra a
- * captura. Só envia quando o par (estado, sessão) muda, para não
- * inundar o backend a cada evento de estatísticas.
+ * captura. Só envia quando o trio (estado, sessão, geração) muda, para
+ * não inundar o backend a cada evento de estatísticas — e para que uma
+ * transição repetida/atrasada da mesma sessão não reescreva o registro.
+ *
+ * Fase 08.3 (item 10): a VRAM enviada NUNCA é 0 como "sem consumo" — o
+ * frontend não mede VRAM, então envia a estimativa fundamentada de
+ * `estimateCaptureVramMb` (superfícies × resolução) e marca a estimativa
+ * com `vram_estimated: true` no corpo (o contrato Python já aceita o
+ * campo e o `resourcesApi` o repassa). A geração da sessão vai em
+ * `session_generation`, para o backend descartar transições atrasadas
+ * de uma sessão anterior.
+ *
+ * A resposta do endpoint É a entrada do consumidor `visual_capture` no
+ * registro — com a concessão do engine (`granted_ram_mb`,
+ * `granted_vram_mb`). Quando ela representa uma concessão real da
+ * sessão corrente (estado ACTIVE ou SUSPENDED, geração conferida), o
+ * orçamento concedido é aplicado ao Capture Manager via
+ * `capture_set_resource_budget` (item 10): sem concessão observável
+ * (INITIALIZING/INACTIVE/ENDED devolvem 0 por construção) nada é
+ * chamado — zero é limite real, não desconhecido.
  */
 let lastReportedVisualCaptureKey = "";
+/** Último orçamento concedido já aplicado ao Capture Manager (em bytes). */
+let lastAppliedResourceBudgetKey = "";
 function reportVisualCaptureState(
   state: VisualCaptureState,
   sessionId: string | null,
+  sessionGeneration: number | null,
   ramMb: number,
+  vramMb: number,
 ): void {
-  const key = `${state}:${sessionId ?? ""}`;
+  const key = `${state}:${sessionId ?? ""}:${sessionGeneration ?? ""}`;
   if (key === lastReportedVisualCaptureKey) return;
   lastReportedVisualCaptureKey = key;
   void resourcesApi
-    .reportVisualCaptureState({ state, ram_mb: ramMb, vram_mb: 0, session_id: sessionId })
+    .reportVisualCaptureState({
+      state,
+      ram_mb: ramMb,
+      vram_mb: vramMb,
+      session_id: sessionId,
+      vram_estimated: true,
+      session_generation: sessionGeneration,
+    })
+    .then((entry) => {
+      applyGrantedBudget(entry, sessionGeneration);
+    })
     .catch(() => {});
+}
+
+/**
+ * Fase 08.3 (item 10) — aplica ao Capture Manager o orçamento concedido
+ * pelo Resource Management Engine ao `visual_capture`, lido da entrada
+ * do consumidor devolvida pelo registro. Só há concessão observável
+ * quando o registro a concedeu de fato (ACTIVE) ou a retém de uma
+ * sessão pausada (SUSPENDED); INITIALIZING/INACTIVE/ENDED devolvem
+ * 0 MB por construção (ainda sem concessão ou já encerrada) e nunca
+ * geram chamada — zero seria um limite real, não "desconhecido".
+ * A geração da entrada tem que ser a da sessão que acabou de ser
+ * informada: uma resposta de transição descartada (sessão anterior)
+ * nunca altera o orçamento da sessão corrente. Só chama quando o par
+ * (RAM, VRAM) muda, para não repetir o comando a cada transição.
+ */
+function applyGrantedBudget(entry: ConsumerModuleEntry, sessionGeneration: number | null): void {
+  if (entry.state !== "ACTIVE" && entry.state !== "SUSPENDED") return;
+  if (sessionGeneration === null) return;
+  if (entry.session_generation !== sessionGeneration) return;
+  const ramBytes = Math.round(entry.granted_ram_mb * 1024 * 1024);
+  const vramBytes = Math.round(entry.granted_vram_mb * 1024 * 1024);
+  const budgetKey = `${ramBytes}:${vramBytes}`;
+  if (budgetKey === lastAppliedResourceBudgetKey) return;
+  lastAppliedResourceBudgetKey = budgetKey;
+  void captureService.setResourceBudget(ramBytes, vramBytes).catch(() => {});
+}
+
+/**
+ * Fase 08.3 (item 10) — estimativa fundamentada da VRAM consumida pela
+ * captura, em MiB, a partir das superfícies que o Capture Manager aloca:
+ * frame pool (`max_buffers` superfícies) + 1 textura de staging + 1
+ * superfície da prévia, cada uma com `max_width × max_height × 4` bytes
+ * (BGRA8). É uma ESTIMATIVA — o frontend não mede VRAM — e deve ser
+ * tratada como tal no backend (`vram_estimated`); nunca 0, que seria
+ * lido como ausência de consumo gráfico.
+ */
+export function estimateCaptureVramMb(config: CaptureConfig): number {
+  const surfaces = Math.max(1, config.max_buffers) + 2;
+  const bytesPerSurface = Math.max(0, config.max_width) * Math.max(0, config.max_height) * 4;
+  return Math.round(((bytesPerSurface * surfaces) / 1024 / 1024) * 100) / 100;
 }
 
 /** Mapeia o estado da sessão de captura para o estado do registro. */
@@ -275,10 +347,15 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
             : null;
     if (targetState !== null) {
       const stats = get().statistics;
+      const current = get();
       reportVisualCaptureState(
         toVisualCaptureState(targetState),
-        payload.session_id ?? get().session?.session_id ?? null,
+        payload.session_id ?? current.session?.session_id ?? null,
+        current.session?.generation ?? null,
         stats ? stats.allocated_memory_bytes / 1024 / 1024 : 0,
+        // Fase 08.3 (item 10): VRAM estimada a partir da configuração
+        // efetiva — nunca 0 como "sem consumo gráfico".
+        estimateCaptureVramMb(current.configEffective),
       );
     }
   },
@@ -358,7 +435,14 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
         actionBusy: false,
       });
       // A sessão começou a inicializar: o registro sai de INACTIVE.
-      reportVisualCaptureState("INITIALIZING", session.session_id, 0);
+      // VRAM estimada a partir da configuração pedida (fase 08.3).
+      reportVisualCaptureState(
+        "INITIALIZING",
+        session.session_id,
+        session.generation,
+        0,
+        estimateCaptureVramMb(config ?? defaultConfig()),
+      );
       // A revisão vem do backend: `refreshDiagnostics` aplica o
       // `revision` nativo do status (nunca `prev.revision + 1` artificial).
       await get().refreshDiagnostics();
@@ -440,7 +524,10 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
 
   applyResourceState: async (state) => {
     // Navegador: sem operações nativas — nenhuma chamada IPC é feita.
-    if (!isTauriRuntime()) return;
+    // Fase 08.3 (item 6): devolve se a aplicação foi confirmada — o hook
+    // de sincronização só marca o estado como aplicado após sucesso e
+    // agenda novas tentativas controladas em caso de falha.
+    if (!isTauriRuntime()) return false;
     try {
       const status = await captureService.applyResourceState(state);
       set((prev) => {
@@ -453,8 +540,10 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
           revision: Math.max(prev.revision, status.revision),
         };
       });
+      return true;
     } catch (err) {
       set({ error: extractErrorMessage(err, "Erro ao aplicar estado de recursos à captura.") });
+      return false;
     }
   },
 

@@ -300,3 +300,155 @@ async def test_endpoint_requires_session_token(_singleton_inactive):
     async with AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client:
         response = await client.post(URL, json={"state": "ACTIVE", "ram_mb": 50.0})
     assert response.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Fase 08.3 (item 10 / item 15): descarte de transição atrasada,
+# redimensionamento com nova validação de custo e VRAM estimada.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_stale_ended_from_previous_session_is_discarded():
+    """ENDED atrasado da sessão anterior não limpa a sessão mais recente."""
+    engine = _generous_engine()
+    try:
+        await engine.start()
+        await engine.update_visual_capture(
+            "ACTIVE", ram_mb=50.0, vram_mb=100.0, session_id="sess-old", session_generation=1
+        )
+        await engine.update_visual_capture(
+            "ACTIVE", ram_mb=60.0, vram_mb=100.0, session_id="sess-new", session_generation=2
+        )
+        # Chega atrasado o encerramento da sessão antiga.
+        kept = await engine.update_visual_capture(
+            "ENDED", session_id="sess-old", session_generation=1
+        )
+        assert kept.state == "ACTIVE"
+        assert kept.operational is True
+        assert kept.granted_ram_mb == 60.0
+        assert engine.visual_capture_session_id == "sess-new"
+        assert engine.visual_capture_session_generation == 2
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.anyio
+async def test_out_of_order_generation_is_discarded():
+    """Transição com geração menor que a última aceita é descartada."""
+    engine = _generous_engine()
+    try:
+        await engine.start()
+        await engine.update_visual_capture(
+            "ACTIVE", ram_mb=50.0, vram_mb=100.0, session_id="sess-1", session_generation=2
+        )
+        stale = await engine.update_visual_capture(
+            "ACTIVE", ram_mb=999.0, vram_mb=999.0, session_id="sess-1", session_generation=1
+        )
+        assert stale.granted_ram_mb == 50.0
+        assert stale.granted_vram_mb == 100.0
+        assert stale.session_generation == 2
+        assert engine.visual_capture_session_generation == 2
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.anyio
+async def test_resize_above_budget_is_capped_and_below_releases():
+    """Redimensionamento revalida o custo: pedir mais é limitado ao teto
+    real (sem somar a concessão corrente ao orçamento defasado); pedir
+    menos libera a diferença."""
+    engine = _generous_engine()
+    try:
+        await engine.start()
+        budget = await engine.get_budget()
+        remaining = budget.ram.remaining_internal_budget_mb
+        assert remaining > 100.0
+        await engine.update_visual_capture("ACTIVE", ram_mb=50.0, session_id="sess-1")
+        # Pedido acima do teto real: o teto é o restante (50 MB já
+        # concedidos não voltam como folga extra).
+        resized = await engine.update_visual_capture(
+            "ACTIVE", ram_mb=remaining + 5000.0, session_id="sess-1"
+        )
+        assert resized.granted_ram_mb == remaining
+        assert engine.registry.total_allocated_ram_mb() == 10.0 + remaining
+        # Pedido menor: a concessão encolhe e libera a reserva.
+        shrunk = await engine.update_visual_capture(
+            "ACTIVE", ram_mb=20.0, session_id="sess-1"
+        )
+        assert shrunk.granted_ram_mb == 20.0
+        assert engine.registry.total_allocated_ram_mb() == 30.0
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.anyio
+async def test_vram_estimated_flag_and_generation_are_recorded():
+    engine = _generous_engine()
+    try:
+        await engine.start()
+        updated = await engine.update_visual_capture(
+            "ACTIVE",
+            ram_mb=50.0,
+            vram_mb=12.5,
+            session_id="sess-1",
+            vram_estimated=True,
+            session_generation=3,
+        )
+        assert updated.vram_estimated is True
+        assert updated.session_generation == 3
+        assert updated.granted_vram_mb == 12.5
+        assert engine.visual_capture_vram_estimated is True
+        # Encerramento limpa a marca e a geração.
+        ended = await engine.update_visual_capture("ENDED", session_id="sess-1")
+        assert ended.vram_estimated is False
+        assert ended.session_generation is None
+        assert engine.visual_capture_session_generation is None
+    finally:
+        await engine.stop()
+
+
+@pytest.mark.anyio
+async def test_stream_summary_carries_telemetry_chain_indicators():
+    """Item 7: o resumo do stream expõe amostra de hardware, avaliação e
+    publicação — a cadeia que o diagnóstico do frontend acompanha."""
+    engine = _generous_engine()
+    try:
+        await engine.start()
+        summary = await engine.get_stream_summary()
+        assert summary.evaluation_sequence >= 1
+        # make_metrics usa sample_sequence=1 e sample_age_seconds=0.1.
+        assert summary.last_hardware_sample_sequence == 1
+        assert summary.last_hardware_sample_age_seconds == 0.1
+        assert summary.last_evaluation_at is not None
+        assert summary.last_stream_summary_served_at is not None
+    finally:
+        await engine.stop()
+
+
+def test_schema_rejects_negative_session_generation():
+    with pytest.raises(ValueError):
+        VisualCaptureStateRequest(state="ACTIVE", session_generation=-1)
+
+
+@pytest.mark.anyio
+async def test_endpoint_accepts_optional_estimated_fields(_singleton_inactive, auth_headers):
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as client:
+        response = await client.post(
+            URL,
+            json={
+                "state": "ACTIVE",
+                "ram_mb": 50.0,
+                "vram_mb": 12.5,
+                "session_id": "sess-http-2",
+                "vram_estimated": True,
+                "session_generation": 4,
+            },
+            headers=auth_headers,
+        )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["state"] == "ACTIVE"
+    assert body["vram_estimated"] is True
+    assert body["session_generation"] == 4

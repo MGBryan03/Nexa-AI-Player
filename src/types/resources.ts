@@ -139,6 +139,16 @@ export interface ConsumerModuleEntry {
   granted_ram_mb: number;
   requested_vram_mb: number;
   granted_vram_mb: number;
+  /**
+   * Fase 08.3 (item 10) — a VRAM concedida é estimativa (não medida);
+   * espelho do `ConsumerModuleEntrySchema` (`backendBridge.ts`).
+   */
+  vram_estimated?: boolean;
+  /**
+   * Fase 08.3 (item 10) — geração da sessão de captura que originou o
+   * registro; espelho do `ConsumerModuleEntrySchema`.
+   */
+  session_generation?: number | null;
   supports_load_reduction: boolean;
   supports_cancellation: boolean;
 }

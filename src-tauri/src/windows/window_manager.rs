@@ -46,10 +46,10 @@ use super::window_tracker::{
     NativeWindowEvent, WindowTracker, HOOK_EVENT_QUEUE_CAPACITY,
 };
 use super::window_types::{
-    classify_operational_state, format_rfc3339, MonitorInfo, SelectedWindowInfo, StateTransition,
-    WindowDiagnostics, WindowEventKind, WindowEventPayload, WindowFilter, WindowGeometryResponse,
-    WindowIdentity, WindowInfo, WindowListResponse, WindowManagerStatus, WindowSelection,
-    WindowTrackingState, WINDOW_CONTRACT_VERSION,
+    classify_operational_state, format_rfc3339, AuthorizedSourceSnapshot, MonitorInfo, SelectedWindowInfo,
+    StateTransition, WindowDiagnostics, WindowEventKind, WindowEventPayload, WindowFilter,
+    WindowGeometryResponse, WindowIdentity, WindowInfo, WindowListResponse, WindowManagerStatus,
+    WindowSelection, WindowTrackingState, WINDOW_CONTRACT_VERSION,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -707,6 +707,78 @@ impl WindowManager {
                 }
             }
         }
+    }
+
+    /// Snapshot ATÔMICO da origem autorizada (Fase 08.3, item 8).
+    ///
+    /// Devolve identidade, geração da seleção, estado, geometria,
+    /// revisão e dados nativos da janela selecionada — TODOS lidos sob
+    /// a MESMA proteção da seleção (`selection_guard`), na mesma ordem
+    /// de bloqueios de `select()` (proteção → tracker → registro):
+    /// nenhuma troca de seleção pode se intercalar entre a leitura da
+    /// janela e a leitura da geração (o defeito da Fase 08.1, que lia
+    /// `get_selected` e `selection_generation` em duas consultas
+    /// separadas). A leitura nativa (lenta) NUNCA acontece aqui: se a
+    /// janela não está no inventário, usa-se o último dado conhecido da
+    /// seleção (mesmo `window_id`); sem ele, não há snapshot
+    /// consistente (`None`).
+    pub fn selected_source_snapshot(&self) -> WindowResult<Option<AuthorizedSourceSnapshot>> {
+        let _selection_guard = self.selection_guard.lock().map_err(|_| {
+            WindowError::api_failed("WindowManager", "proteção de seleção indisponível")
+        })?;
+        let (identity, state) = {
+            let tracker = self.tracker.lock().map_err(|_| {
+                WindowError::api_failed("WindowTracker", "rastreador indisponível")
+            })?;
+            match tracker.selected() {
+                Some(id) => {
+                    let st = tracker.state();
+                    if matches!(st, WindowTrackingState::Lost | WindowTrackingState::Unselected) {
+                        return Ok(None);
+                    }
+                    (id.clone(), st)
+                }
+                None => return Ok(None),
+            }
+        };
+        let window_id = identity.window_id();
+        let window = {
+            let registry = self.registry.lock().map_err(|_| {
+                WindowError::api_failed("WindowRegistry", "registro de janelas indisponível")
+            })?;
+            registry.get(&window_id).cloned()
+        };
+        let window = match window {
+            Some(window) => window,
+            None => {
+                // Fora do inventário: último dado conhecido da seleção,
+                // só se for a mesma janela (sem releitura nativa sob a
+                // proteção — a leitura nativa é lenta e proibida aqui).
+                match self.last_known_selected.lock().ok().and_then(|g| g.clone()) {
+                    Some(known) if known.window_id == window_id => known,
+                    _ => return Ok(None),
+                }
+            }
+        };
+        Ok(Some(AuthorizedSourceSnapshot {
+            window_id: window.window_id.clone(),
+            hwnd: window.hwnd,
+            pid: window.pid,
+            process_start_time: window.identity.process_start_time,
+            title: window.title.clone(),
+            class_name: window.class_name.clone(),
+            process_name: window.process_name.clone(),
+            width: window.window_bounds.width,
+            height: window.window_bounds.height,
+            client_width: window.client_bounds.width,
+            client_height: window.client_bounds.height,
+            state,
+            revision: self.revision(),
+            identity_generation: window.identity.generation,
+            selection_generation: self.selection_generation.load(Ordering::SeqCst),
+            monitor_id: window.monitor_id.clone(),
+            dpi: window.dpi,
+        }))
     }
 
     pub fn get_geometry(&self, window_id: &str) -> WindowResult<WindowGeometryResponse> {
@@ -2133,5 +2205,49 @@ mod tests {
         // Segunda leitura de cache: revisão nunca regride.
         let listed2 = mgr.list_windows(WindowFilter::default()).expect("cached list 2");
         assert!(listed2.revision >= listed.revision);
+    }
+
+    #[test]
+    fn selected_source_snapshot_is_atomic_across_selection_change() {
+        // Fase 08.3 (item 8/15): o snapshot da origem autorizada é
+        // CONSISTENTE — janela e geração da seleção lidas sob a mesma
+        // proteção. Uma troca de seleção muda AMBOS juntos: nunca uma
+        // janela antiga associada à geração da seleção nova.
+        let mgr = manager_with(vec![
+            RawWindow::test_window(100, 111, "App A"),
+            RawWindow::test_window(200, 222, "App B"),
+        ]);
+        mgr.list_windows(WindowFilter::default()).expect("list");
+        // Sem seleção: sem snapshot.
+        assert!(mgr.selected_source_snapshot().expect("snapshot").is_none());
+        let id_a = first_window_id(&mgr);
+        mgr.select(&id_a).expect("select A");
+        let snap_a = mgr.selected_source_snapshot().expect("snapshot").expect("snapshot A");
+        assert_eq!(snap_a.window_id, id_a);
+        assert_eq!(snap_a.hwnd, 100);
+        assert_eq!(snap_a.pid, 111);
+        assert_eq!((snap_a.width, snap_a.height), (800, 600));
+        assert_eq!(snap_a.state, WindowTrackingState::Tracking);
+        assert_eq!(snap_a.process_name.as_deref(), Some("test-app.exe"));
+        let gen_a = snap_a.selection_generation;
+        // Troca de seleção: janela E geração mudam juntas no snapshot.
+        let ids: Vec<String> = mgr
+            .registry
+            .lock()
+            .unwrap()
+            .snapshot()
+            .into_iter()
+            .map(|w| w.window_id)
+            .collect();
+        let id_b = ids.into_iter().find(|id| *id != id_a).expect("id B");
+        mgr.select(&id_b).expect("select B");
+        let snap_b = mgr.selected_source_snapshot().expect("snapshot").expect("snapshot B");
+        assert_eq!(snap_b.window_id, id_b);
+        assert_eq!(snap_b.hwnd, 200);
+        assert_ne!(snap_b.selection_generation, gen_a);
+        assert_eq!(snap_b.selection_generation, mgr.selection_generation());
+        // Deseleção: sem snapshot.
+        mgr.deselect().expect("deselect");
+        assert!(mgr.selected_source_snapshot().expect("snapshot").is_none());
     }
 }

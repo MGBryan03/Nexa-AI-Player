@@ -18,8 +18,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Versão do contrato de captura (padronizada com a versão do app, 0.8.2).
-pub const CAPTURE_CONTRACT_VERSION: &str = "0.8.2";
+/// Versão do contrato de captura (padronizada com a versão do app, 0.8.3).
+pub const CAPTURE_CONTRACT_VERSION: &str = "0.8.3";
 
 /// Buffers de aplicação por padrão (item 24: até 3 por padrão).
 pub const DEFAULT_BUFFER_SLOTS: usize = 3;
@@ -225,6 +225,10 @@ pub enum SuspensionReason {
     DeviceFailure,
     /// Falha de reconfiguração do frame pool (nova tentativa com sucesso).
     ReconfigureFailed,
+    /// Orçamento concedido pelo Resource Management Engine insuficiente
+    /// para a configuração pedida (Fase 08.3, item 10): a sessão é
+    /// suspensa até o orçamento aumentar ou a configuração ser reduzida.
+    BudgetExceeded,
 }
 
 impl SuspensionReason {
@@ -238,7 +242,65 @@ impl SuspensionReason {
             SuspensionReason::AuthorizationRevoked => "autorização revogada",
             SuspensionReason::DeviceFailure => "falha do dispositivo gráfico",
             SuspensionReason::ReconfigureFailed => "falha de reconfiguração",
+            SuspensionReason::BudgetExceeded => "orçamento concedido insuficiente",
         }
+    }
+}
+
+/// Orçamento de recursos CONCEDIDO pelo Resource Management Engine
+/// (Fase 08.3, item 10).
+///
+/// É o limite DINÂMICO que o Capture Manager deve respeitar na admissão
+/// — diferente do teto global de segurança `MAX_CAPTURE_BYTES`, que
+/// continua valendo como limite absoluto. `None` significa "desconhecido
+/// / sem concessão informada": a VRAM desconhecida NUNCA é tratada como
+/// zero (o frontend hoje informa VRAM zero porque não a mede) — sem
+/// concessão conhecida, só o teto global limita a admissão, e a
+/// validação daquele recurso fica registrada como não realizada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ResourceBudget {
+    /// RAM concedida em bytes (`None` = desconhecida).
+    pub ram_bytes: Option<u64>,
+    /// VRAM concedida em bytes (`None` = desconhecida, nunca zero).
+    pub vram_bytes: Option<u64>,
+}
+
+impl ResourceBudget {
+    /// Sem concessão conhecida: só o teto global de segurança limita.
+    pub fn unknown() -> Self {
+        Self { ram_bytes: None, vram_bytes: None }
+    }
+}
+
+/// Custo estimado de uma sessão de captura, com RAM e VRAM separadas
+/// (Fase 08.3, item 10).
+///
+/// - RAM (CPU): buffers processados + prévia.
+/// - VRAM (GPU): frame pool do provedor (2 buffers nativos) + textura
+///   de staging (1 quadro nativo).
+/// - A cópia transitória de um quadro durante a transferência GPU→CPU
+///   (no máximo 1 quadro nativo por vez) NÃO é retida e não entra aqui.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionCostEstimate {
+    /// RAM estimada (buffers processados + prévia).
+    pub ram_bytes: u64,
+    /// VRAM estimada (frame pool + staging).
+    pub vram_bytes: u64,
+    /// Bytes do frame pool do provedor (2 quadros nativos).
+    pub frame_pool_bytes: u64,
+    /// Bytes da textura de staging (1 quadro nativo).
+    pub staging_bytes: u64,
+    /// Bytes dos buffers processados (`max_buffers` × quadro processado).
+    pub processed_buffers_bytes: u64,
+    /// Bytes da prévia (`MAX_PREVIEW_BYTES`).
+    pub preview_bytes: u64,
+}
+
+impl SessionCostEstimate {
+    /// Custo total (RAM + VRAM) — só para diagnóstico; a admissão
+    /// compara RAM e VRAM separadamente contra o orçamento concedido.
+    pub fn total_bytes(&self) -> u64 {
+        self.ram_bytes.saturating_add(self.vram_bytes)
     }
 }
 
@@ -467,6 +529,65 @@ pub fn estimate_session_bytes(source_width: u32, source_height: u32, effective: 
     }
 }
 
+/// Estima o custo de uma sessão com RAM e VRAM SEPARADAS (Fase 08.3,
+/// item 10), para validação contra o orçamento CONCEDIDO pelo Resource
+/// Management Engine (não só contra o teto global).
+///
+/// Matemática com checagem de overflow (como `estimate_session_bytes`):
+/// retorna `None` quando qualquer multiplicação/soma estoura `u64`.
+/// O teto global (`MAX_CAPTURE_BYTES`) NÃO é aplicado aqui — a admissão
+/// continua verificando-o separadamente com `estimate_session_bytes`.
+pub fn estimate_session_cost(
+    source_width: u32,
+    source_height: u32,
+    effective: &CaptureConfig,
+) -> Option<SessionCostEstimate> {
+    let native = frame_buffer_bytes(source_width, source_height);
+    // Frame pool do provedor: 2 buffers nativos (WGC `CreateFreeThreaded`
+    // com 2; o mock usa o mesmo tamanho).
+    let frame_pool = native.checked_mul(2)?;
+    let staging = native;
+    let processed = (effective.max_buffers as u64)
+        .checked_mul(frame_buffer_bytes(effective.max_width, effective.max_height))?;
+    let preview = MAX_PREVIEW_BYTES as u64;
+    let ram = processed.checked_add(preview)?;
+    let vram = frame_pool.checked_add(staging)?;
+    Some(SessionCostEstimate {
+        ram_bytes: ram,
+        vram_bytes: vram,
+        frame_pool_bytes: frame_pool,
+        staging_bytes: staging,
+        processed_buffers_bytes: processed,
+        preview_bytes: preview,
+    })
+}
+
+/// Verifica um custo estimado contra o orçamento concedido (Fase 08.3,
+/// item 10).
+///
+/// Retorna `Ok(())` quando o custo cabe no orçamento; `Err(mensagem)`
+/// quando excede um limite CONCEDIDO conhecido. Um recurso com concessão
+/// desconhecida (`None`) NÃO é validado — e nunca é tratado como zero.
+pub fn check_budget(cost: &SessionCostEstimate, budget: &ResourceBudget) -> Result<(), String> {
+    if let Some(limit) = budget.ram_bytes {
+        if cost.ram_bytes > limit {
+            return Err(format!(
+                "RAM estimada ({}) excede o orçamento concedido ({}).",
+                cost.ram_bytes, limit
+            ));
+        }
+    }
+    if let Some(limit) = budget.vram_bytes {
+        if cost.vram_bytes > limit {
+            return Err(format!(
+                "VRAM estimada ({}) excede o orçamento concedido ({}).",
+                cost.vram_bytes, limit
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Informações de uma sessão de captura (item 11).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptureSessionInfo {
@@ -499,6 +620,14 @@ pub struct CaptureStatistics {
     /// Quadros recebidos do provedor (produção observável).
     pub received_frames: u64,
     /// Quadros apresentados na prévia (T4, confirmados pelo frontend).
+    ///
+    /// Fase 08.3 (item 13): esta contagem mede o DESENHO confirmado no
+    /// canvas pelo frontend (`capture_note_preview_presented`) — NÃO a
+    /// apresentação física efetiva pelo compositor do Windows, que o
+    /// sistema não consegue medir (não há callback do compositor). Não
+    /// existe métrica de apresentação física neste contrato: onde ela
+    /// seria necessária, o valor é a ausência da métrica, nunca um
+    /// número com precisão que o sistema não tem.
     pub presented_frames: u64,
     /// Idade do último quadro válido recebido.
     pub frame_age_ms: Option<u64>,
@@ -840,5 +969,50 @@ mod tests {
         let effective = CaptureConfig::default();
         assert!(estimate_session_bytes(1920, 1080, &effective).is_some());
         assert!(estimate_session_bytes(7680, 4320, &effective).is_none());
+    }
+
+    #[test]
+    fn session_cost_splits_ram_and_vram() {
+        // Fase 08.3 (item 10): 800×600, Balanced (3 buffers de 640×480).
+        // RAM = 3 × 640×480×4 + prévia 640×360×4.
+        // VRAM = frame pool (2 × 800×600×4) + staging (800×600×4).
+        let effective = CaptureConfig::default();
+        let cost = estimate_session_cost(800, 600, &effective).expect("custo");
+        assert_eq!(cost.processed_buffers_bytes, 3 * 640 * 480 * 4);
+        assert_eq!(cost.preview_bytes, 640 * 360 * 4);
+        assert_eq!(cost.ram_bytes, 3 * 640 * 480 * 4 + 640 * 360 * 4);
+        assert_eq!(cost.frame_pool_bytes, 2 * 800 * 600 * 4);
+        assert_eq!(cost.staging_bytes, 800 * 600 * 4);
+        assert_eq!(cost.vram_bytes, 3 * 800 * 600 * 4);
+    }
+
+    #[test]
+    fn session_cost_rejects_overflow() {
+        // Fase 08.3 (item 10): dimensões com overflow → None, nunca
+        // um custo inventado.
+        let effective = CaptureConfig::default();
+        assert!(estimate_session_cost(u32::MAX, u32::MAX, &effective).is_none());
+    }
+
+    #[test]
+    fn budget_check_treats_unknown_vram_as_unknown_not_zero() {
+        // Fase 08.3 (item 10): VRAM desconhecida (None) NÃO é zero — a
+        // admissão não é bloqueada por falta de medição; só o teto
+        // global e os limites conhecidos valem.
+        let effective = CaptureConfig::default();
+        let cost = estimate_session_cost(800, 600, &effective).expect("custo");
+        // Sem concessão conhecida: passa.
+        assert!(check_budget(&cost, &ResourceBudget::unknown()).is_ok());
+        // Só RAM concedida (VRAM desconhecida): a RAM decide.
+        let ram_only = ResourceBudget { ram_bytes: Some(cost.ram_bytes), vram_bytes: None };
+        assert!(check_budget(&cost, &ram_only).is_ok());
+        let ram_short = ResourceBudget { ram_bytes: Some(cost.ram_bytes - 1), vram_bytes: None };
+        assert!(check_budget(&cost, &ram_short).is_err());
+        // VRAM concedida abaixo do custo: rejeitada (zero concedido
+        // também rejeita — zero É um limite, diferente de desconhecido).
+        let vram_zero = ResourceBudget { ram_bytes: None, vram_bytes: Some(0) };
+        assert!(check_budget(&cost, &vram_zero).is_err());
+        let vram_ok = ResourceBudget { ram_bytes: None, vram_bytes: Some(cost.vram_bytes) };
+        assert!(check_budget(&cost, &vram_ok).is_ok());
     }
 }
