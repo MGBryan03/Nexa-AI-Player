@@ -831,7 +831,7 @@ export function buildSanitizedDiagnosticsReport(params: {
 }): string {
   const report = {
     generatedAt: new Date().toISOString(),
-    appVersion: "0.8.6",
+    appVersion: "0.9.0",
     runtime: isTauriRuntime() ? "tauri-desktop" : "browser-preview",
     connection: {
       state: params.snapshot.state,

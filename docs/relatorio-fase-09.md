@@ -1,0 +1,368 @@
+# Nexa AI Player — Relatório Técnico da Fase 09: Overlay e interface flutuante (v0.9.0)
+
+**Data:** 2026-12-09
+**Base:** `b6ca5bc` (branch `main`, MGBryan03/Nexa-AI-Player)
+**Especificação:** `workspace/user/files/Nexa_AI_Player_Fase_09.pdf`
+**Ambiente de implementação desta etapa:** VM Linux, sem `cargo` nem toolchain Windows — nenhum resultado Rust foi medido aqui; nenhum número de homologação foi inventado.
+
+**Estado da entrega:** implementação da interface (UI) e da documentação da Fase 09. O core do frontend do overlay (store, serviço IPC, contratos, tipos e hook) e o backend nativo Rust foram escritos em paralelo por outros agentes no mesmo clone e já estavam presentes quando as páginas foram integradas — esta entrega importa esses módulos pelos nomes do PDF, sem duplicá-los. Os testes de frontend, o TypeScript e o build do frontend desktop foram executados e aprovados nesta VM (seção 12). A homologação física no Windows do Miguel — incluindo o consumo real do novo WebView, o impacto sobre o FPS e os ciclos de criação/destruição — permanece pendente (seção 14).
+
+> **Integração pendente (1 linha, agente Rust):** a janela flutuante é criada em `src-tauri/src/overlay/overlay_window.rs:89` com `WebviewUrl::App("/overlay")`, mas o comentário no mesmo trecho diz que a rota é a página flutuante (`FloatingOverlayPage`). A rota da janela flutuante é `/floating-overlay`; com `/overlay`, a segunda janela carregaria a página de gerenciamento (com AppShell). Corrigir para `WebviewUrl::App("/floating-overlay".into())` antes do build de homologação. Nenhum arquivo Rust foi tocado nesta entrega.
+
+---
+
+## 1. Verificação da seção 4 — pendências anteriores à integração
+
+Verificação executada **antes** da escrita dos documentos, sobre a base `b6ca5bc`.
+
+| Pendência | Resultado |
+|---|---|
+| Política conservadora após desconexão do backend (crítica) | **Confirmada no código.** Helper `invalidate_telemetry_after_backend_loss` em `src-tauri/src/capture/capture_manager.rs:755`: telemetria passa a `Unavailable` e `telemetry_recovered_at` é limpo. A política central aplica os limites conservadores já existentes (**10 FPS, 416×416, até 2 buffers** — comentário em `capture_manager.rs:746` e testes que afirmam `(416, 416)`). `last_confirmed_pressure` é preservado (campo em `capture_manager.rs:434`, lido em 1297/1869/2560/2657): uma pressão crítica confirmada antes da perda continua bloqueando o início. O teste `start_inner_discards_grant_when_backend_disconnects_during_negotiation` (`capture_manager.rs:6730`) afirma `target_fps == 10`, `max_buffers == 2` e `telemetry_unavailable == true`. Execução do teste no Windows pendente (sem `cargo` nesta VM). |
+| Corrigir o teste que esperava 30 FPS após desconexão (crítica) | **Confirmada.** O teste acima espera 10 FPS (não 30); outros 3 testes foram atualizados da mesma forma (`start_inner_discards_grant_when_backend_instance_changes_during_negotiation`, `grant_from_disconnected_backend_is_discarded`, `stale_response_after_reconnect_is_discarded`). |
+| Corrigir geração dos relatórios UTF-8 (média) | **Confirmada por leitura binária.** `docs/relatorio-fase-08.md` (180.037 bytes), `RELEASE_NOTES_v0.8.5.md` (16.764 bytes) e `RELEASE_NOTES_v0.8.6.md` (31.413 bytes): **0 caracteres de controle** (bytes < 32 exceto TAB, LF, CR) em cada um, UTF-8 válido. |
+| Preservar Vision Manager desabilitado (obrigatória) | **Confirmada no código.** `src-tauri/src/vision/vision_manager.rs:157`: `enabled: AtomicBool::new(false)`. O overlay não consome quadros: não acessa `latest_frame_for_consumer`, Frame Buffer ou Vision Manager (seção 7). |
+| Registrar limitações do benchmark integrado (obrigatória) | **Confirmada e corrigida na integração.** O artefato `docs/benchmark-integrado-fase-08-windows.json` (registrado 2026-12-09, build release, 10 processos) contém **somente CPU e RAM por estágio** (`cpu_avg_pct`, `ram_avg_mb`, `processes`, `process_count`, `stage`): não há nenhum campo de FPS, latência ou duração no arquivo — verificado por leitura do JSON. Portanto o JSON, como artefato, **não comprova 30 FPS de Balanced no aplicativo nem as durações dos cenários** (os valores de FPS do estágio 2 aparecem só na prosa do relatório, não no JSON). Porém a frase de limitação não foi encontrada literalmente nos documentos — e há **declarações contraditórias** neles: o resumo inicial de `docs/relatorio-fase-08.md` (linha 9) e a seção 20.2.2 ainda dizem que o benchmark integrado "permanece pendente", enquanto a seção "Homologação Física Definitiva — v0.8.6" (e a seção correspondente de `RELEASE_NOTES_v0.8.6.md`, "Medições") registra os resultados como concluídos. **Correção feita na integração:** adendo ao final de `docs/relatorio-fase-08.md` registrando explicitamente a limitação e declarando superadas as afirmações de pendência. |
+
+---
+
+## 2. Arquitetura implementada
+
+O Overlay Manager é um **consumidor** de informações operacionais — não outro motor de captura e não substitui nenhum motor existente. O fluxo é:
+
+```
+Window Manager (identidade, geometria, DPI) ──┐
+Capture Manager (FPS, latência, sessão, buffers) ──┤
+Hardware Manager (CPU, GPU, RAM, VRAM) ───────────┼──▶ Overlay Data Aggregator ──▶ Overlay Data Snapshot
+Resource Management Engine (pressão, perfil) ─────┘        (só metadados e indicadores autorizados)
+                                                              │
+                                        Overlay Manager (Rust, fonte de verdade do ciclo de vida)
+                                                              │ IPC tipado + eventos overlay://*
+                                              ┌─────────────┴──────────────┐
+                                   Overlay Management (janela principal)   Floating Overlay (2ª janela)
+```
+
+- **Rust é a fonte de verdade do ciclo de vida.** As duas janelas Tauri possuem contextos JavaScript distintos; nenhum estado Zustand é presumido como compartilhado entre elas. Cada janela recebe somente as informações necessárias à sua função.
+- **Nenhum acesso a pixels.** O overlay consome apenas snapshots e metadados autorizados. Não há acesso a `latest_frame_for_consumer`, ao Frame Buffer ou ao Vision Manager.
+- **Nenhuma automação de aplicativos externos.** O overlay não encaminha, simula ou intercepta comandos destinados a outros aplicativos; não há injeção em processos, leitura de memória externa ou captura de entradas externas.
+- **Ativação explícita.** A seleção de uma janela não inicia o overlay; o início exige autorização explícita na página Overlay Management.
+- **Uma única janela flutuante.** Chamadas concorrentes de criação são no-op quando a janela já existe (`overlay_window.rs`: criar de novo não duplica).
+
+---
+
+## 3. Estrutura dos novos módulos
+
+### 3.1 Frontend — interface (esta entrega)
+
+| Arquivo | Responsabilidade |
+|---|---|
+| `src/components/overlay/overlayTypes.ts` | Tipos de vista dos componentes + formatação (`N/D` para métrica indisponível, nunca 0%). |
+| `src/components/overlay/overlayShared.tsx` | Invólucro visual dos painéis (leve: sem blur, partículas, animações contínuas ou sombras excessivas) e linhas de métrica. |
+| `src/components/overlay/OverlayContainer.tsx` | Container leve da janela flutuante: só cabeçalho e painéis, nos 3 modos. |
+| `src/components/overlay/OverlayHeader.tsx` | Identificação "NEXA", estado da sessão, modo. |
+| `src/components/overlay/OverlayCapturePanel.tsx` | Painel de captura (PDF §14.1). |
+| `src/components/overlay/OverlayHardwarePanel.tsx` | Painel de hardware (PDF §14.2). Componente adicional além dos 10 listados na tarefa — o PDF exige o painel, o snapshot carrega as métricas e a configuração do core o ativa por padrão. |
+| `src/components/overlay/OverlayPerformancePanel.tsx` | Frequência efetiva do overlay e latência de resposta. |
+| `src/components/overlay/OverlayResourcePanel.tsx` | Painel de recursos (PDF §14.3), Vision Engine DISABLED. |
+| `src/components/overlay/OverlaySessionPanel.tsx` | Sessão autorizada resumida (PDF §10). |
+| `src/components/overlay/OverlayDiagnostics.tsx` | Diagnóstico resumido (PDF §14.4); detalhes completos ficam na janela principal. |
+| `src/components/overlay/OverlayControls.tsx` | Iniciar, ocultar, encerrar, alternar modo. |
+| `src/components/overlay/OverlaySettings.tsx` | Tema, opacidade, escala, posição, painéis. |
+| `src/components/overlay/OverlayPreview.tsx` | Prévia do layout antes da ativação, com valores ilustrativos marcados. |
+| `src/components/overlay/overlayAdapter.ts` | Adaptação entre os contratos do core (`src/types/overlay.ts`, `useOverlayStore`) e os tipos de vista dos componentes. |
+| `src/pages/OverlayPage.tsx` | Página Overlay Management (janela principal, 8 seções obrigatórias). |
+| `src/pages/FloatingOverlayPage.tsx` | Página da janela flutuante (só o container leve). |
+| `src/routes/overlay.tsx` | Rota `/overlay` → `OverlayPage`. |
+| `src/routes/floating-overlay.tsx` | Rota `/floating-overlay` → `FloatingOverlayPage`. |
+| `src/shared/navigation.ts` | Entrada "Overlay" no menu principal (após "Janelas"). |
+| `src/routes/__root.tsx` | Desvio mínimo (fora da lista da tarefa, exigido pelo requisito): a rota `/floating-overlay` não é envolvida no `AppShell`. |
+| `src/routeTree.gen.ts` | Regenerado com o gerador oficial (`@tanstack/router-generator`, script descartável) — nunca editado à mão. |
+| `src/components/overlay/OverlayComponents.test.tsx` | 16 testes de componentes. |
+| `src/test/overlay-routing.test.ts` | 2 testes de resolução das rotas. |
+
+### 3.2 Frontend — core do overlay (outro agente, integrado por esta entrega)
+
+| Arquivo | Responsabilidade |
+|---|---|
+| `src/types/overlay.ts` | Tipos espelhando os contratos Rust (snake_case): estados, modos, `OverlayConfig`, `OverlayGeometry`, `OverlaySessionInfo`, `OverlaySnapshot`, `OverlayStatus`, `OverlayDiagnostics`, eventos, frequências máximas por perfil. |
+| `src/shared/overlayContracts.ts` | Contratos Zod + `OVERLAY_CONTRACT_VERSION = "0.9.0"` + normalização/validação. |
+| `src/services/overlayService.ts` | Chamadas IPC tipadas (12 comandos + identidade de autorização). |
+| `src/stores/useOverlayStore.ts` | Store Zustand: capabilities, sessão, estado, configurações, snapshot, geometria, visibilidade, modo, restrições, diagnóstico, erros, revisão; guards de geração e revalidação de autorização. |
+| `src/hooks/useOverlayManager.ts` | Assinatura única dos eventos `overlay://*` e ações com guards de geração. |
+
+### 3.3 Backend nativo Rust (outro agente)
+
+`src-tauri/src/overlay/`: `mod.rs`, `overlay_manager.rs`, `overlay_window.rs`, `overlay_position.rs`, `overlay_layout.rs`, `overlay_state.rs`, `overlay_data.rs`, `overlay_scheduler.rs`, `overlay_validator.rs`, `overlay_resource.rs`, `overlay_events.rs`, `overlay_config.rs`, `overlay_types.rs`, `overlay_errors.rs`. Comandos registrados em `src-tauri/src/main.rs`; capability própria em `src-tauri/capabilities/overlay.json`; janela registrada em `src-tauri/tauri.conf.json`.
+
+---
+
+## 4. Contratos IPC e eventos
+
+Comandos tipados (PDF §19), presentes no Rust (`src-tauri/src/main.rs`) e no serviço do frontend (`src/services/overlayService.ts`), validados por Zod no frontend:
+
+| Comando | Finalidade |
+|---|---|
+| `overlay_get_capabilities` | Consultar disponibilidade |
+| `overlay_start` | Iniciar sessão autorizada (rejeitado sem autorização) |
+| `overlay_stop` | Encerrar |
+| `overlay_show` | Mostrar (revalida a autorização vigente antes) |
+| `overlay_hide` | Ocultar (ocultação manual — a recuperação não restaura) |
+| `overlay_set_mode` | Alterar modo |
+| `overlay_get_status` | Consultar estado |
+| `overlay_get_config` | Consultar configuração (par solicitado/efetivo) |
+| `overlay_update_config` | Atualizar configuração (validação estrita — fora dos limites é rejeitada) |
+| `overlay_set_position` | Alterar posicionamento |
+| `overlay_get_snapshot` | Obter dados atuais |
+| `overlay_get_diagnostics` | Consultar diagnóstico |
+
+Além deles, `overlay_get_authorization_identity` (identidade de autorização vigente — **suposição registrada pelo agente do core em `src/types/overlay.ts`**: o comando não é listado no PDF §19; o agente Rust deve confirmar o nome ou o frontend ajusta o comando).
+
+Eventos Tauri (PDF §20), direcionados aos webviews que precisam recebê-los (`overlay_events.rs` emite para a janela `overlay` e para a janela `main` conforme o caso): `overlay://state-changed`, `overlay://snapshot-updated`, `overlay://geometry-changed`, `overlay://configuration-changed`, `overlay://authorization-revoked`, `overlay://resource-constrained`, `overlay://session-ended`, `overlay://error`. Eventos de segurança não são descartados por mecanismos de agrupamento de métricas. Não há segundo WebSocket, servidor HTTP novo ou polling contínuo.
+
+Validação de entrada: `OverlayConfigSchema` e demais esquemas Zod em `src/shared/overlayContracts.ts`; `normalizeOverlayConfig` normaliza opacidade fora dos limites. Respostas IPC antigas são descartadas por guards de geração no hook e na store.
+
+---
+
+## 5. Permissões da janela flutuante
+
+Capability própria em `src-tauri/capabilities/overlay.json` (janela `overlay`):
+
+```json
+{"identifier": "overlay", "windows": ["overlay"],
+ "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]}
+```
+
+A interface flutuante recebe eventos e não herda automaticamente as permissões da janela principal (`tauri.conf.json` referencia as capabilities `main-minimal` e `overlay`). A janela nasce oculta, sem foco, sem decorações, transparente, fora da barra de tarefas, com `always_on_top` condicionado ao modo ativo e tamanho limitado (`overlay_window.rs`, `overlay_layout.rs`).
+
+---
+
+## 6. Máquina de estados
+
+Estados independentes do Overlay Manager (PDF §9), presentes no Rust (`overlay_types.rs:54`) e no frontend (`src/types/overlay.ts`): `UNAVAILABLE`, `IDLE`, `VALIDATING`, `INITIALIZING`, `VISIBLE`, `INTERACTIVE`, `HIDDEN`, `SUSPENDED`, `REPOSITIONING`, `STOPPING`, `STOPPED`, `ERROR`. O estado do Capture Manager **não** é usado como substituto do estado do overlay — os ciclos de vida são diferentes, embora compartilhem as condições de autorização.
+
+Modos (PDF §8):
+
+| Modo | Comportamento |
+|---|---|
+| Informativo (padrão) | Somente leitura, sem capturar foco. |
+| Interativo | Ativado explicitamente; reorganizar painéis, ajustar configurações, reposicionar dentro dos limites. Desativado quando a janela autorizada deixa de estar disponível. |
+| Compacto | Só estado da sessão, perfil efetivo, FPS processados e alertas essenciais. |
+
+---
+
+## 7. Autorização e revogação
+
+Cada sessão possui identificação própria (`Overlay Session ID`, geração, Window ID, geração da seleção, Capture Session ID e geração, revisões de geometria e configuração, `created_at`, estado — PDF §10). Regras aplicadas pelo core: seleção removida encerra o overlay associado; janela encerrada encerra o overlay; identidade da janela alterada invalida a sessão; janela minimizada oculta o overlay; janela restaurada revalida antes de mostrar; captura pausada oculta os painéis associados ou indica pausa; captura encerrada encerra o overlay vinculado; autorização revogada oculta e invalida imediatamente; nova janela selecionada exige nova associação explícita. Uma alteração de seleção nunca transfere silenciosamente a interface para outra origem, e eventos atrasados não fazem reaparecer uma janela de sessão encerrada (guards de geração + revalidação da identidade vigente a cada evento).
+
+Na interface, o início exige autorização explícita (checkbox na página Overlay Management, mesmo padrão da página de captura). A autorização **não** é persistida como preferência: as preferências visuais são persistidas em JSON atômico (`OverlayConfigStore::load_from`/`save_to` em `overlay_config.rs`, via `storage.rs`), e um arquivo persistido nunca reativa uma autorização.
+
+---
+
+## 8. Posicionamento e DPI
+
+O posicionamento reutiliza as informações do Window Manager. A geometria é responsabilidade do Rust (conversões DPI incluídas); o frontend só dispõe o conteúdo interno. Âncora 3×3 relativa à origem autorizada + posição personalizada (`OverlayPositionRequest` com deslocamento explícito); margem em pixels lógicos (padrão 12). Coordenadas negativas são válidas (monitores à esquerda/acima do principal) e os limites da área útil são respeitados (`within_work_area`). A geometria carrega revisão monotônica; geometria defasada é descartada. A página Overlay Management exibe posição lógica, tamanho, monitor, escala DPI, revisão da geometria e se está dentro da área útil; o botão "Aplicar posição" envia âncora + margem ao Rust. Monitores e escalas DPI são listados no diagnóstico.
+
+---
+
+## 9. Política adaptativa de recursos
+
+O overlay é registrado no Resource Management Engine como consumidor independente: Consumer ID `floating_overlay`, prioridade **P3**, estado inicial inativo, RAM estimada antes da criação, reserva liberada no encerramento (`overlay_resource.rs:33`). As operações de segurança, revogação e encerramento não dependem da disponibilidade do orçamento P3.
+
+Comportamento por pressão operacional (PDF §17.1): NORMAL — configuração autorizada; CONSTRAINED — reduzir frequência e efeitos; DEGRADED — interface compacta; CRITICAL — ocultar e liberar a janela quando necessário; RECOVERING — recuperação gradual; PAUSED — suspender atualizações; INITIALIZING — política conservadora; ERROR — ocultar ou encerrar com diagnóstico; telemetria indisponível — limites conservadores, sem presumir normalidade. Uma interface cuja ocultação foi solicitada manualmente **não** é restaurada automaticamente.
+
+Frequências máximas de atualização dos indicadores (PDF §16): Minimal 1 Hz, Low 2 Hz, Balanced 4 Hz, High 5 Hz, Extreme até 10 Hz, Custom dentro do orçamento. Alterações de autorização, ocultação, encerramento e geometria são tratadas por eventos. O scheduler suspende atualizações enquanto o overlay está oculto (`overlay_scheduler.rs`: teste `hidden_overlay_gets_no_updates`), coalesce snapshots repetidos e preserva o mais recente quando vários chegam antes do consumo.
+
+---
+
+## 10. Consumo real do novo WebView
+
+**Pendente — nenhuma medição realizada nesta etapa.** O consumo adicional da segunda janela WebView só pode ser medido no Windows do Miguel, com o procedimento da seção 27 (registrado em `docs/benchmark-fase-09-windows.json`, sem valores).
+
+Valores de referência da Fase 08 (benchmark integrado, `docs/benchmark-integrado-fase-08-windows.json`, release, 10 processos — **não** são medições do overlay):
+
+| Componente | RAM média — Low com prévia (total 677,49 MB) |
+|---|---|
+| WebView2 (msedgewebview2.exe ×6) | 476,18 MB (~70,5%) |
+| Rust/Tauri (nexa-ai-player.exe) | 81,55 MB |
+| Python (python.exe ×2) | 110,32 MB |
+| conhost.exe | 7,05 MB |
+
+Metas de engenharia da Fase 09 (PDF §25, a comprovar): inicialização do overlay abaixo de 1,5 s; resposta a mudanças de geometria abaixo de 100 ms; ocultação após revogação imediata (medir latência); CPU adicional em Low abaixo de 1 p.p.; RAM adicional desejada abaixo de 60 MB (máxima inicial de referência 100 MB); atualização padrão dos indicadores 2 Hz; 1 janela flutuante simultânea; 0 WebSockets adicionais; 0 backends Python adicionais; 0 sessões abandonadas; estabilidade 30 min; regressão do FPS de captura inferior a 5% em condições equivalentes. Se o consumo ultrapassar a referência, o custo real deve ser documentado, a origem investigada e a política de limitação ou encerramento demonstrada.
+
+---
+
+## 11. Interface implementada
+
+### 11.1 Overlay Management (`/overlay`)
+
+Entrada "Overlay" no menu principal. Seções obrigatórias (PDF §22): **Status** (estado operacional, visibilidade, modo, frequência efetiva, perfil efetivo, política conservadora), **Source** (janela selecionada e sessão), **Layout Preview** (prévia com valores ilustrativos marcados), **Controls** (iniciar, ocultar, encerrar, alternar modo — com autorização explícita), **Appearance** (tema, opacidade, escala, posição, painéis), **Position** (âncora, margem, monitor, geometria, DPI, aplicar posição), **Panels** (seleção de indicadores e comportamento por modo), **Performance** (frequência e orçamento) e **Diagnostics** (erros e disponibilidade, monitores, configuração efetiva).
+
+No navegador, a página informa que o overlay nativo está indisponível e nunca simula uma sessão operacional bem-sucedida. A prévia do layout usa os valores ilustrativos do protótipo do PDF e os marca como tal.
+
+### 11.2 Floating Overlay (`/floating-overlay`)
+
+A segunda janela Tauri carrega somente esta rota (`WebviewUrl::App("/floating-overlay")` — ver ressalva no início do relatório). A rota não é envolvida no `AppShell` (`__root.tsx`): monta apenas o `OverlayContainer` — cabeçalho e painéis — a partir dos snapshots do store. Sem gráficos complexos, animações contínuas, blur, partículas ou sombras excessivas; sem cópias dos buffers de captura; sem duplicar stores de domínio.
+
+### 11.3 Regra de exibição de métricas
+
+Métrica indisponível → **N/D** (nunca 0%). Contadores (eventos descartados) são zero de verdade e exibidos como 0. Na janela flutuante, os perfis de captura ficam N/D: o snapshot do overlay não carrega os perfis e o store de captura não é assinado naquele contexto JavaScript isolado — a página de gerenciamento preenche os perfis a partir do Capture Manager. Os nomes dos modelos de CPU/GPU ficam N/D na janela flutuante (não constam no snapshot); a latência de resposta da interface fica N/D (sem métrica dedicada no status).
+
+---
+
+## 12. Testes executados
+
+Ambiente desta VM (Linux, Bun). Números reais, medidos aqui:
+
+| Suíte | Resultado |
+|---|---|
+| `bunx vitest run` (suíte completa) | **361/361 passando, 33 arquivos, 0 falhas** |
+| Overlay — store (`useOverlayStore.test.tsx`) | 32/32 |
+| Overlay — contratos (`overlayContracts.test.ts`) | 16/16 |
+| Overlay — componentes (`OverlayComponents.test.tsx`) | 16/16 |
+| Overlay — serviço IPC (`overlayService.test.ts`) | 14/14 |
+| Overlay — rotas (`overlay-routing.test.ts`) | 2/2 |
+| **Overlay, total** | **80/80** |
+| `bunx tsc --noEmit` | **0 erros** |
+| `bunx eslint` (arquivos tocados por esta entrega) | **limpo** (50 erros de formatação prettier corrigidos com `--fix` durante a implementação) |
+| `bun run desktop:frontend` | **OK** (2,96 s; `dist-desktop/assets/index-*.js` 299,13 kB; rotas `/overlay` e `/floating-overlay` presentes no bundle) |
+
+Não executados aqui (pendentes no Windows do Miguel): `cargo test` (incluindo os testes do Overlay Manager e os 4 testes atualizados da política conservadora), `cargo check --locked`, testes de integração nativos, `pytest` (o backend Python não muda nesta fase; referência v0.8.6: 87/87), build Tauri Release e instalador.
+
+---
+
+## 13. Limitações identificadas
+
+1. **Rota da janela flutuante no Rust:** `overlay_window.rs:89` aponta para `/overlay` em vez de `/floating-overlay` (ver início do relatório). Correção de 1 linha pendente, fora do escopo desta entrega (arquivo Rust, outro agente).
+2. **Comando de identidade de autorização:** `overlay_get_authorization_identity` não consta no PDF §19; o nome é uma suposição do agente do core a confirmar no Rust.
+3. **Perfis de captura na janela flutuante:** N/D (snapshot não carrega os perfis; store de captura não assinado no contexto isolado).
+4. **Modelos de CPU/GPU na janela flutuante:** N/D (não constam no snapshot agregado).
+5. **Latência de resposta da interface:** N/D (sem métrica dedicada no `OverlayStatus`).
+6. **Monitor na configuração:** o `OverlayConfig` do core não tem campo de monitor; a página exibe o monitor vigente (geometria/diagnóstico) e a posição é ajustada por âncora + margem. Não há comando de troca de monitor no PDF §19.
+7. **Seleção de monitor na janela flutuante:** não aplicável — a geometria é decidida pelo Rust.
+8. **Divergência nos documentos da Fase 08:** o resumo inicial do relatório e a seção 20.2.2 ainda dizem que o benchmark integrado "permanece pendente", enquanto a homologação da v0.8.6 registra os resultados (seção 1, item d).
+9. **Homologação pendente:** consumo real do WebView, impacto sobre FPS, 10 ciclos, estabilidade de 30 min, múltiplos monitores e DPI — só no Windows do Miguel (seção 14).
+10. **SHA-256 do instalador 0.8.5:** segue pendente de recálculo sobre o instalador real (herdado da Fase 08.6; fora do escopo desta fase).
+
+---
+
+## 14. Homologação Windows (pendente)
+
+**Pendente** — nenhum cenário foi executado (esta VM não é Windows). Procedimento da seção 27, registrado em `docs/benchmark-fase-09-windows.json` (estrutura, sem valores):
+
+| Cenário | Duração sugerida |
+|---|---|
+| Nexa aberto, sem captura e sem overlay | 5 minutos |
+| Captura Low sem overlay | 5 minutos |
+| Captura Low com overlay | 10 minutos |
+| Captura Balanced sem overlay | 5 minutos |
+| Captura Balanced com overlay | 10 minutos |
+| Overlay oculto | 5 minutos |
+| Estabilidade contínua | 30 minutos |
+| Após encerramento | 5 minutos |
+
+Além disso, pelo menos 10 ciclos de criação e destruição da janela flutuante. Registrar CPU e RAM da árvore completa de processos, FPS da captura, latência, frequência efetiva do overlay, consumo após ocultação, consumo após encerramento e quantidade de processos WebView2. **Não repetir o benchmark nativo de 75 minutos da Fase 08** se os componentes nativos da captura permanecerem inalterados.
+
+---
+
+## 15. Checklist da seção 30 — estado real
+
+Legenda: ✅ concluído (código e/ou UI nesta entrega ou verificada) · ⏳ pendente (só verificável no Windows do Miguel ou na integração) · ⚠️ concluído com ressalva.
+
+| # | Requisito | Estado |
+|---|---|---|
+| 01 | Política conservadora da Fase 08 corrigida | ✅ verificado no código e nos testes (seção 1) |
+| 02 | Vision Manager mantido desabilitado | ✅ `enabled: AtomicBool::new(false)`; overlay não consome quadros |
+| 03 | Overlay Manager implementado | ✅ código (outro agente) + integração do frontend |
+| 04 | Overlay Window Engine implementado | ⚠️ código pronto; ressalva: URL da rota `/overlay` em vez de `/floating-overlay` |
+| 05 | Janela transparente criada sob demanda | ✅ código (transparente, sem decorações, nasce oculta e sem foco); validação visual ⏳ no Windows |
+| 06 | Permissões específicas do overlay | ✅ capability própria `overlay.json` |
+| 07 | Máquina de estados independente | ✅ 12 estados, Rust + frontend |
+| 08 | Sessões e gerações implementadas | ✅ |
+| 09 | Autorização explícita validada | ✅ código + checkbox na UI |
+| 10 | Revogação propagada | ✅ código; validação ao vivo ⏳ no Windows |
+| 11 | Modo informativo implementado | ✅ |
+| 12 | Modo interativo implementado | ✅ |
+| 13 | Modo compacto implementado | ✅ |
+| 14 | Overlay Position Manager implementado | ✅ |
+| 15 | Acompanhamento da geometria | ✅ código + exibição na página |
+| 16 | Posições predefinidas e personalizada | ✅ âncora 3×3 + custom |
+| 17 | Múltiplos monitores suportados | ✅ código; homologação ⏳ no Windows |
+| 18 | Coordenadas negativas suportadas | ✅ |
+| 19 | Conversões DPI consistentes | ✅ código; homologação ⏳ no Windows |
+| 20 | Overlay Data Aggregator implementado | ✅ |
+| 21 | Snapshots tipados e ordenados | ✅ |
+| 22 | Painel de captura | ✅ |
+| 23 | Painel de hardware | ✅ |
+| 24 | Painel de recursos | ✅ |
+| 25 | Painel de diagnóstico | ✅ |
+| 26 | Configuração de opacidade | ✅ |
+| 27 | Personalização dos painéis | ✅ |
+| 28 | Preferências persistidas | ✅ JSON atômico no Rust; autorização nunca persistida |
+| 29 | Overlay Scheduler adaptativo | ✅ frequências por perfil; suspenso quando oculto |
+| 30 | Resource Registry integrado | ✅ consumidor `floating_overlay`, prioridade P3 |
+| 31 | Política de pressão crítica | ✅ código; validação ao vivo ⏳ no Windows |
+| 32 | Atualizações suspensas quando oculto | ✅ código (`hidden_overlay_gets_no_updates`); medição ⏳ no Windows |
+| 33 | Liberação efetiva da janela | ✅ código (destroy + liberação da reserva); validação ao vivo ⏳ no Windows |
+| 34 | Comandos IPC implementados | ✅ 12 comandos + identidade de autorização |
+| 35 | Eventos direcionados | ✅ emissão para as janelas `overlay` e `main` |
+| 36 | Contratos Zod implementados | ✅ |
+| 37 | Store Zustand integrada | ✅ |
+| 38 | Página Overlay Management | ✅ 8 seções obrigatórias |
+| 39 | Rota exclusiva da janela flutuante | ⚠️ rota `/floating-overlay` existe e resolve; o Rust ainda aponta a janela para `/overlay` |
+| 40 | Proteção contra eventos antigos | ✅ guards de geração no hook e na store |
+| 41 | Listeners removidos corretamente | ✅ assinatura única com liberação ao desmontar |
+| 42 | Nenhum acesso desnecessário aos pixels | ✅ |
+| 43 | Nenhuma automação de aplicativos externos | ✅ |
+| 44 | Testes Python aprovados | ⏳ não executados nesta VM (backend inalterado; referência v0.8.6: 87/87) |
+| 45 | Testes Rust aprovados | ⏳ sem `cargo` nesta VM |
+| 46 | Testes frontend aprovados | ✅ 361/361 |
+| 47 | TypeScript sem erros | ✅ 0 erros |
+| 48 | Cargo check --locked aprovado | ⏳ sem `cargo` nesta VM |
+| 49 | Homologação de múltiplos monitores e DPI | ⏳ só no Windows do Miguel |
+| 50 | Benchmark integrado realizado | ⏳ só no Windows do Miguel |
+| 51 | Impacto sobre FPS medido | ⏳ só no Windows do Miguel |
+| 52 | Consumo adicional de CPU e RAM medido | ⏳ só no Windows do Miguel |
+| 53 | 10 ciclos de inicialização e encerramento | ⏳ só no Windows do Miguel |
+| 54 | Estabilidade de 30 minutos | ⏳ só no Windows do Miguel |
+| 55 | Build Tauri Release aprovado | ⏳ integração / Windows |
+| 56 | Instalador e SHA-256 registrados | ⏳ integração / Windows |
+| 57 | Relatório técnico atualizado | ✅ este documento |
+| 58 | Documentação UTF-8 validada | ✅ validação binária (seção 16) |
+| 59 | Versão 0.9.0 padronizada | ✅ integração (Cargo.toml, tauri.conf.json, Cargo.lock, rodapé, appVersion, README) |
+| 60 | Checkpoint Git criado | ⏳ coordenação (push único no final) |
+
+**Contagem:** 40 concluídos, 2 concluídos com ressalva, 18 pendentes (todos dependentes de Windows, integração ou coordenação).
+
+---
+
+## 16. Decisão de versionamento
+
+- **Protocolo Python↔Rust mantido em 0.8.1:** nenhum envelope mudou. O backend Python continua se identificando como 0.8.1 e o Rust valida essa versão literalmente na conexão.
+- **`CAPTURE_CONTRACT_VERSION` mantido em 0.8.6:** no frontend (`src/shared/captureContracts.ts:26`) e no Rust (`src-tauri/src/capture/capture_types.rs:22`). O overlay apenas consome snapshots, sem alterar contratos de captura.
+- **`OVERLAY_CONTRACT_VERSION` é 0.9.0** (`src/shared/overlayContracts.ts:28`): contrato novo, próprio do overlay — não é uma mudança nos contratos de captura.
+- **Versão comercial 0.9.0:** padronizada na integração — `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.lock` (só a entrada do pacote), rodapé (`src/components/nexa/app-shell.tsx`), `appVersion` (`src/shared/backendBridge.ts`) e `README.md`. Protocolo Python↔Rust mantido em 0.8.1; `CAPTURE_CONTRACT_VERSION` mantido em 0.8.6.
+
+---
+
+## 17. Validação de integridade dos documentos
+
+Escrita sem interpretar sequências de escape (bytes literais) e validada por leitura binária antes da entrega — contagem de bytes < 32 exceto TAB (0x09), LF (0x0A) e CR (0x0D), com UTF-8 válido:
+
+| Documento | Bytes | Caracteres de controle | UTF-8 |
+|---|---|---|---|
+| `docs/relatorio-fase-08.md` | 180.037 | 0 | válido |
+| `RELEASE_NOTES_v0.8.5.md` | 16.764 | 0 | válido |
+| `RELEASE_NOTES_v0.8.6.md` | 31.413 | 0 | válido |
+| `docs/relatorio-fase-09.md` (novo) | 33.404 | 0 | válido |
+| `RELEASE_NOTES_v0.9.0.md` (novo) | 12.412 | 0 | válido |
+
+Validação executada nesta VM por leitura binária (Python, bytes < 32 exceto TAB, LF e CR, com decodificação UTF-8), após a escrita dos dois documentos novos.
+
+---
+
+## 18. Arquivos desta entrega (UI + docs)
+
+Criados: `src/components/overlay/` (13 arquivos: tipos, adaptador, invólucro compartilhado, 11 componentes, 1 teste), `src/pages/OverlayPage.tsx`, `src/pages/FloatingOverlayPage.tsx`, `src/routes/overlay.tsx`, `src/routes/floating-overlay.tsx`, `src/test/overlay-routing.test.ts`, `docs/relatorio-fase-09.md`, `RELEASE_NOTES_v0.9.0.md`, `docs/benchmark-fase-09-windows.json`.
+
+Alterados: `src/shared/navigation.ts` (entrada "Overlay"), `src/routes/__root.tsx` (desvio mínimo para a rota flutuante não montar o AppShell), `src/routeTree.gen.ts` (regenerado pelo gerador oficial).
+
+Não tocados: arquivos Rust, core do frontend do overlay (outro agente), `Cargo.toml`, `Cargo.lock`, `tauri.conf.json`, README, rodapé/appVersion. Nenhum commit e nenhum push — a coordenação fará o push único no final.

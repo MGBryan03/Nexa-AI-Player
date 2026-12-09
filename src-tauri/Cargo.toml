@@ -1,6 +1,6 @@
 [package]
 name = "nexa-ai-player"
-version = "0.8.6"
+version = "0.9.0"
 description = "Nexa AI Player native desktop"
 edition = "2021"
 

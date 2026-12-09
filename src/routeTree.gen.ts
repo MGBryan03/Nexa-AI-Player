@@ -12,8 +12,10 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as AgentsRouteImport } from './routes/agents'
 import { Route as CaptureRouteImport } from './routes/capture'
+import { Route as FloatingOverlayRouteImport } from './routes/floating-overlay'
 import { Route as ModelsRouteImport } from './routes/models'
 import { Route as MonitoringRouteImport } from './routes/monitoring'
+import { Route as OverlayRouteImport } from './routes/overlay'
 import { Route as ResourcesRouteImport } from './routes/resources'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as TrainingRouteImport } from './routes/training'
@@ -35,6 +37,11 @@ const CaptureRoute = CaptureRouteImport.update({
   path: '/capture',
   getParentRoute: () => rootRouteImport,
 } as any)
+const FloatingOverlayRoute = FloatingOverlayRouteImport.update({
+  id: '/floating-overlay',
+  path: '/floating-overlay',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ModelsRoute = ModelsRouteImport.update({
   id: '/models',
   path: '/models',
@@ -43,6 +50,11 @@ const ModelsRoute = ModelsRouteImport.update({
 const MonitoringRoute = MonitoringRouteImport.update({
   id: '/monitoring',
   path: '/monitoring',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const OverlayRoute = OverlayRouteImport.update({
+  id: '/overlay',
+  path: '/overlay',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ResourcesRoute = ResourcesRouteImport.update({
@@ -75,8 +87,10 @@ export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/agents': typeof AgentsRoute
   '/capture': typeof CaptureRoute
+  '/floating-overlay': typeof FloatingOverlayRoute
   '/models': typeof ModelsRoute
   '/monitoring': typeof MonitoringRoute
+  '/overlay': typeof OverlayRoute
   '/resources': typeof ResourcesRoute
   '/settings': typeof SettingsRoute
   '/training': typeof TrainingRoute
@@ -87,8 +101,10 @@ export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/agents': typeof AgentsRoute
   '/capture': typeof CaptureRoute
+  '/floating-overlay': typeof FloatingOverlayRoute
   '/models': typeof ModelsRoute
   '/monitoring': typeof MonitoringRoute
+  '/overlay': typeof OverlayRoute
   '/resources': typeof ResourcesRoute
   '/settings': typeof SettingsRoute
   '/training': typeof TrainingRoute
@@ -100,8 +116,10 @@ export interface FileRoutesById {
   '/': typeof IndexRoute
   '/agents': typeof AgentsRoute
   '/capture': typeof CaptureRoute
+  '/floating-overlay': typeof FloatingOverlayRoute
   '/models': typeof ModelsRoute
   '/monitoring': typeof MonitoringRoute
+  '/overlay': typeof OverlayRoute
   '/resources': typeof ResourcesRoute
   '/settings': typeof SettingsRoute
   '/training': typeof TrainingRoute
@@ -114,8 +132,10 @@ export interface FileRouteTypes {
     | '/'
     | '/agents'
     | '/capture'
+    | '/floating-overlay'
     | '/models'
     | '/monitoring'
+    | '/overlay'
     | '/resources'
     | '/settings'
     | '/training'
@@ -126,8 +146,10 @@ export interface FileRouteTypes {
     | '/'
     | '/agents'
     | '/capture'
+    | '/floating-overlay'
     | '/models'
     | '/monitoring'
+    | '/overlay'
     | '/resources'
     | '/settings'
     | '/training'
@@ -138,8 +160,10 @@ export interface FileRouteTypes {
     | '/'
     | '/agents'
     | '/capture'
+    | '/floating-overlay'
     | '/models'
     | '/monitoring'
+    | '/overlay'
     | '/resources'
     | '/settings'
     | '/training'
@@ -151,8 +175,10 @@ export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   AgentsRoute: typeof AgentsRoute
   CaptureRoute: typeof CaptureRoute
+  FloatingOverlayRoute: typeof FloatingOverlayRoute
   ModelsRoute: typeof ModelsRoute
   MonitoringRoute: typeof MonitoringRoute
+  OverlayRoute: typeof OverlayRoute
   ResourcesRoute: typeof ResourcesRoute
   SettingsRoute: typeof SettingsRoute
   TrainingRoute: typeof TrainingRoute
@@ -183,6 +209,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof CaptureRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/floating-overlay': {
+      id: '/floating-overlay'
+      path: '/floating-overlay'
+      fullPath: '/floating-overlay'
+      preLoaderRoute: typeof FloatingOverlayRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/models': {
       id: '/models'
       path: '/models'
@@ -195,6 +228,13 @@ declare module '@tanstack/react-router' {
       path: '/monitoring'
       fullPath: '/monitoring'
       preLoaderRoute: typeof MonitoringRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/overlay': {
+      id: '/overlay'
+      path: '/overlay'
+      fullPath: '/overlay'
+      preLoaderRoute: typeof OverlayRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/resources': {
@@ -239,8 +279,10 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AgentsRoute: AgentsRoute,
   CaptureRoute: CaptureRoute,
+  FloatingOverlayRoute: FloatingOverlayRoute,
   ModelsRoute: ModelsRoute,
   MonitoringRoute: MonitoringRoute,
+  OverlayRoute: OverlayRoute,
   ResourcesRoute: ResourcesRoute,
   SettingsRoute: SettingsRoute,
   TrainingRoute: TrainingRoute,
@@ -250,13 +292,3 @@ const rootRouteChildren: RootRouteChildren = {
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)
   ._addFileTypes<FileRouteTypes>()
-
-import type { getRouter } from './router.tsx'
-import type { startInstance } from './start.ts'
-declare module '@tanstack/react-start' {
-  interface Register {
-    ssr: true
-    router: Awaited<ReturnType<typeof getRouter>>
-    config: Awaited<ReturnType<typeof startInstance.getOptions>>
-  }
-}

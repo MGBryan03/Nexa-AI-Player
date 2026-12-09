@@ -3,6 +3,7 @@ import {
   Outlet,
   Link,
   createRootRouteWithContext,
+  useLocation,
   useRouter,
   HeadContent,
   Scripts,
@@ -128,6 +129,19 @@ function RootShell({ children }: { children: ReactNode }) {
 
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
+  const pathname = useLocation({ select: (l) => l.pathname });
+
+  // Fase 09 — a rota da janela flutuante (`/floating-overlay`) não é
+  // envolvida no AppShell: a segunda janela Tauri carrega somente a
+  // interface do overlay (container leve), sem sidebar, topbar ou
+  // estrutura da aplicação principal (PDF, seções 7 e 18).
+  if (pathname === "/floating-overlay") {
+    return (
+      <QueryClientProvider client={queryClient}>
+        <Outlet />
+      </QueryClientProvider>
+    );
+  }
 
   return (
     <QueryClientProvider client={queryClient}>

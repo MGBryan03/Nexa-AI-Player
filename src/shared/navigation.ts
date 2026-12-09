@@ -8,6 +8,7 @@ import {
   Activity,
   AppWindow,
   Cpu,
+  Layers,
   Settings2,
 } from "lucide-react";
 export const navigation = [
@@ -58,6 +59,13 @@ export const navigation = [
     label: "Janelas",
     icon: AppWindow,
     description: "Inventário, seleção e acompanhamento de janelas externas no Windows.",
+  },
+  {
+    to: "/overlay",
+    label: "Overlay",
+    icon: Layers,
+    description:
+      "Interface flutuante de monitoramento da janela autorizada: estado, layout e controles.",
   },
   {
     to: "/monitoring",

@@ -3,6 +3,7 @@ mod backend_bridge;
 use crate::storage::ErrorCode;
 use backend_bridge::{BackendBridge, BackendBridgeSnapshot, BackendLogEntry, ConnectionState};
 mod capture;
+mod overlay;
 mod storage;
 mod vision;
 mod vision_commands;
@@ -742,11 +743,17 @@ fn capture_report_backend_unavailable(
     window: tauri::WebviewWindow,
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::capture::CaptureManager>>,
+    app: tauri::AppHandle,
     unavailable: bool,
 ) -> NativeResult<Ack> {
     check_main(&window)?;
     ready(&runtime)?;
     manager.report_backend_unavailable(unavailable).map_err(capture_error)?;
+    // Fase 09: o overlay aplica a política conservadora (§17.1) —
+    // best-effort, sem falhar o comando.
+    if let Some(overlay) = app.try_state::<Arc<crate::overlay::OverlayManager>>() {
+        let _ = overlay.report_backend_unavailable(unavailable);
+    }
     Ok(Ack { ok: true })
 }
 
@@ -755,13 +762,203 @@ fn capture_apply_resource_state(
     window: tauri::WebviewWindow,
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::capture::CaptureManager>>,
+    app: tauri::AppHandle,
     state: String,
 ) -> NativeResult<crate::capture::CaptureStatus> {
     check_main(&window)?;
     ready(&runtime)?;
     let pressure = crate::capture::ResourcePressure::from_operational_state(state.trim())
         .ok_or_else(|| NativeError::invalid("Estado operacional inválido (NORMAL, CONSTRAINED, DEGRADED, CRITICAL, RECOVERING, INITIALIZING, PAUSED ou ERROR)."))?;
-    manager.apply_resource_state(pressure).map_err(capture_error)
+    let status = manager.apply_resource_state(pressure).map_err(capture_error)?;
+    // Fase 09: o overlay aplica a mesma pressão operacional (política
+    // própria por pressão, §17.1) — best-effort, sem falhar o comando.
+    if let Some(overlay) = app.try_state::<Arc<crate::overlay::OverlayManager>>() {
+        let _ = overlay.apply_resource_state(pressure);
+    }
+    Ok(status)
+}
+
+// ---------------------------------------------------------------------------
+// Fase 09 — Overlay e interface flutuante inteligente.
+//
+// Doze comandos tipados, restritos à janela principal (`check_main`) e com
+// validação de parâmetros e respostas. O overlay NUNCA inicia sem origem
+// autorizada válida (`overlay_start` sem autorização é rejeitado); a
+// sessão é própria do overlay, com geração e revisões, e nunca é
+// transferida silenciosamente para outra origem. Nenhum pixel trafega por
+// aqui — só metadados e indicadores autorizados (§13, §23). A janela
+// overlay não herda as permissões da janela principal (capability própria
+// `capabilities/overlay.json`).
+// ---------------------------------------------------------------------------
+
+/// Converte um erro controlado do Overlay Manager em `NativeError`.
+fn overlay_error(err: crate::overlay::overlay_errors::OverlayError) -> NativeError {
+    use crate::overlay::overlay_errors::OverlayErrorKind;
+    match err.kind {
+        OverlayErrorKind::InvalidArgument
+        | OverlayErrorKind::Unauthorized
+        | OverlayErrorKind::InvalidSource
+        | OverlayErrorKind::InvalidState
+        | OverlayErrorKind::SessionNotFound
+        | OverlayErrorKind::AlreadyActive => NativeError::invalid(&err.message),
+        _ => NativeError::io(&err.message),
+    }
+}
+
+#[tauri::command]
+fn overlay_get_capabilities(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::overlay::OverlayManager>>,
+) -> NativeResult<crate::overlay::OverlayCapabilities> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    Ok(manager.capabilities())
+}
+
+#[tauri::command]
+fn overlay_start(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::overlay::OverlayManager>>,
+    window_id: String,
+    authorized: bool,
+    config: Option<crate::overlay::OverlayConfig>,
+) -> NativeResult<crate::overlay::OverlaySession> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    if !manager.capabilities().supported {
+        return Err(overlay_error(crate::overlay::overlay_errors::OverlayError::unsupported_platform()));
+    }
+    if window_id.trim().is_empty() {
+        return Err(NativeError::invalid("Identificador da janela não pode estar vazio."));
+    }
+    manager.start(&window_id, authorized, config).map_err(overlay_error)
+}
+
+#[tauri::command]
+fn overlay_stop(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::overlay::OverlayManager>>,
+) -> NativeResult<crate::overlay::OverlayStatus> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.stop().map_err(overlay_error)
+}
+
+#[tauri::command]
+fn overlay_show(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::overlay::OverlayManager>>,
+) -> NativeResult<crate::overlay::OverlayStatus> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.show().map_err(overlay_error)
+}
+
+#[tauri::command]
+fn overlay_hide(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::overlay::OverlayManager>>,
+) -> NativeResult<crate::overlay::OverlayStatus> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.hide().map_err(overlay_error)
+}
+
+#[tauri::command]
+fn overlay_set_mode(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::overlay::OverlayManager>>,
+    mode: crate::overlay::OverlayMode,
+) -> NativeResult<crate::overlay::OverlayStatus> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.set_mode(mode).map_err(overlay_error)
+}
+
+#[tauri::command]
+fn overlay_get_status(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::overlay::OverlayManager>>,
+) -> NativeResult<crate::overlay::OverlayStatus> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    Ok(manager.get_status())
+}
+
+#[tauri::command]
+fn overlay_get_config(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::overlay::OverlayManager>>,
+) -> NativeResult<Value> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    let (requested, effective) = manager.get_config();
+    Ok(json!({ "requested": requested, "effective": effective }))
+}
+
+#[tauri::command]
+fn overlay_update_config(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::overlay::OverlayManager>>,
+    config: crate::overlay::OverlayConfig,
+) -> NativeResult<crate::overlay::OverlayConfig> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.update_config(config).map_err(overlay_error)
+}
+
+#[tauri::command]
+fn overlay_set_position(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::overlay::OverlayManager>>,
+    position: crate::overlay::OverlayPosition,
+) -> NativeResult<crate::overlay::OverlayGeometry> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.set_position(position).map_err(overlay_error)
+}
+
+#[tauri::command]
+fn overlay_get_snapshot(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::overlay::OverlayManager>>,
+) -> NativeResult<Option<crate::overlay::OverlaySnapshot>> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    Ok(manager.get_snapshot())
+}
+
+#[tauri::command]
+fn overlay_get_authorization_identity(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::overlay::OverlayManager>>,
+) -> NativeResult<Option<crate::overlay::OverlayAuthorizationIdentity>> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    Ok(manager.current_authorization_identity())
+}
+
+#[tauri::command]
+fn overlay_get_diagnostics(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::overlay::OverlayManager>>,
+) -> NativeResult<crate::overlay::OverlayDiagnostics> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    Ok(manager.get_diagnostics())
 }
 
 fn main() {
@@ -803,6 +1000,22 @@ fn main() {
             // continuam valendo só nos testes Rust.
             capture_manager.set_backend_bridge(Arc::new(bridge.clone()));
             capture_manager.set_require_full_grant_identity(true);
+            // Fase 09 — Overlay Manager: consome Window Manager, Capture
+            // Manager e Backend Bridge (snapshots e eventos autorizados —
+            // sem pixels, sem Vision Manager). A janela flutuante só é
+            // criada sob demanda, pelo manager.
+            let overlay_manager = Arc::new(crate::overlay::OverlayManager::new_live(
+                window_manager.clone(),
+                capture_manager.clone(),
+                Some(Arc::new(bridge.clone())),
+                app.handle().clone(),
+            ));
+            if let Ok(path) = disk.config_path("overlay.json") {
+                overlay_manager.set_prefs_path(path);
+            }
+            overlay_manager.load_prefs();
+            app.manage(overlay_manager.clone());
+            overlay_manager.start_background_tasks();
             let app_boot = app.handle().clone();
             app.manage(bridge);
             tauri::async_runtime::spawn(async move {
@@ -823,7 +1036,20 @@ fn main() {
             vision_commands::vision_get_diagnostics,
             vision_commands::vision_report_backend_unavailable,
             vision_commands::vision_apply_resource_state,
-            vision_commands::vision_set_resource_budget
+            vision_commands::vision_set_resource_budget,
+            overlay_get_capabilities,
+            overlay_start,
+            overlay_stop,
+            overlay_show,
+            overlay_hide,
+            overlay_set_mode,
+            overlay_get_status,
+            overlay_get_config,
+            overlay_update_config,
+            overlay_set_position,
+            overlay_get_snapshot,
+            overlay_get_authorization_identity,
+            overlay_get_diagnostics
         ])
         .on_window_event(|window,event| {
             if window.label() != "main" { return; }
@@ -841,6 +1067,12 @@ fn main() {
                     if let Ok(mut stopping) = runtime.stopping.lock() {
                         if !*stopping {
                             *stopping = true;
+                            // Fase 09 — a janela flutuante é destruída
+                            // ANTES dos serviços dos quais ela depende
+                            // (Vision, Capture, Window Manager, backend).
+                            if let Some(overlay) = app.try_state::<Arc<crate::overlay::OverlayManager>>() {
+                                overlay.shutdown();
+                            }
                             // Fase 08 — encerra a sessão de captura (sem
                             // sessão abandonada) antes de liberar os hooks
                             // do Window Manager e encerrar o backend.
