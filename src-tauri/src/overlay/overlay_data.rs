@@ -11,6 +11,7 @@
 //! provedores simulados determinísticos (§26.3), no mesmo padrão de
 //! `MockMonitorProvider` da Fase 07.
 
+use super::overlay_manager::pressure_name;
 use super::overlay_types::{
     CaptureMetricsSnapshot, DataFreshness, HardwareMetricsSnapshot, OverlaySnapshot,
     OverlaySourceStatus, STALE_FRAME_AGE_MS,
@@ -611,6 +612,26 @@ pub fn default_capture_status() -> CaptureStatus {
     }
 }
 
+/// Nome SCREAMING_SNAKE_CASE do estado de captura, igual ao contrato
+/// Zod do frontend (`CaptureStateSchema`). `format!("{:?}")` gerava
+/// "Capturing" e o snapshot era rejeitado na validação — o overlay
+/// nunca exibia informações reais (revisão do commit c863ce7, 09/12).
+fn capture_state_name(state: crate::capture::capture_types::CaptureState) -> &'static str {
+    use crate::capture::capture_types::CaptureState::*;
+    match state {
+        Idle => "IDLE",
+        Validating => "VALIDATING",
+        Initializing => "INITIALIZING",
+        Capturing => "CAPTURING",
+        Paused => "PAUSED",
+        Suspended => "SUSPENDED",
+        Reconfiguring => "RECONFIGURING",
+        Stopping => "STOPPING",
+        Stopped => "STOPPED",
+        Error => "ERROR",
+    }
+}
+
 /// Agregador: constrói o snapshot a partir das fontes existentes.
 #[derive(Debug)]
 pub struct OverlayDataAggregator;
@@ -666,8 +687,8 @@ impl OverlayDataAggregator {
             sequence,
             timestamp,
             source_status,
-            capture_state: format!("{:?}", capture_status.state),
-            resource_pressure: format!("{:?}", capture_status.resource_state),
+            capture_state: capture_state_name(capture_status.state).to_string(),
+            resource_pressure: pressure_name(capture_status.resource_state).to_string(),
             hardware: hw_metrics.unwrap_or_default(),
             capture: CaptureMetricsSnapshot {
                 capture_fps: stats.capture_fps,
@@ -719,6 +740,24 @@ mod tests {
         assert_eq!(snap.source_status, OverlaySourceStatus::Available);
         assert!(!snap.freshness.stale);
         assert!(snap.warnings.is_empty());
+    }
+
+    #[test]
+    fn snapshot_state_names_match_frontend_contract() {
+        // O contrato Zod exige SCREAMING_SNAKE_CASE; o formato Debug
+        // ("Capturing"/"Normal") era rejeitado na validação e o overlay
+        // nunca exibia informações reais (revisão do commit c863ce7).
+        let sources = MockOverlaySources::with_valid_source("w1");
+        let snap = OverlayDataAggregator::build_snapshot(
+            &sources,
+            "ovl-1",
+            1,
+            1,
+            "2026-12-09T00:00:00Z".to_string(),
+            2.0,
+        );
+        assert_eq!(snap.capture_state, "IDLE");
+        assert_eq!(snap.resource_pressure, "NORMAL");
     }
 
     #[test]

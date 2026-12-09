@@ -60,7 +60,9 @@ function makeSnapshot(overrides: Partial<OverlaySnapshot> = {}): OverlaySnapshot
     capture_state: "CAPTURING",
     resource_pressure: "NORMAL",
     hardware: {
+      cpu_name: "Intel Core i7-12700H",
       cpu_percent: 18,
+      gpu_name: "NVIDIA GeForce RTX 3060",
       gpu_percent: 24,
       ram_percent: 80,
       ram_used_mb: 6400,
@@ -174,7 +176,9 @@ describe("overlayContracts", () => {
   it("aceita métricas indisponíveis como null (nunca 0 inventado)", () => {
     const snapshot = makeSnapshot({
       hardware: {
+        cpu_name: null,
         cpu_percent: null,
+        gpu_name: null,
         gpu_percent: null,
         ram_percent: null,
         ram_used_mb: null,

@@ -50,7 +50,12 @@ export function OverlayControls({
         <Button size="sm" disabled={!canStart || busy} onClick={onStart}>
           <Play /> Iniciar overlay
         </Button>
-        <Button variant="outline" size="sm" disabled={!isHiddenOrSuspended || busy || !onShow} onClick={onShow}>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={!isHiddenOrSuspended || busy || !onShow}
+          onClick={onShow}
+        >
           <Eye /> Exibir
         </Button>
         <Button variant="outline" size="sm" disabled={!isVisible || busy} onClick={onHide}>

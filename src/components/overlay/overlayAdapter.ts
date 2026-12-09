@@ -129,8 +129,8 @@ export function snapshotToHardwareView(
 ): OverlayHardwareMetricsView {
   const hw = snapshot?.hardware;
   return {
-    // O snapshot não carrega os nomes dos modelos de CPU/GPU — a vista
-    // exibe N/D para eles (ver relatório da Fase 09, limitações).
+    // O snapshot carrega os nomes dos modelos de CPU/GPU quando a fonte
+    // os conhece (leitura Win32 no Windows); sem eles, exibe N/D.
     cpuModel: hw?.cpu_name ?? null,
     cpuPercent: hw?.cpu_percent ?? null,
     gpuModel: hw?.gpu_name ?? null,

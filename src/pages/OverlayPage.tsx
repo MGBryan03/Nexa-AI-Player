@@ -20,7 +20,19 @@ import { OverlayControls } from "@/components/overlay/OverlayControls";
 import { OverlaySettings } from "@/components/overlay/OverlaySettings";
 import { OverlayPreview } from "@/components/overlay/OverlayPreview";
 import { OverlayContainer } from "@/components/overlay/OverlayContainer";
-import { appearanceToCoreConfig, coreConfigToAppearance, coreModeToViewMode, diagnosticsToView, initialAppearance, sessionToView, snapshotToCaptureView, snapshotToHardwareView, snapshotToResourceView, statusToPerformanceView, viewModeToCoreMode } from "@/components/overlay/overlayAdapter";
+import {
+  appearanceToCoreConfig,
+  coreConfigToAppearance,
+  coreModeToViewMode,
+  diagnosticsToView,
+  initialAppearance,
+  sessionToView,
+  snapshotToCaptureView,
+  snapshotToHardwareView,
+  snapshotToResourceView,
+  statusToPerformanceView,
+  viewModeToCoreMode,
+} from "@/components/overlay/overlayAdapter";
 import { OverlayDiagnostics } from "@/components/overlay/OverlayDiagnostics";
 import {
   OVERLAY_STATE_LABELS,
@@ -29,6 +41,7 @@ import {
   type OverlayMode as ViewMode,
 } from "@/components/overlay/overlayTypes";
 import { maxOverlayUpdateHz } from "@/types/overlay";
+import type { CaptureProfile } from "@/types/capture";
 /**
  * Página de gerenciamento do Overlay.
  * acompanhar seu estado e visualizar o layout antes da ativação.
@@ -41,13 +54,6 @@ import { maxOverlayUpdateHz } from "@/types/overlay";
  */
 export function OverlayPage() {
   const manager = useOverlayManager();
-  // overlay-live-poll: atualiza telemetria em tempo real no painel quando ativo
-  useEffect(() => {
-    const iv = window.setInterval(() => {
-      void manager.refresh();
-    }, 1000);
-    return () => window.clearInterval(iv);
-  }, [manager]);
   const isDesktop = isTauriRuntime();
 
   const available = useOverlayStore((s) => s.available);
@@ -229,12 +235,14 @@ export function OverlayPage() {
         </Panel>
       </div>
 
-            <Panel
+      <Panel
         title={session ? "Telemetria ao Vivo (Overlay Ativo)" : "Layout Preview"}
         icon={LayoutGrid}
         action={
           session ? (
-            <Status tone={overlayState === "VISIBLE" ? "ok" : "warn"}>{overlayState === "VISIBLE" ? "LIVE · TEMPO REAL" : "SUSPENSO · JANELA MINIMIZADA"}</Status>
+            <Status tone={overlayState === "VISIBLE" ? "success" : "warning"}>
+              {overlayState === "VISIBLE" ? "LIVE · TEMPO REAL" : "SUSPENSO · JANELA MINIMIZADA"}
+            </Status>
           ) : undefined
         }
       >

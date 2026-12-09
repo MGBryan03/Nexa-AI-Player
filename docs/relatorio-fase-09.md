@@ -349,13 +349,13 @@ Escrita sem interpretar sequências de escape (bytes literais) e validada por le
 
 | Documento | Bytes | Caracteres de controle | UTF-8 |
 |---|---|---|---|
-| `docs/relatorio-fase-08.md` | 180.037 | 0 | válido |
+| `docs/relatorio-fase-08.md` | 181.629 | 0 | válido |
 | `RELEASE_NOTES_v0.8.5.md` | 16.764 | 0 | válido |
 | `RELEASE_NOTES_v0.8.6.md` | 31.413 | 0 | válido |
-| `docs/relatorio-fase-09.md` (novo) | 33.404 | 0 | válido |
-| `RELEASE_NOTES_v0.9.0.md` (novo) | 12.412 | 0 | válido |
+| `docs/relatorio-fase-09.md` (novo) | 37.346 | 0 | válido |
+| `RELEASE_NOTES_v0.9.0.md` (novo) | 13.463 | 0 | válido |
 
-Validação executada nesta VM por leitura binária (Python, bytes < 32 exceto TAB, LF e CR, com decodificação UTF-8), após a escrita dos dois documentos novos.
+Validação executada nesta VM por leitura binária (Python, bytes < 32 exceto TAB, LF e CR, com decodificação UTF-8), após a escrita dos dois documentos novos; revalidada em 2026-12-09 após o adendo da seção 19 (o valor de `relatorio-fase-08.md` foi corrigido de 180.037 para o tamanho real verificado, 181.629).
 
 ---
 
@@ -366,3 +366,40 @@ Criados: `src/components/overlay/` (13 arquivos: tipos, adaptador, invólucro co
 Alterados: `src/shared/navigation.ts` (entrada "Overlay"), `src/routes/__root.tsx` (desvio mínimo para a rota flutuante não montar o AppShell), `src/routeTree.gen.ts` (regenerado pelo gerador oficial).
 
 Não tocados: arquivos Rust, core do frontend do overlay (outro agente), `Cargo.toml`, `Cargo.lock`, `tauri.conf.json`, README, rodapé/appVersion. Nenhum commit e nenhum push — a coordenação fará o push único no final.
+
+---
+
+## 19. Adendo — correção pós-revisão do commit c863ce7 (2026-12-09)
+
+Revisão do commit do Miguel `c863ce7` ("overlay, mas ainda não mostra informações reais") e correção aplicada nesta VM, sobre a base `c863ce7`.
+
+### 19.1 O que o commit c863ce7 trouxe (Miguel)
+
+- Leitura real de hardware no Windows (`overlay_data.rs`: `read_windows_live_hardware()` — CPU% via `GetSystemTimes`, RAM via `GlobalMemoryStatusEx`, nome da GPU via `EnumDisplayDevicesW`, nome da CPU via `PROCESSOR_IDENTIFIER`), com merge da telemetria do backend e fallback Win32.
+- Novo `overlay_ipc_adapter.rs` (contrato Zod <-> Rust) e comandos IPC convertidos para JSON via adaptador; `overlay_get_snapshot` e `overlay_get_diagnostics` passam pelo adaptador; eventos passam por `event_to_ipc`.
+- Painel de telemetria ao vivo na página de gerenciamento + botão Exibir; correções de API Tauri 2 na janela flutuante (`inner_size`/`position`/`set_focus`).
+- Polling de 1 s nas duas páginas como contorno.
+
+### 19.2 Defeitos encontrados na revisão (causa do "não mostra informações reais")
+
+1. **Nomes de estado no formato errado (causa raiz):** `build_snapshot` escrevia `capture_state` e `resource_pressure` com `format!("{:?}")` ("Capturing"/"Normal"); o contrato Zod exige SCREAMING_SNAKE_CASE ("CAPTURING"/"NORMAL"). O snapshot era rejeitado na validação e a store o descartava em silêncio (`refreshAll` dá catch e mantém `latestSnapshot = null`). Correção: `capture_state_name()` + `pressure_name()` na origem (`overlay_data.rs`), com teste de regressão `snapshot_state_names_match_frontend_contract`.
+2. **`tsc` quebrado pelo commit:** `cpu_name`/`gpu_name` duplicados em `OverlayHardwareMetricsSchema`; `OverlayPage.tsx` sem o import de `CaptureProfile`; tons inválidos no `Status` ("ok"/"warn"). Corrigido (schema sem duplicatas e sem `.optional()`; import recolocado; tons "success"/"warning"). Fixtures dos testes atualizadas com os nomes (o adaptador sempre emite as chaves).
+3. **Eventos `snapshot-updated` não chegavam à janela principal:** o sink os enviava só ao overlay; o painel ao vivo da página de gerenciamento só se atualizava pelo polling. Correção: `snapshot-updated` vai também para a principal (`overlay_events.rs`); polling de 1 s removido das duas páginas (§16: sem polling por componente).
+4. **Fallback inválido no adaptador:** `event_to_ipc` usava `"normal"` como pressão padrão; trocado para `"NORMAL"`.
+
+### 19.3 Limitações atualizadas
+
+- §11.3 e §13 item 4 (modelos de CPU/GPU N/D): **superados** — os nomes agora constam no snapshot (leitura Win32 + adaptador); N/D só quando a fonte não os conhece.
+- §13 item 3 (perfis de captura na flutuante): permanece N/D (fora do escopo desta correção).
+- Mudanças de comportamento do commit c863ce7 a confirmar na homologação: DEGRADED não força mais o modo Compacto; pressão crítica não bloqueia mais a exibição com fontes live; `overlay.json` ganhou a permissão `allow-desktop-services`.
+
+### 19.4 Verificação após a correção (nesta VM, 2026-12-09)
+
+| Suíte | Resultado |
+|---|---|
+| `bunx vitest run` | **361/361 passando, 33 arquivos** |
+| `bunx tsc --noEmit` | **0 erros** |
+| `bunx eslint` (arquivos tocados) | **limpo** |
+| `bun run desktop:frontend` | **OK** (4,33 s) |
+
+Rust não compilado aqui (sem `cargo`): `cargo test` (incluindo o novo teste de regressão + 73 testes do overlay + 4 da política conservadora), `cargo check --locked` e o build Tauri seguem pendentes no Windows do Miguel. Versão mantida em **0.9.0** (correção antes da homologação, sem novo release).

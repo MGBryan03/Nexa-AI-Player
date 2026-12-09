@@ -31,9 +31,13 @@ impl OverlayEventSink for TauriOverlayEventSink {
                 | OverlayEventKind::SessionEnded
                 | OverlayEventKind::Error
         );
+        // `snapshot-updated` vai também para a janela principal: o painel
+        // de telemetria ao vivo da página de gerenciamento depende dele e,
+        // sem isso, só um polling de 1 s o alimentaria (§16 proíbe polling
+        // por componente). `geometry-changed` continua só no overlay.
         let to_main = !matches!(
             payload.event,
-            OverlayEventKind::SnapshotUpdated | OverlayEventKind::GeometryChanged
+            OverlayEventKind::GeometryChanged
         );
         let ipc_val = if let Some(wm) = self.app.try_state::<std::sync::Arc<crate::windows::window_manager::WindowManager>>() {
             super::overlay_ipc_adapter::event_to_ipc(&payload, &super::overlay_types::OverlayConfig::default(), wm.inner())

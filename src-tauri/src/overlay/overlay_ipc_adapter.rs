@@ -415,7 +415,7 @@ pub fn event_to_ipc(payload: &OverlayEventPayload, cfg: &OverlayConfig, wm: &Win
             "session_id": payload.session_id,
             "generation": gen,
             "revision": payload.revision,
-            "pressure": payload.detail.get("pressure").and_then(|v| v.as_str()).unwrap_or("normal"),
+            "pressure": payload.detail.get("pressure").and_then(|v| v.as_str()).unwrap_or("NORMAL"),
             "effective_update_hz": payload.detail.get("effective_update_hz").and_then(|v| v.as_f64()),
             "reason": payload.detail.get("reason").and_then(|v| v.as_str()).unwrap_or("Política de recursos aplicada."),
             "at": payload.at,

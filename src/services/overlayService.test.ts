@@ -68,7 +68,9 @@ const sampleSnapshot = {
   capture_state: "CAPTURING" as const,
   resource_pressure: "NORMAL" as const,
   hardware: {
+    cpu_name: "Intel Core i7-12700H",
     cpu_percent: 18,
+    gpu_name: "NVIDIA GeForce RTX 3060",
     gpu_percent: 24,
     ram_percent: 80,
     ram_used_mb: 6400,

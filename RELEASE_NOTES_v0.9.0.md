@@ -83,7 +83,11 @@ Ver `docs/relatorio-fase-09.md` (seções 10 e 14) e `docs/benchmark-fase-09-win
 * **Comando `overlay_get_authorization_identity`** — nome a confirmar no Rust (suposição do agente do core, não listado no PDF §19).
 * **SHA-256 do instalador 0.8.5 a recalcular** sobre o instalador real (herdado da Fase 08.6).
 * **Frases contraditórias sobre o benchmark integrado** nos documentos da Fase 08 (resumo e seção 20.2.2 dizem "pendente"; homologação da v0.8.6 registra os resultados) — correção na integração.
-* O checklist completo da Fase 09 (60 itens, seção 30 do PDF) está em `docs/relatorio-fase-09.md`, seção 15: 39 concluídos, 2 concluídos com ressalva, 19 pendentes (todos dependentes de Windows, integração ou coordenação).
+* O checklist completo da Fase 09 (60 itens, seção 30 do PDF) está em `docs/relatorio-fase-09.md`, seção 15: 40 concluídos, 2 concluídos com ressalva, 18 pendentes (todos dependentes de Windows, integração ou coordenação).
+
+## Correção pós-revisão — 09/12/2026 (commit c863ce7 + correção, sem bump de versão)
+
+O Miguel revisou a v0.9.0 e subiu o commit `c863ce7` ("overlay, mas ainda não mostra informações reais"): leitura real de hardware no Windows, adaptador de contrato IPC, painel de telemetria ao vivo e correções de API Tauri 2. A revisão encontrou a causa: o snapshot era rejeitado na validação do frontend porque `capture_state` e `resource_pressure` iam no formato Debug do Rust ("Capturing"/"Normal") em vez de SCREAMING_SNAKE_CASE ("CAPTURING"/"NORMAL") — a store descartava o snapshot em silêncio e os painéis ficavam sem dados reais. Correção aplicada: nomes no formato do contrato na origem (`overlay_data.rs`, com teste de regressão), eventos `snapshot-updated` roteados também para a janela principal, polling de 1 s removido, `tsc` restaurado (schema sem duplicatas, import de `CaptureProfile`, tons do `Status`). Verificado nesta VM: vitest 361/361, `tsc` 0 erros, eslint limpo, build do frontend OK. `cargo test`, `cargo check --locked`, build Tauri e homologação física seguem pendentes no Windows do Miguel.
 
 ## Homologação Física — v0.9.0 (Windows)
 
