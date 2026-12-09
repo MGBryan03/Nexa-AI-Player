@@ -19,8 +19,12 @@
 
 use super::overlay_config::OverlayConfigStore;
 use super::overlay_data::{LiveOverlaySources, OverlayDataAggregator, OverlaySources};
-use super::overlay_errors::{OverlayError, OverlayErrorKind, OverlayResult};
-use super::overlay_events::{NullEventSink, OverlayEventSink, TauriOverlayEventSink};
+use super::overlay_errors::{OverlayError, OverlayResult};
+#[cfg(test)]
+use super::overlay_errors::OverlayErrorKind;
+use super::overlay_events::{OverlayEventSink, TauriOverlayEventSink};
+#[cfg(test)]
+use super::overlay_events::NullEventSink;
 use super::overlay_layout::size_for_mode;
 use super::overlay_position::{
     compute_position_physical, monitor_for_id, validate_applied_position, PhysicalRect, WorkArea,
@@ -449,7 +453,7 @@ impl OverlayManager {
             let finished = self
                 .background_thread
                 .lock()
-                .map(|slot| slot.as_ref().is_some_and(|h| h.is_finished()))
+                .map(|slot| slot.as_ref().is_none_or(|h| h.is_finished()))
                 .unwrap_or(true);
             if finished {
                 return true;
@@ -1024,7 +1028,6 @@ impl OverlayManager {
                 let message = err.message.clone();
                 Self::record_error_locked(&mut inner, message);
                 self.end_session_locked(&mut inner, &mut events, "origem inválida ao mostrar", false);
-        let status = Self::status_locked(&inner);
                 drop(inner);
                 self.emit_all(events);
                 return Err(err);
@@ -1489,7 +1492,7 @@ impl OverlayManager {
             OverlaySourceEvent::SourceMinimized => {
                 if matches!(inner.state, OverlayState::Visible | OverlayState::Interactive | OverlayState::Repositioning) {
                     if let Err(err) = self.window_backend.hide() {
-                        Self::note_window_error_locked(inner, "ocultação por minimização da origem", &err);
+                        Self::note_window_error_locked(&mut inner, "ocultação por minimização da origem", &err);
                     }
                     let _ = Self::transition_locked(&mut inner, OverlayState::Hidden, "janela de origem minimizada", &mut events);
                 }
@@ -1609,7 +1612,7 @@ impl OverlayManager {
 
     /// Revalidação pública da origem (usada pelo tick e por `show`).
     pub fn revalidate_source(&self) -> OverlayResult<()> {
-        let mut inner = self.lock_inner()?;
+        let inner = self.lock_inner()?;
         let Some(session) = inner.session.clone() else {
             return Err(OverlayError::session_not_found());
         };
@@ -2609,9 +2612,9 @@ mod tests {
             Arc::clone(&sink) as Arc<dyn OverlayEventSink>,
         ));
         manager.start("w1", true, None).expect("início");
-        manager.start_background_tasks();
-        // Bloqueia o bloqueio interno: o tick fica parado no lock.
+        // Bloqueia o bloqueio interno antes de iniciar a thread: o tick fica parado no lock.
         let guard = manager.lock_inner().expect("lock");
+        manager.start_background_tasks();
         let started = Instant::now();
         manager.shutdown();
         let elapsed = started.elapsed();

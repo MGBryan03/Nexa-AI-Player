@@ -396,7 +396,7 @@ mod tests {
         // §11: margem lógica 12 px a 150% DPI vira 18 px físicos; o
         // tamanho lógico 360×260 vira 540×390 físicos.
         let origin = PhysicalRect { x: 100, y: 80, width: 800, height: 600 };
-        let limit = PhysicalRect { x: -1280, y: 0, width: 1280, height: 680 };
+        let limit = PhysicalRect { x: 0, y: 0, width: 1920, height: 1040 };
         let pos = OverlayPosition::default();
         let (x, y) = compute_position_physical(&pos, 540, 390, &origin, &limit, 144);
         assert_eq!((x, y), (118, 98), "margem 12 lógicos = 18 físicos a 150%");

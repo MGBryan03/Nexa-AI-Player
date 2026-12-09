@@ -290,7 +290,7 @@ fn read_windows_live_hardware() -> Option<HardwareMetricsSnapshot> {
         ) -> i32;
     }
 
-    let gpu_name = unsafe {
+    let gpu_name = {
         let mut dd: DisplayDeviceW = std::mem::zeroed();
         dd.cb = std::mem::size_of::<DisplayDeviceW>() as u32;
         if EnumDisplayDevicesW(std::ptr::null(), 0, &mut dd, 0) != 0 {
@@ -527,6 +527,10 @@ impl MockOverlaySources {
             if let Some(source) = &mut inner.selected {
                 source.monitor_id = Some(monitor_id.to_string());
                 source.dpi = dpi;
+                if monitor_id == "DISPLAY2" && source.x >= 0 {
+                    source.x = -1180;
+                    source.client_x = -1180;
+                }
             }
         }
     }

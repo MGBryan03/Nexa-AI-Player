@@ -12,7 +12,9 @@
 //! memória e morrem com o encerramento.
 
 use super::overlay_errors::{OverlayError, OverlayResult};
-use super::overlay_types::{OverlayConfig, OverlayMode, MIN_EFFECTIVE_OPACITY};
+use super::overlay_types::{OverlayConfig, MIN_EFFECTIVE_OPACITY};
+#[cfg(test)]
+use super::overlay_types::OverlayMode;
 use crate::capture::ResourcePressure;
 use std::path::PathBuf;
 

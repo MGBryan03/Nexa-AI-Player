@@ -33,8 +33,4 @@ pub mod overlay_validator;
 pub mod overlay_window;
 
 pub use overlay_manager::{OverlayManager, OverlayShutdownState};
-pub use overlay_types::{
-    OverlayAuthorizationIdentity, OverlayCapabilities, OverlayConfig, OverlayDiagnostics, OverlayEventKind,
-    OverlayEventPayload, OverlayGeometry, OverlayMode, OverlayPosition,
-    OverlaySession, OverlaySnapshot, OverlaySourceEvent, OverlayState, OverlayStatus,
-};
+pub use overlay_types::{OverlayMode, OverlaySourceEvent};

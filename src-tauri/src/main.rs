@@ -856,7 +856,7 @@ fn register_overlay_window_event_listeners(app: &tauri::AppHandle, overlay: Arc<
         app.listen(name, move |ev| {
             let payload: serde_json::Value = serde_json::from_str(ev.payload()).unwrap_or(serde_json::Value::Null);
             let window_id = payload.get("window_id").and_then(|v| v.as_str()).unwrap_or("");
-            manager.on_window_event(event, window_id);
+            manager.on_window_event(event.clone(), window_id);
         });
     }
     // Estado da origem: minimizada / restaurada / perdida — o `state`
@@ -872,7 +872,7 @@ fn register_overlay_window_event_listeners(app: &tauri::AppHandle, overlay: Arc<
                 "TRACKING" => OverlaySourceEvent::SourceRestored,
                 _ => OverlaySourceEvent::SourceClosed,
             };
-            manager.on_window_event(event, window_id);
+            manager.on_window_event(event.clone(), window_id);
         });
     }
     // Seleção: só importa quando a seleção SE AFASTA da nossa origem —

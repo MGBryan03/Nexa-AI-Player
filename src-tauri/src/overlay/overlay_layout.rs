@@ -68,7 +68,7 @@ pub fn layout_for(config: &OverlayConfig) -> OverlayLayout {
     // Painéis ativos empilham verticalmente; cada um ocupa a largura
     // útil menos as margens laterais.
     let panel_width = size.width.saturating_sub(16);
-    let mut add = |panel: OverlayPanel, height: u32, visible: bool, panels: &mut Vec<OverlayPanelLayout>, y: &mut u32| {
+    let add = |panel: OverlayPanel, height: u32, visible: bool, panels: &mut Vec<OverlayPanelLayout>, y: &mut u32| {
         panels.push(OverlayPanelLayout {
             panel,
             x: 8,
