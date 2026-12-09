@@ -529,6 +529,23 @@ describe("useCaptureStore — Fase 08", () => {
       revision: 10,
     });
     const newSession = activeSession({ session_id: "cap-2", generation: 1 });
+    // Auditoria Fase 08.6 (item 7.1): a tentativa é registrada no Rust
+    // mesmo com sessão rastreada — o início de produção sempre carrega
+    // o Admission ID (nunca o caminho simplificado sem admissão).
+    invoke.mockResolvedValueOnce({
+      admission_id: "adm-restart-1",
+      window_id: "w-100-111-0",
+      requested: {
+        profile: "low",
+        target_fps: 15,
+        max_width: 416,
+        max_height: 416,
+        max_buffers: 3,
+        preserve_aspect_ratio: true,
+      },
+      ram_bytes: 6_000_000,
+      vram_bytes: 30_000_000,
+    });
     invoke.mockResolvedValueOnce(newSession);
     invoke.mockResolvedValueOnce({
       contract_version: "0.8.6",
@@ -946,6 +963,24 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
     };
   }
 
+  /** Resposta de `capture_request_admission` com o ID cunhado pelo Rust. */
+  function admissionInfo(admissionId: string) {
+    return {
+      admission_id: admissionId,
+      window_id: "w-100-111-0",
+      requested: {
+        profile: "low",
+        target_fps: 15,
+        max_width: 416,
+        max_height: 416,
+        max_buffers: 3,
+        preserve_aspect_ratio: true,
+      },
+      ram_bytes: 6_000_000,
+      vram_bytes: 30_000_000,
+    };
+  }
+
   function diagnosticsPayload(session: Record<string, unknown>) {
     return {
       contract_version: "0.8.6",
@@ -1011,6 +1046,8 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
     const session = activeSession({ session_id: "cap-neg-1", generation: 1 });
     let postCount = 0;
     invoke.mockImplementation((command: string, params?: Record<string, unknown>) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-1"));
       if (command === "capture_estimate_session_cost") {
         // Estimativa do Rust: 6 MB de RAM, 30 MB de VRAM.
         return Promise.resolve({ ram_bytes: 6_000_000, vram_bytes: 30_000_000 });
@@ -1090,9 +1127,8 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
       expect.objectContaining({ session_id: expect.anything() }),
     );
     // Início com a configuração pedida (admitida) — perfil padrão Low
-    // (Fase 08.6, item 13). Sem `admission_id`: a tentativa não foi
-    // registrada no Rust neste teste (o comando novo não está mockado),
-    // então o início segue sem ele (admissão local conservadora).
+    // (Fase 08.6, item 13) — e COM o Admission ID cunhado pelo Rust
+    // (auditoria Fase 08.6, item 7.1: sem ele não há início de produção).
     expect(invoke).toHaveBeenCalledWith("capture_start", {
       windowId: "w-100-111-0",
       config: {
@@ -1104,6 +1140,7 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
         preserve_aspect_ratio: true,
       },
       authorized: true,
+      admission_id: "adm-rust-1",
     });
     expect(useCaptureStore.getState().session?.session_id).toBe("cap-neg-1");
     useWindowStore.setState({ selected: null });
@@ -1115,6 +1152,8 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
     setBackendSession(null);
     const session = activeSession({ session_id: "cap-deg-1", generation: 1 });
     invoke.mockImplementation((command: string) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-1"));
       if (command === "capture_estimate_session_cost")
         return Promise.resolve({ ram_bytes: 6_000_000, vram_bytes: 30_000_000 });
       // Backend indisponível: o POST falha (sem concessão).
@@ -1128,10 +1167,13 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
     await useCaptureStore.getState().startCapture("w-100-111-0", null, true);
 
     // Política local conservadora: configuração degradada (máx. 2 buffers).
+    // Auditoria Fase 08.6 (item 7.1): backend indisponível NÃO recorre
+    // ao fluxo legado — o início segue COM o Admission ID registrado.
     expect(invoke).toHaveBeenCalledWith("capture_start", {
       windowId: "w-100-111-0",
       config: degradedCaptureConfig(),
       authorized: true,
+      admission_id: "adm-rust-1",
     });
     expect(invoke).not.toHaveBeenCalledWith("capture_set_resource_budget", expect.anything());
     // Fase 08.5 (item 7): a SOLICITADA é preservada (Low, perfil padrão
@@ -1157,6 +1199,8 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
     const session = activeSession({ session_id: "cap-deg-2", generation: 1 });
     let postCount = 0;
     invoke.mockImplementation((command: string, params?: Record<string, unknown>) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-1"));
       if (command === "capture_estimate_session_cost") {
         // Pedida: 6 MB RAM / 30 MB VRAM; degradada: 1 MB / 5 MB.
         const p = params as { max_width: number };
@@ -1218,6 +1262,7 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
       windowId: "w-100-111-0",
       config: degradedCaptureConfig(),
       authorized: true,
+      admission_id: "adm-rust-1",
     });
     expect(invoke).toHaveBeenCalledWith(
       "capture_set_resource_budget",
@@ -1236,6 +1281,8 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
   it("perfil elevado com concessão insuficiente até para a degradada → recusa com status claro", async () => {
     selectNativeWindow();
     invoke.mockImplementation((command: string) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-1"));
       if (command === "capture_estimate_session_cost")
         return Promise.resolve({ ram_bytes: 40_000_000, vram_bytes: 90_000_000 });
       if (command === "backend_post")
@@ -1286,6 +1333,8 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
     let budgetAttempts = 0;
     let postCount = 0;
     invoke.mockImplementation((command: string) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-1"));
       if (command === "capture_estimate_session_cost")
         return Promise.resolve({ ram_bytes: 6_000_000, vram_bytes: 30_000_000 });
       if (command === "backend_post") {
@@ -1336,6 +1385,8 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
   it("resposta de orçamento de sessão anterior é descartada (revalidação no .then)", async () => {
     let resolvePost!: (value: unknown) => void;
     invoke.mockImplementation((command: string) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-1"));
       if (command === "backend_post")
         return new Promise((resolve) => {
           resolvePost = resolve;
@@ -1377,6 +1428,8 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
     const session2 = activeSession({ session_id: "cap-seq-2", generation: 1 });
     let startCount = 0;
     invoke.mockImplementation((command: string) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-1"));
       if (command === "capture_estimate_session_cost")
         return Promise.resolve({ ram_bytes: 6_000_000, vram_bytes: 30_000_000 });
       if (command === "backend_post")
@@ -1463,6 +1516,8 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
     ];
     let postCount = 0;
     invoke.mockImplementation((command: string) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-1"));
       if (command === "backend_post")
         return Promise.resolve(entries[Math.min(postCount, entries.length - 1)]);
       if (command === "capture_set_resource_budget")
@@ -1559,6 +1614,8 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
 
   it("redimensionamento nativo (configuration-changed) → reserva atualizada", async () => {
     invoke.mockImplementation((command: string) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-1"));
       if (command === "backend_post")
         return Promise.resolve(
           grantEntry({
@@ -1610,6 +1667,8 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
 
   it("updateConfig re-informa a reserva com o novo custo estimado", async () => {
     invoke.mockImplementation((command: string) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-1"));
       if (command === "capture_update_config")
         return Promise.resolve({
           profile: "low",
@@ -1733,6 +1792,24 @@ describe("useCaptureStore — Fase 08.5 (itens 6 e 7)", () => {
       supports_load_reduction: true,
       supports_cancellation: true,
       ...overrides,
+    };
+  }
+
+  /** Resposta de `capture_request_admission` com o ID cunhado pelo Rust. */
+  function admissionInfo(admissionId: string) {
+    return {
+      admission_id: admissionId,
+      window_id: "w-100-111-0",
+      requested: {
+        profile: "low",
+        target_fps: 15,
+        max_width: 416,
+        max_height: 416,
+        max_buffers: 3,
+        preserve_aspect_ratio: true,
+      },
+      ram_bytes: 6_000_000,
+      vram_bytes: 30_000_000,
     };
   }
 
@@ -1951,6 +2028,8 @@ describe("useCaptureStore — Fase 08.5 (itens 6 e 7)", () => {
     let postCount = 0;
     let budgetAttempts = 0;
     invoke.mockImplementation((command: string) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-1"));
       if (command === "backend_post") {
         const entry = entries[Math.min(postCount, entries.length - 1)];
         postCount += 1;
@@ -1999,6 +2078,8 @@ describe("useCaptureStore — Fase 08.5 (itens 6 e 7)", () => {
     setBackendSession("backend-inst-1");
     const session = activeSession85({ session_id: "cap-85-rej", generation: 1 });
     invoke.mockImplementation((command: string) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-1"));
       if (command === "capture_estimate_session_cost")
         return Promise.resolve({ ram_bytes: 6_000_000, vram_bytes: 30_000_000 });
       if (command === "backend_post") {
@@ -2033,6 +2114,8 @@ describe("useCaptureStore — Fase 08.5 (itens 6 e 7)", () => {
     selectNativeWindow();
     let resolvePost!: (value: unknown) => void;
     invoke.mockImplementation((command: string, params?: Record<string, unknown>) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-1"));
       if (command === "capture_estimate_session_cost")
         return Promise.resolve({ ram_bytes: 6_000_000, vram_bytes: 30_000_000 });
       if (command === "backend_post") {
@@ -2112,6 +2195,8 @@ describe("useCaptureStore — Fase 08.5 (itens 6 e 7)", () => {
     const session = activeSession85({ session_id: "cap-85-rec", generation: 1 });
     let negotiatingPosts = 0;
     invoke.mockImplementation((command: string, params?: Record<string, unknown>) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-1"));
       if (command === "capture_estimate_session_cost") {
         const p = params as { max_width: number };
         return Promise.resolve(
@@ -2232,6 +2317,8 @@ describe("useCaptureStore — Fase 08.5 (itens 6 e 7)", () => {
   it("nova instância do backend → sequência de revisões aceita após validação (item 6)", async () => {
     setBackendSession("backend-A");
     invoke.mockImplementation((command: string) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-1"));
       if (command === "backend_post") {
         // A entrada é carimbada com a instância corrente no momento da
         // resposta; a revisão vem do backend (25, depois 1 após o reinício).
@@ -2288,6 +2375,8 @@ describe("useCaptureStore — Fase 08.5 (itens 6 e 7)", () => {
     ];
     let postCount = 0;
     invoke.mockImplementation((command: string) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-rust-1"));
       if (command === "backend_post") {
         const entry = entries[Math.min(postCount, entries.length - 1)];
         postCount += 1;
@@ -2899,5 +2988,203 @@ describe("useCaptureStore — Fase 08.6 (itens 6, 7, 12 e 13)", () => {
     );
     useWindowStore.setState({ selected: null });
     setBackendSession(null);
+  });
+});
+
+describe("useCaptureStore — Auditoria Fase 08.6 (item 7.1: restrição do caminho legado)", () => {
+  const lowConfig: CaptureConfig = {
+    profile: "low",
+    target_fps: 15,
+    max_width: 416,
+    max_height: 416,
+    max_buffers: 3,
+    preserve_aspect_ratio: true,
+  };
+
+  /** Janela selecionada com dimensões nativas 1920×1080 (window_bounds). */
+  function selectNativeWindow(windowId = "w-100-111-0") {
+    useWindowStore.setState({
+      selected: {
+        selection: {
+          window_id: windowId,
+          state: "TRACKING",
+          validated_at: "2026-12-08T00:00:00Z",
+          revision: 3,
+        },
+        window: {
+          window_id: windowId,
+          hwnd: 100,
+          pid: 111,
+          title: "App",
+          class_name: "App",
+          process_name: "app.exe",
+          visible: true,
+          minimized: false,
+          maximized: false,
+          focused: true,
+          cloaked: false,
+          window_bounds: {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            unit: "physical_px",
+            coordinate_system: "screen",
+          },
+          client_bounds: {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+            unit: "physical_px",
+            coordinate_system: "client",
+          },
+          monitor_id: null,
+          dpi: 96,
+          scale_factor: 1,
+          last_updated: "2026-12-08T00:00:00Z",
+          availability: "AVAILABLE",
+          identity: { generation: 1, process_start_time: 1 },
+        },
+        state: "TRACKING",
+      } as never,
+    });
+  }
+
+  function setBackendSession(instanceId: string | null) {
+    useBackendStore.setState({
+      snapshot: { ...useBackendStore.getState().snapshot, instanceId },
+    });
+  }
+
+  /** Resposta de `capture_request_admission` com o ID cunhado pelo Rust. */
+  function admissionInfo(admissionId: string) {
+    return {
+      admission_id: admissionId,
+      window_id: "w-100-111-0",
+      requested: lowConfig,
+      ram_bytes: 6_000_000,
+      vram_bytes: 30_000_000,
+    };
+  }
+
+  function diagnosticsPayload(session: Record<string, unknown>) {
+    return {
+      contract_version: "0.8.6",
+      status: {
+        contract_version: "0.8.6",
+        state: "CAPTURING",
+        session: session as never,
+        config_requested: lowConfig,
+        config_effective: lowConfig,
+        resource_state: "NORMAL",
+        manual_paused: false,
+        telemetry_unavailable: false,
+        revision: 7,
+      },
+      statistics: {
+        capture_fps: null,
+        processing_fps: null,
+        preview_fps: null,
+        dropped_frames: 0,
+        invalid_frames: 0,
+        capture_latency_ms: null,
+        processing_latency_ms: null,
+        frame_age_ms: null,
+        buffer_usage: 0,
+        buffer_capacity: 3,
+        allocated_memory_bytes: 0,
+        session_uptime_ms: 0,
+        reconfigurations: 0,
+        window_ms: 5000,
+      },
+      event_history: [],
+      recent_errors: [],
+      resource_state: "NORMAL",
+    };
+  }
+
+  function activeSession71(overrides: Record<string, unknown> = {}) {
+    return {
+      session_id: "cap-71-1",
+      window_id: "w-100-111-0",
+      window_title: "App",
+      state: "CAPTURING" as const,
+      generation: 1,
+      started_at: "2026-12-08T00:00:00Z",
+      source_revision: 1,
+      ...overrides,
+    };
+  }
+
+  it("falha no registro da tentativa aborta o início — sem fallback legado", async () => {
+    selectNativeWindow();
+    setBackendSession("backend-inst-1");
+    invoke.mockImplementation((command: string) => {
+      if (command === "capture_request_admission")
+        return Promise.reject(new Error("registro recusado pelo Rust"));
+      if (command === "capture_estimate_session_cost")
+        return Promise.resolve({ ram_bytes: 6_000_000, vram_bytes: 30_000_000 });
+      if (command === "capture_start")
+        return Promise.resolve(activeSession71({ session_id: "cap-71-abort", generation: 1 }));
+      if (command === "capture_get_diagnostics")
+        return Promise.resolve(
+          diagnosticsPayload(activeSession71({ session_id: "cap-71-abort", generation: 1 })),
+        );
+      return Promise.resolve(null);
+    });
+
+    await expect(
+      useCaptureStore.getState().startCapture("w-100-111-0", null, true),
+    ).rejects.toThrow(/registro recusado/);
+    // Nenhum passo seguinte acontece: sem negociação, sem concessão,
+    // sem início — e nenhum Admission ID local é criado (o início
+    // legado não existe mais em produção, por qualquer motivo de falha).
+    expect(invoke).not.toHaveBeenCalledWith("capture_estimate_session_cost", expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith("backend_post", expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith("capture_set_resource_budget", expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith("capture_start", expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith("capture_cancel_admission", expect.anything());
+    expect(useCaptureStore.getState().session).toBeNull();
+    expect(useCaptureStore.getState().pendingAdmissionId).toBeNull();
+    expect(useCaptureStore.getState().actionBusy).toBe(false);
+    expect(useCaptureStore.getState().error).toMatch(/registro recusado/);
+    useWindowStore.setState({ selected: null });
+    setBackendSession(null);
+  });
+
+  it("backend indisponível → admissão nativa conservadora COM Admission ID", async () => {
+    selectNativeWindow();
+    setBackendSession(null);
+    const session = activeSession71({ session_id: "cap-71-deg", generation: 1 });
+    invoke.mockImplementation((command: string) => {
+      if (command === "capture_request_admission")
+        return Promise.resolve(admissionInfo("adm-71-2"));
+      if (command === "capture_estimate_session_cost")
+        return Promise.resolve({ ram_bytes: 6_000_000, vram_bytes: 30_000_000 });
+      // Backend Python indisponível: o POST da negociação falha.
+      if (command === "backend_post") return Promise.reject(new Error("backend fora do ar"));
+      if (command === "capture_start") return Promise.resolve(session);
+      if (command === "capture_get_diagnostics")
+        return Promise.resolve(diagnosticsPayload(session));
+      return Promise.resolve(null);
+    });
+
+    await useCaptureStore.getState().startCapture("w-100-111-0", null, true);
+
+    // Política conservadora (10 FPS, até 2 buffers) SEM concessão —
+    // mas COM o Admission ID registrado no Rust: o início não usa o
+    // fluxo legado nem cria Admission ID local.
+    expect(invoke).toHaveBeenCalledWith("capture_start", {
+      windowId: "w-100-111-0",
+      config: degradedCaptureConfig(),
+      authorized: true,
+      admission_id: "adm-71-2",
+    });
+    expect(invoke).not.toHaveBeenCalledWith("capture_set_resource_budget", expect.anything());
+    expect(useCaptureStore.getState().session?.session_id).toBe("cap-71-deg");
+    expect(useCaptureStore.getState().configEffective).toEqual(degradedCaptureConfig());
+    expect(useCaptureStore.getState().configRequested).toEqual(lowConfig);
+    useWindowStore.setState({ selected: null });
   });
 });

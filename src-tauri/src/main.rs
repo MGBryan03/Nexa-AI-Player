@@ -386,6 +386,9 @@ fn window_get_diagnostics(
 // `capture_cancel_admission`, item 6), `capture_start` com
 // `admission_id` (roteia para `start_with_admission`) e identidade
 // completa obrigatória nas concessões — 18 comandos de captura.
+// Auditoria Fase 08.6 (item 7.1): `capture_start` sem Admission ID
+// válido é REJEITADO (não existe mais início de produção pelo caminho
+// simplificado sem admissão — ele é exclusivo de testes/benchmark).
 // ---------------------------------------------------------------------------
 
 /// Converte um erro controlado do Capture Manager em `NativeError`.
@@ -428,19 +431,24 @@ fn capture_start(
     if window_id.trim().is_empty() {
         return Err(NativeError::invalid("Identificador da janela não pode estar vazio."));
     }
-    // Fase 08.6 (item 6): o caminho de produção carrega o Admission ID
-    // da tentativa registrada por `capture_request_admission` e roteia
-    // para `start_with_admission` — a concessão negociada é vinculada à
-    // tentativa exata, transferida para a sessão e consumida
-    // definitivamente. Sem `admission_id`, vale o `start` legado (sem
-    // vínculo de admissão: nenhuma tentativa pendente é consumida e
-    // nenhuma concessão pré-sessão vaza para a sessão) — compatibilidade
-    // com o frontend anterior à migração para o fluxo de admissão.
+    // Auditoria Fase 08.6 (item 7.1): o caminho de produção carrega o
+    // Admission ID da tentativa registrada por
+    // `capture_request_admission` e roteia para `start_with_admission`
+    // — a concessão negociada é vinculada à tentativa exata,
+    // transferida para a sessão e consumida definitivamente. Sem
+    // `admission_id` (ausente ou vazio), o início de produção é
+    // REJEITADO aqui, antes de qualquer sessão: não existe mais início
+    // de produção sem admissão registrada. O método simplificado sem
+    // Admission ID (`start_without_admission_for_tests`, em
+    // `capture_manager.rs`) é exclusivo de testes e do benchmark
+    // nativo e NUNCA é alcançado por este comando.
     match admission_id.as_deref() {
         Some(id) if !id.trim().is_empty() => manager
             .start_with_admission(id, &window_id, authorized)
             .map_err(capture_error),
-        _ => manager.start(&window_id, config, authorized).map_err(capture_error),
+        _ => Err(NativeError::invalid(
+            "capture_start exige Admission ID válido (tentativa registrada por capture_request_admission): início de produção sem admissão registrada é rejeitado.",
+        )),
     }
 }
 
@@ -811,6 +819,7 @@ fn main() {
             vision_commands::vision_get_config,
             vision_commands::vision_update_config,
             vision_commands::vision_get_latest_detections,
+            vision_commands::vision_get_capture_identity,
             vision_commands::vision_get_diagnostics,
             vision_commands::vision_report_backend_unavailable,
             vision_commands::vision_apply_resource_state,

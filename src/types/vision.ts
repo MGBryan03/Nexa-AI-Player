@@ -50,6 +50,17 @@ export interface SceneMetrics {
 export interface VisionFrameResult {
   vision_session_id: string;
   capture_session_id: string;
+  /**
+   * Geração da sessão de captura que originou o resultado (item 7.2
+   * da auditoria da Fase 08.6): junto com `capture_session_id`,
+   * `capture_generation` e `frame_sequence`, forma a identidade de
+   * autorização verificável carregada pelo resultado publicado. O
+   * consumidor revalida essa identidade contra a autorização vigente
+   * da captura (`CaptureAuthorizationIdentity`) e descarta o resultado
+   * quando a sessão foi revogada ou a geração mudou entre a validação
+   * e a entrega.
+   */
+  capture_session_generation: number;
   capture_generation: number;
   frame_sequence: number;
   source_width: number;
@@ -61,6 +72,22 @@ export interface VisionFrameResult {
   scene: SceneMetrics;
   detections: DetectionBox[];
   analyzed_at: string;
+}
+
+/**
+ * Identidade de autorização VIGENTE da captura (item 7.2 da auditoria
+ * da Fase 08.6): o snapshot leve `consumer_frame_identity()` do
+ * backend, sem pixels. É a autorização contra a qual a identidade
+ * carregada por cada evento visual é revalidada no momento da entrega.
+ * `authorized: false` (ou ausência da identidade) significa que
+ * nenhum resultado derivado dela pode ser aceito.
+ */
+export interface CaptureAuthorizationIdentity {
+  capture_session_id: string;
+  session_generation: number;
+  processed_generation: number;
+  frame_sequence: number;
+  authorized: boolean;
 }
 
 export interface VisionStatus {

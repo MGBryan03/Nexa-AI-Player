@@ -110,27 +110,30 @@ describe("captureService — IPC tipado da Fase 08", () => {
 
   it("exige autorização explícita antes de invocar o Rust", async () => {
     native();
-    await expect(captureService.startCapture("w-100-111-0", null, false)).rejects.toThrow(
-      /autorização explícita/,
-    );
+    await expect(
+      captureService.startCapture("w-100-111-0", null, false, "adm-rust-1"),
+    ).rejects.toThrow(/autorização explícita/);
     expect(invoke).not.toHaveBeenCalled();
   });
 
   it("rejeita identificador vazio antes de invocar o Rust", async () => {
     native();
-    await expect(captureService.startCapture("  ", null, true)).rejects.toThrow(/vazio/);
+    await expect(captureService.startCapture("  ", null, true, "adm-rust-1")).rejects.toThrow(
+      /vazio/,
+    );
     expect(invoke).not.toHaveBeenCalled();
   });
 
   it("invoca capture_start com os parâmetros exatos e valida a resposta", async () => {
     native();
     invoke.mockResolvedValue(statusPayload.session);
-    const session = await captureService.startCapture("w-100-111-0", null, true);
+    const session = await captureService.startCapture("w-100-111-0", null, true, "adm-rust-1");
     expect(session.session_id).toBe("cap-1");
     expect(invoke).toHaveBeenCalledWith("capture_start", {
       windowId: "w-100-111-0",
       config: null,
       authorized: true,
+      admission_id: "adm-rust-1",
     });
   });
 
@@ -326,7 +329,9 @@ describe("captureService — IPC tipado da Fase 08", () => {
   it("preserva erros nativos tipados", async () => {
     native();
     invoke.mockRejectedValue({ code: "Unauthorized", message: "sem autorização" });
-    await expect(captureService.startCapture("w-100-111-0", null, true)).rejects.toMatchObject({
+    await expect(
+      captureService.startCapture("w-100-111-0", null, true, "adm-rust-1"),
+    ).rejects.toMatchObject({
       message: "sem autorização",
     });
   });
@@ -413,16 +418,20 @@ describe("captureService — Fase 08.6 (item 6)", () => {
       authorized: true,
       admission_id: "adm-rust-1",
     });
+  });
 
-    // Sem Admission ID (admissão local / tentativa implícita): os
-    // parâmetros são exatamente os anteriores — sem chave extra.
-    invoke.mockResolvedValueOnce(statusPayload.session);
-    await captureService.startCapture("w-100-111-0", lowConfig, true);
-    expect(invoke).toHaveBeenCalledWith("capture_start", {
-      windowId: "w-100-111-0",
-      config: lowConfig,
-      authorized: true,
-    });
+  it("startCapture sem Admission ID é rejeitado antes do IPC (item 7.1)", async () => {
+    // Auditoria Fase 08.6 (item 7.1): não existe mais início de
+    // produção sem tentativa registrada no Rust — o IPC de produção
+    // rejeita, então o serviço nem chega a invocá-lo.
+    native();
+    await expect(captureService.startCapture("w-100-111-0", lowConfig, true, "")).rejects.toThrow(
+      /Admission ID/,
+    );
+    await expect(
+      captureService.startCapture("w-100-111-0", lowConfig, true, "   "),
+    ).rejects.toThrow(/Admission ID/);
+    expect(invoke).not.toHaveBeenCalled();
   });
 });
 

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  CaptureAuthorizationIdentitySchema,
   DetectionBoxSchema,
   VisionConfigBundleSchema,
   VisionConfigSchema,
@@ -8,7 +9,12 @@ import {
   VisionResourceBudgetSchema,
   VisionStatusSchema,
 } from "@/shared/visionContracts";
-import type { VisionDiagnostics, VisionFrameResult, VisionStatus } from "@/types/vision";
+import type {
+  CaptureAuthorizationIdentity,
+  VisionDiagnostics,
+  VisionFrameResult,
+  VisionStatus,
+} from "@/types/vision";
 
 const sampleConfig = {
   mode: "NATIVE_SPATIAL_ANALYZER" as const,
@@ -41,6 +47,7 @@ const sampleStatus = {
 const sampleFrame: VisionFrameResult = {
   vision_session_id: "vis-1",
   capture_session_id: "cap-1",
+  capture_session_generation: 1,
   capture_generation: 1,
   frame_sequence: 7,
   source_width: 640,
@@ -93,6 +100,25 @@ describe("visionContracts (Fase 08.4 — preservados)", () => {
 
   it("aceita resultado nulo (nenhum quadro analisado ainda)", () => {
     expect(VisionFrameResultSchema.nullable().safeParse(null).success).toBe(true);
+  });
+
+  it("aceita identidade de autorizacao da captura e rejeita resultado sem geracao da sessao", () => {
+    // Item 7.2 da auditoria da Fase 08.6: o resultado publicado carrega
+    // a identidade de autorização verificável — a geração da sessão de
+    // captura é obrigatória no contrato.
+    const identity: CaptureAuthorizationIdentity = {
+      capture_session_id: "cap-1",
+      session_generation: 1,
+      processed_generation: 1,
+      frame_sequence: 7,
+      authorized: true,
+    };
+    const parsed = CaptureAuthorizationIdentitySchema.parse(identity);
+    expect(parsed.session_generation).toBe(1);
+    expect(parsed.authorized).toBe(true);
+    expect(CaptureAuthorizationIdentitySchema.nullable().safeParse(null).success).toBe(true);
+    const { capture_session_generation: _removed, ...withoutSessionGeneration } = sampleFrame;
+    expect(VisionFrameResultSchema.safeParse(withoutSessionGeneration).success).toBe(false);
   });
 
   it("aceita diagnostico valido", () => {

@@ -11,7 +11,7 @@
 //! - Uma única sessão ativa por vez (item 25: inicializações simultâneas
 //!   → uma única sessão ativa).
 //! - A seleção de uma janela NUNCA inicia captura automaticamente —
-//!   `start` exige `authorized: true` (ação explícita do usuário, item 10).
+//!   `start_with_admission` exige `authorized: true` (ação explícita do usuário, item 10).
 //! - A captura nunca migra silenciosamente para outra janela: a origem é
 //!   revalidada a cada tick e qualquer divergência encerra a sessão.
 //! - Pausa manual ou revogação de autorização nunca é anulada
@@ -465,8 +465,8 @@ struct CaptureInner {
     /// cada resposta atrasada e aceitaria concessões obsoletas).
     seen_backend_session_ids: HashSet<String>,
     /// Tentativa única de admissão pré-sessão pendente (Fase 08.5,
-    /// item 7): negociação antes de `start`, com a concessão vinculada
-    /// à tentativa. Transferida para a sessão no `start` ou invalidada
+    /// item 7): negociação antes de `start_with_admission`, com a concessão vinculada
+    /// à tentativa. Transferida para a sessão no `start_with_admission` ou invalidada
     /// por `cancel_admission` — nunca reutilizada por outra tentativa.
     pending_admission: Option<PendingAdmission>,
     /// Reserva da sessão ativa (Fase 08.3, item 10; Fase 08.4,
@@ -707,6 +707,30 @@ impl CaptureManager {
         }
     }
 
+    /// Auditoria Fase 08.6 (item 7.1) — a concessão vinculada à
+    /// tentativa foi validada quando chegou (`store_admission_grant`),
+    /// mas o backend pode ter desconectado (ou reiniciado com outra
+    /// instância) durante a negociação. Esta é a ÚLTIMA revalidação,
+    /// feita no momento do uso (`start_inner`): a concessão só vale
+    /// se a instância que a cunhou AINDA é a vigente —
+    /// - instância vigente divergente → concessão de outro backend
+    ///   (resposta atrasada do backend anterior): descartada;
+    /// - sem instância vigente (backend desconectado) → não há contra
+    ///   o que validar a concessão: descartada;
+    /// - sem fonte configurada (testes / caminho simplificado) ou
+    ///   concessão sem `backend_session_id` → não há divergência
+    ///   provável: a concessão segue o comportamento anterior.
+    fn grant_from_disconnected_backend(&self, grant: &ResourceBudget) -> bool {
+        let Some(granted_by) = &grant.backend_session_id else {
+            return false;
+        };
+        match self.current_backend_instance() {
+            CurrentBackendInstance::Connected(current) => granted_by != &current,
+            CurrentBackendInstance::Disconnected => true,
+            CurrentBackendInstance::NoSource => false,
+        }
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::SeqCst)
     }
@@ -760,7 +784,7 @@ impl CaptureManager {
     /// Configuração efetiva resolvida pela POLÍTICA CENTRAL
     /// (Fase 08.4, item 6): solicitada + pressão + telemetria +
     /// orçamento concedido + dimensões nativas — a MESMA política usada
-    /// por `start`, `set_granted_budget`, `tick`, `apply_resource_state`
+    /// por `start_with_admission`, `set_granted_budget`, `tick`, `apply_resource_state`
     /// e `report_backend_unavailable`. Nenhum caminho recalcula a
     /// configuração por conta própria.
     ///
@@ -903,7 +927,7 @@ impl CaptureManager {
     /// Valida a identidade de uma concessão de orçamento contra a sessão
     /// ativa (Fase 08.4, item 7.2; Fase 08.5, item 6; Fase 08.6, item 7).
     /// Sem sessão ativa, a concessão fica armazenada e é validada no
-    /// `start()` contra a sessão nova.
+    /// `start_inner` contra a sessão nova.
     ///
     /// Fase 08.6 (item 7): a instância do backend que concedeu é
     /// validada contra a instância VIGENTE (`current_backend_instance`,
@@ -1160,7 +1184,7 @@ impl CaptureManager {
     /// descoberta, sem que o inventário saiba). Identidade nativa
     /// alterada (HWND reutilizado, PID ou horário de criação do processo
     /// divergente, janela encerrada) → captura REJEITADA, antes de
-    /// qualquer alocação gráfica. Usada em `start()`, imediatamente
+    /// qualquer alocação gráfica. Usada em `start_inner`, imediatamente
     /// antes da criação e da confirmação da sessão gráfica.
     fn authorization_check_native(&self, source: &AuthorizedSource) -> CaptureResult<()> {
         match revalidate_source_native(&self.window_manager, source) {
@@ -1553,19 +1577,22 @@ impl CaptureManager {
         self.provider.capabilities()
     }
 
-    /// Inicia uma sessão autorizada (item 10).
+    /// Inicia uma sessão autorizada SEM vínculo de admissão.
     ///
     /// Exige `authorized: true` — a seleção de uma janela NUNCA inicia
     /// captura automaticamente. Uma única sessão ativa por vez.
     ///
-    /// Fase 08.6 (item 6): este `start` simples NÃO vincula nenhuma
-    /// tentativa de admissão — ele NÃO consome a tentativa pendente,
-    /// quando existe, e NÃO transfere nenhuma concessão pré-sessão
-    /// (o consumo implícito enfraquecia a vinculação entre concessão
-    /// e tentativa). É o caminho legado / de testes. O caminho de
-    /// produção é `start_with_admission`, via `capture_start` com o
-    /// `admission_id` da tentativa registrada por `request_admission`.
-    pub fn start(
+    /// Auditoria Fase 08.6 (item 7.1) — USO EXCLUSIVO DE TESTES E DO
+    /// BENCHMARK NATIVO. Este método simplificado NÃO faz parte do
+    /// caminho de produção: o IPC de produção (`capture_start`, em
+    /// `main.rs`) REJEITA o início sem Admission ID válido e nunca
+    /// chama este método — o caminho de produção é
+    /// `start_with_admission`, via `capture_start` com o `admission_id`
+    /// da tentativa registrada por `request_admission`. Este método NÃO
+    /// consome a tentativa pendente, quando existe, e NÃO transfere
+    /// nenhuma concessão pré-sessão (o consumo implícito enfraquecia
+    /// a vinculação entre concessão e tentativa).
+    pub fn start_without_admission_for_tests(
         &self,
         window_id: &str,
         config: Option<CaptureConfig>,
@@ -1702,11 +1729,13 @@ impl CaptureManager {
             .unwrap_or(None)
     }
 
-    /// Núcleo do início de sessão, compartilhado por `start` (sem
-    /// vínculo de admissão) e `start_with_admission` (tentativa explícita).
+    /// Núcleo do início de sessão, compartilhado por
+    /// `start_without_admission_for_tests` (sem vínculo de admissão —
+    /// exclusivo de testes/benchmark) e `start_with_admission`
+    /// (tentativa explícita — caminho de produção).
     ///
     /// Fase 08.6 (item 6): a tentativa é resolvida SOMENTE pelo
-    /// Admission ID explícito. `start` sem id NUNCA consome a tentativa
+    /// Admission ID explícito. `start_without_admission_for_tests` sem id NUNCA consome a tentativa
     /// pendente (não há consumo implícito); `start_with_admission`
     /// exige a tentativa registrada, da mesma janela, ainda pendente —
     /// tentativa desconhecida, cancelada, consumida ou de outra janela
@@ -1747,7 +1776,8 @@ impl CaptureManager {
         // Fase 08.6 (item 6): resolve a tentativa de admissão SOMENTE
         // pelo Admission ID explícito. Tentativa EXPLÍCITA precisa
         // existir e ser da mesma janela (senão, erro — a tentativa de
-        // outra janela não é consumida). Sem id (`start` simples), NENHUMA
+        // outra janela não é consumida). Sem id
+        // (`start_without_admission_for_tests`), NENHUMA
         // tentativa é tocada: uma tentativa pendente continua pendente
         // (cancelável por `cancel_admission`, substituível por um novo
         // `request_admission`) e nenhuma concessão pré-sessão vaza para
@@ -1829,7 +1859,30 @@ impl CaptureManager {
         // Fase 08.5 (item 7): a concessão vinculada à tentativa de
         // admissão consumida passa a ser o orçamento da sessão — a
         // admissão abaixo já é avaliada contra ela.
+        //
+        // Auditoria Fase 08.6 (item 7.1) — ÚLTIMA revalidação da
+        // concessão ANTES de utilizá-la: entre o armazenamento da
+        // concessão e este ponto o backend pode ter desconectado ou
+        // reiniciado com outra instância. A concessão é comparada AQUI
+        // com a instância vigente NESTE momento: divergente, ou sem
+        // instância vigente para validá-la, → DESCARTADA (nunca
+        // transferida para a sessão) e o início segue contra o teto
+        // global / política conservadora, sem presumir recursos que o
+        // backend que a cunhou não pode mais garantir. O descarte é
+        // registrado no diagnóstico; a tentativa continua consumida
+        // (uma tentativa é UMA tentativa).
         let pending_grant = pending.and_then(|attempt| attempt.budget);
+        let pending_grant = match &pending_grant {
+            Some(grant) if self.grant_from_disconnected_backend(grant) => {
+                let reason = format!(
+                    "concessão da tentativa descartada no início: instância concedente {} divergente da instância vigente do backend (ou backend desconectado) — início segue sem a concessão.",
+                    grant.backend_session_id.as_deref().unwrap_or("desconhecida"),
+                );
+                self.record_error(&mut inner, reason);
+                None
+            }
+            grant => grant.clone(),
+        };
         if let Some(grant) = &pending_grant {
             inner.granted_budget = grant.clone();
         }
@@ -2624,7 +2677,7 @@ impl CaptureManager {
     ///   NÃO se cria tentativa implícita).
     /// - Concessão com `admission_id` (pré-sessão) → vinculada à
     ///   tentativa (`applied`, sem tocar na sessão ativa); a reserva é
-    ///   transferida no `start` ou invalidada no `cancel_admission`.
+    ///   transferida no `start_with_admission` ou invalidada no `cancel_admission`.
     /// - Concessão legada (sem identidade) só aplica quando não há
     ///   conflito com uma concessão identificada da sessão ativa.
     /// - Fase 08.6 (item 7): com o flag de produção ligado
@@ -3155,7 +3208,7 @@ impl CaptureManager {
             // 2. Configuração efetiva pela POLÍTICA CENTRAL
             // (Fase 08.4, item 6): solicitada + pressão + telemetria +
             // orçamento concedido + dimensões nativas — a MESMA política
-            // de `start`/`set_granted_budget`. Roda ANTES da retomada
+            // de `start_inner`/`set_granted_budget`. Roda ANTES da retomada
             // automática: um orçamento recuperado limpa `BudgetExceeded`
             // (sem tocar nos demais motivos) e a sessão pode retomar
             // NESTE tick; um orçamento insuficiente adiciona o motivo e
@@ -4013,7 +4066,7 @@ mod tests {
         // Item 25: captura sem autorização → rejeitada.
         let (wm, mgr, id) = started_manager();
         let _ = wm;
-        let err = mgr.start(&id, None, false).expect_err("sem autorização, sem captura");
+        let err = mgr.start_without_admission_for_tests(&id, None, false).expect_err("sem autorização, sem captura");
         assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::Unauthorized);
         assert_eq!(mgr.get_status().state, CaptureState::Idle);
     }
@@ -4022,7 +4075,7 @@ mod tests {
     fn successful_start_reaches_capturing() {
         // Item 25: inicialização bem-sucedida → CAPTURING.
         let (_wm, mgr, id) = started_manager();
-        let info = mgr.start(&id, None, true).expect("start");
+        let info = mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         assert_eq!(info.state, CaptureState::Capturing);
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
         // O tick processa quadros do provedor simulado.
@@ -4044,8 +4097,8 @@ mod tests {
     fn simultaneous_starts_yield_single_active_session() {
         // Item 25: inicializações simultâneas → uma única sessão ativa.
         let (_wm, mgr, id) = started_manager();
-        let first = mgr.start(&id, None, true).expect("primeiro start");
-        let err = mgr.start(&id, None, true).expect_err("segundo start");
+        let first = mgr.start_without_admission_for_tests(&id, None, true).expect("primeiro start");
+        let err = mgr.start_without_admission_for_tests(&id, None, true).expect_err("segundo start");
         assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::AlreadyActive);
         assert_eq!(mgr.get_status().session.unwrap().session_id, first.session_id);
         mgr.stop().expect("stop");
@@ -4065,7 +4118,7 @@ mod tests {
             (wm, mgr, window_id)
         };
         let _ = wm;
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         std::thread::sleep(std::time::Duration::from_millis(115));
         mgr.tick();
@@ -4091,7 +4144,7 @@ mod tests {
             (wm, mgr, window_id)
         };
         let _ = wm;
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         let stats = mgr.get_statistics();
         assert_eq!(stats.invalid_frames, 0);
@@ -4104,7 +4157,7 @@ mod tests {
         // Item 25: pausa manual → entrega suspensa; retomada autorizada →
         // captura retomada.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         assert_eq!(mgr.get_statistics().buffer_usage, 1);
         mgr.pause().expect("pause");
@@ -4127,7 +4180,7 @@ mod tests {
         // Item 25: pressão crítica de recursos → captura suspensa.
         // Item 16: a retomada gradual não anula pausa manual.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.apply_resource_state(ResourcePressure::Critical).expect("critical");
         assert_eq!(mgr.get_status().state, CaptureState::Suspended);
         mgr.apply_resource_state(ResourcePressure::Recovering).expect("recovering");
@@ -4155,7 +4208,7 @@ mod tests {
         let id = selected_window_id(&wm);
         wm.select(&id).expect("select");
         let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         provider.set_windows(vec![]);
         wm.tick();
         mgr.tick();
@@ -4176,7 +4229,7 @@ mod tests {
         let id = selected_window_id(&wm);
         wm.select(&id).expect("select");
         let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         let mut minimized = RawWindow::test_window(100, 111, "App");
         minimized.minimized = true;
         provider.set_windows(vec![minimized]);
@@ -4211,7 +4264,7 @@ mod tests {
             .collect();
         wm.select(&ids[0]).expect("select A");
         let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
-        mgr.start(&ids[0], None, true).expect("start");
+        mgr.start_without_admission_for_tests(&ids[0], None, true).expect("start");
         wm.select(&ids[1]).expect("select B");
         mgr.tick();
         assert_eq!(mgr.get_status().state, CaptureState::Idle);
@@ -4230,7 +4283,7 @@ mod tests {
         let id = selected_window_id(&wm);
         wm.select(&id).expect("select");
         let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         let mut resized = RawWindow::test_window(100, 111, "App");
         resized.outer_right = 1300;
         resized.outer_bottom = 850;
@@ -4261,7 +4314,7 @@ mod tests {
             );
             (wm, mgr, window_id)
         };
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         assert_eq!(mgr.get_statistics().buffer_usage, 1);
         // O scheduler conservador inicial (10 FPS) exige 100 ms entre quadros.
@@ -4273,7 +4326,7 @@ mod tests {
         let diagnostics = mgr.get_diagnostics();
         assert!(!diagnostics.recent_errors.is_empty());
         // Encerramento e reinicialização → nova sessão independente.
-        mgr.start(&id, None, true).expect("restart");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("restart");
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
         mgr.stop().expect("stop");
     }
@@ -4290,7 +4343,7 @@ mod tests {
             max_buffers: 3,
             preserve_aspect_ratio: true,
         };
-        mgr.start(&id, Some(config), true).expect("start");
+        mgr.start_without_admission_for_tests(&id, Some(config), true).expect("start");
         // Força o scheduler a aceitar todos os quadros.
         for _ in 0..10 {
             mgr.tick();
@@ -4311,7 +4364,7 @@ mod tests {
     fn stop_during_capture_leaves_no_session() {
         // Item 25: encerramento durante captura → nenhuma sessão abandonada.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         mgr.stop().expect("stop");
         assert_eq!(mgr.get_status().state, CaptureState::Idle);
@@ -4338,7 +4391,7 @@ mod tests {
         // Item 6 (o bug central da Fase 08): pressão crítica por vários
         // ticks → a sessão PERMANECE suspensa; o tick não retoma sozinho.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.apply_resource_state(ResourcePressure::Critical).expect("critical");
         assert_eq!(mgr.get_status().state, CaptureState::Suspended);
         for _ in 0..5 {
@@ -4357,7 +4410,7 @@ mod tests {
         // orçamento não permite).
         let (_wm, mgr, id) = started_manager();
         mgr.apply_resource_state(ResourcePressure::Critical).expect("critical");
-        let err = mgr.start(&id, None, true).expect_err("start sob pressão crítica");
+        let err = mgr.start_without_admission_for_tests(&id, None, true).expect_err("start sob pressão crítica");
         assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::ResourceExhausted);
         assert_eq!(mgr.get_status().state, CaptureState::Idle);
     }
@@ -4367,7 +4420,7 @@ mod tests {
         // Item 6/17: pausa manual durante a recuperação → a pausa é
         // preservada (a recuperação de recursos nunca anula pausa manual).
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.pause().expect("pause");
         mgr.apply_resource_state(ResourcePressure::Critical).expect("critical");
         assert_eq!(mgr.get_status().state, CaptureState::Paused);
@@ -4389,7 +4442,7 @@ mod tests {
         // O bloqueio continua valendo apenas para pressão crítica
         // confirmada (ver `start_under_critical_pressure_is_rejected`).
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.report_backend_unavailable(true).expect("backend off");
         assert!(mgr.get_status().telemetry_unavailable);
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
@@ -4397,7 +4450,7 @@ mod tests {
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
         mgr.stop().expect("stop");
         // Novas capturas NÃO são bloqueadas pela falta de telemetria.
-        mgr.start(&id, None, true).expect("start sem telemetria");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start sem telemetria");
         mgr.stop().expect("stop");
         mgr.report_backend_unavailable(false).expect("backend on");
         assert!(!mgr.get_status().telemetry_unavailable);
@@ -4408,7 +4461,7 @@ mod tests {
         // Item 10/17: seleção removida e refeita na mesma janela → a
         // autorização anterior é invalidada (a sessão é encerrada).
         let (wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         wm.deselect().expect("deselect");
         wm.select(&id).expect("select novamente");
         mgr.tick();
@@ -4421,10 +4474,10 @@ mod tests {
         // Item 10/17: retomada concorrente com nova sessão → a operação
         // antiga é descartada (a nova sessão não é afetada).
         let (_wm, mgr, id) = started_manager();
-        let first = mgr.start(&id, None, true).expect("start A");
+        let first = mgr.start_without_admission_for_tests(&id, None, true).expect("start A");
         mgr.pause().expect("pause A");
         mgr.stop().expect("stop A");
-        let second = mgr.start(&id, None, true).expect("start B");
+        let second = mgr.start_without_admission_for_tests(&id, None, true).expect("start B");
         assert_ne!(first.session_id, second.session_id);
         // A "retomada" da sessão antiga não existe mais: a sessão B está
         // em CAPTURING, não em PAUSED — a operação é rejeitada.
@@ -4450,7 +4503,7 @@ mod tests {
             (wm, mgr, window_id)
         };
         let _ = wm;
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         assert!(mgr.get_statistics().invalid_frames >= 1);
         assert_eq!(mgr.get_statistics().buffer_usage, 0);
@@ -4471,7 +4524,7 @@ mod tests {
         let id = selected_window_id(&wm);
         wm.select(&id).expect("select");
         let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.pause().expect("pause");
         let mut resized = RawWindow::test_window(100, 111, "App");
         resized.outer_right = 1300;
@@ -4509,7 +4562,7 @@ mod tests {
             ..Default::default()
         }));
         let mgr = Arc::new(CaptureManager::with_provider(wm.clone(), capture_provider.clone()));
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         let mut resized = RawWindow::test_window(100, 111, "App");
         resized.outer_right = 1300;
         resized.outer_bottom = 850;
@@ -4546,7 +4599,7 @@ mod tests {
             );
             (wm, mgr, window_id)
         };
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         for _ in 0..3 {
             mgr.tick();
         }
@@ -4569,7 +4622,7 @@ mod tests {
             );
             (wm, mgr, window_id)
         };
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.stop().expect("stop registra o erro sem propagar");
         assert!(!mgr.get_diagnostics().recent_errors.is_empty());
         assert_eq!(mgr.get_status().state, CaptureState::Idle);
@@ -4579,7 +4632,7 @@ mod tests {
     fn preview_of_ended_session_is_discarded() {
         // Item 14/17: prévia de sessão encerrada → descartada.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         assert!(mgr.get_preview_frame().expect("prévia").is_some());
         mgr.stop().expect("stop");
@@ -4591,7 +4644,7 @@ mod tests {
         // Item 13/17: quadros recebidos, processados e apresentados são
         // contados separadamente (T1/T3/T4).
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         let stats = mgr.get_statistics();
         assert!(stats.received_frames >= 1);
@@ -4631,7 +4684,7 @@ mod tests {
             (wm, mgr, window_id)
         };
         let _ = wm;
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         assert_eq!(mgr.get_statistics().invalid_frames, 1);
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
@@ -4651,7 +4704,7 @@ mod tests {
         // — continua CAPTURING, em modo degradado.
         let (_wm, mgr, id) = started_manager();
         mgr.report_backend_unavailable(true).expect("backend off");
-        mgr.start(&id, None, true).expect("start sem telemetria");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start sem telemetria");
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
         assert!(mgr.get_status().telemetry_unavailable);
         let (_requested, effective) = mgr.get_config();
@@ -4677,7 +4730,7 @@ mod tests {
             max_buffers: 3,
             preserve_aspect_ratio: true,
         };
-        mgr.start(&id, Some(config), true).expect("start Extreme");
+        mgr.start_without_admission_for_tests(&id, Some(config), true).expect("start Extreme");
         let (_r, effective) = mgr.get_config();
         assert_eq!(effective.target_fps, 60);
         mgr.report_backend_unavailable(true).expect("backend off");
@@ -4695,7 +4748,7 @@ mod tests {
         // PRESERVADA (a falta de dados nunca libera uma suspensão
         // confirmada); a retomada continua bloqueada.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.apply_resource_state(ResourcePressure::Critical).expect("critical");
         assert_eq!(mgr.get_status().state, CaptureState::Suspended);
         mgr.report_backend_unavailable(true).expect("backend off");
@@ -4715,7 +4768,7 @@ mod tests {
         // limitado a 15 na janela de recuperação) e só depois o perfil
         // cheio — sem salto instantâneo.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.report_backend_unavailable(true).expect("backend off");
         assert_eq!(mgr.get_config().1.target_fps, 10);
         mgr.report_backend_unavailable(false).expect("backend on");
@@ -4753,7 +4806,7 @@ mod tests {
             let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
             (wm, mgr, ids[0].clone())
         };
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         // Troca de seleção SEM tick: o poll encerra a sessão.
         let ids: Vec<String> = wm
             .list_windows(Default::default())
@@ -4800,7 +4853,7 @@ mod tests {
             let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
             (wm, mgr, ids[0].clone())
         };
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         assert!(mgr.get_preview_frame().expect("prévia").is_some());
         let ids: Vec<String> = wm
@@ -4823,7 +4876,7 @@ mod tests {
         // pressão crítica que surge após a pausa impede a retomada, e a
         // liberação autorizada (RECOVERING) permite.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.pause().expect("pause");
         mgr.apply_resource_state(ResourcePressure::Critical).expect("critical");
         assert_eq!(mgr.get_status().state, CaptureState::Paused);
@@ -4844,7 +4897,7 @@ mod tests {
         // pressão crítica: ou a retomada é rejeitada pelo portão central,
         // ou a aplicação de CRITICAL suspende a sessão retomada.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.pause().expect("pause");
         let mgr_clone = mgr.clone();
         let handle = std::thread::spawn(move || {
@@ -4870,7 +4923,7 @@ mod tests {
         // RAM concedida de 1 MiB: nem a configuração reduzida cabe.
         mgr.set_granted_budget(ResourceBudget { ram_bytes: Some(1024 * 1024), vram_bytes: None, ..Default::default() })
             .expect("budget");
-        let err = mgr.start(&id, None, true).expect_err("start sem orçamento");
+        let err = mgr.start_without_admission_for_tests(&id, None, true).expect_err("start sem orçamento");
         assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::ResourceExhausted);
         assert_eq!(mgr.get_status().state, CaptureState::Idle);
         // RAM concedida de 6 MiB: a pedida (pico 10,5 MiB) não cabe,
@@ -4879,7 +4932,7 @@ mod tests {
         // nativos e a admissão compara o pico).
         mgr.set_granted_budget(ResourceBudget { ram_bytes: Some(6 * 1024 * 1024), vram_bytes: None, ..Default::default() })
             .expect("budget");
-        mgr.start(&id, None, true).expect("start com redução");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start com redução");
         let (_r, effective) = mgr.get_config();
         assert_eq!(effective.target_fps, 10);
         assert_eq!((effective.max_width, effective.max_height), (416, 416));
@@ -4895,13 +4948,13 @@ mod tests {
         let (_wm, mgr, id) = started_manager();
         mgr.set_granted_budget(ResourceBudget { ram_bytes: None, vram_bytes: None, ..Default::default() })
             .expect("budget");
-        mgr.start(&id, None, true).expect("start com VRAM desconhecida");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start com VRAM desconhecida");
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
         mgr.stop().expect("stop");
         // VRAM concedida ZERO é um limite real (diferente de desconhecida).
         mgr.set_granted_budget(ResourceBudget { ram_bytes: None, vram_bytes: Some(0), ..Default::default() })
             .expect("budget");
-        let err = mgr.start(&id, None, true).expect_err("start com VRAM zero");
+        let err = mgr.start_without_admission_for_tests(&id, None, true).expect_err("start com VRAM zero");
         assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::ResourceExhausted);
     }
 
@@ -4922,7 +4975,7 @@ mod tests {
         let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
         mgr.set_granted_budget(ResourceBudget { ram_bytes: None, vram_bytes: Some(6 * 1024 * 1024), ..Default::default() })
             .expect("budget");
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         assert_eq!(mgr.get_statistics().reconfigurations, 0);
         let mut resized = RawWindow::test_window(100, 111, "App");
         resized.outer_right = 2020;
@@ -4959,7 +5012,7 @@ mod tests {
             let mgr = Arc::new(CaptureManager::with_provider(wm.clone(), provider.clone()));
             (wm, mgr, window_id)
         };
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
         assert!(mgr.get_statistics().reconfigurations >= 1);
@@ -4990,7 +5043,7 @@ mod tests {
             );
             (wm, mgr, window_id)
         };
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         for _ in 0..6 {
             mgr.tick();
             std::thread::sleep(std::time::Duration::from_millis(115));
@@ -5017,7 +5070,7 @@ mod tests {
             );
             (wm, mgr, window_id)
         };
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         for _ in 0..45 {
             mgr.poll_cycle();
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -5039,7 +5092,7 @@ mod tests {
         // duas vezes; confirmação de sessão anterior, de geração antiga
         // ou de quadro nunca servido → descartada.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         let preview = mgr.get_preview_frame().expect("prévia").expect("quadro");
         let confirmation = PreviewConfirmation {
@@ -5076,13 +5129,13 @@ mod tests {
         // Item 13/15: confirmação de sessão anterior → descartada (não
         // contamina a sessão nova).
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start A");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start A");
         mgr.tick();
         let preview = mgr.get_preview_frame().expect("prévia").expect("quadro");
         let session_a = preview.metadata.session_id.clone();
         let generation_a = preview.metadata.session_generation;
         mgr.stop().expect("stop A");
-        mgr.start(&id, None, true).expect("start B");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start B");
         let confirmation = PreviewConfirmation {
             session_id: session_a,
             session_generation: generation_a,
@@ -5110,7 +5163,7 @@ mod tests {
             );
             (wm, mgr, window_id)
         };
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.start_background_tasks();
         // Deixa a thread de fundo entrar numa operação gráfica (200 ms).
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -5129,7 +5182,7 @@ mod tests {
     fn clean_shutdown_reaches_stopped_state() {
         // Item 12: encerramento limpo → estado `Stopped`, sem sessão.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         mgr.shutdown();
         assert_eq!(mgr.shutdown_state(), ShutdownState::Stopped);
@@ -5147,7 +5200,7 @@ mod tests {
         // NÃO é bloqueada — continua CAPTURING, em modo degradado.
         let (_wm, mgr, id) = unsynced_manager();
         assert!(mgr.get_status().telemetry_unavailable);
-        mgr.start(&id, None, true).expect("start sem telemetria");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start sem telemetria");
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
         let (_requested, effective) = mgr.get_config();
         assert_eq!(effective.target_fps, 10);
@@ -5161,7 +5214,7 @@ mod tests {
         // Item 6/14: orçamento reduzido durante a captura → configuração
         // reduzida (a sessão continua capturando, com limites menores).
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         assert_eq!(mgr.get_config().1.target_fps, 30);
         // RAM de 6 MiB: a pedida (pico 10,5 MiB) não cabe, mas a
         // reduzida (pico ~5,8 MiB) cabe → redução, sem suspensão.
@@ -5185,7 +5238,7 @@ mod tests {
         // redução por orçamento → a redução é PRESERVADA (o tick usa a
         // mesma política central e não restaura o perfil elevado).
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.set_granted_budget(ResourceBudget {
             ram_bytes: Some(6 * 1024 * 1024),
             vram_bytes: None,
@@ -5209,7 +5262,7 @@ mod tests {
         // `BudgetExceeded`; orçamento recuperado → reavaliação da
         // suspensão (retomada) — sem anular outros motivos.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         // RAM de 1 MiB: nem a reduzida cabe → suspensão.
         mgr.set_granted_budget(ResourceBudget {
             ram_bytes: Some(1024 * 1024),
@@ -5231,7 +5284,7 @@ mod tests {
         // Item 6/14: a recuperação do orçamento NUNCA anula outros
         // motivos de suspensão — a pausa manual é preservada.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.pause().expect("pause");
         mgr.set_granted_budget(ResourceBudget {
             ram_bytes: Some(1024 * 1024),
@@ -5272,7 +5325,7 @@ mod tests {
             ..Default::default()
         })
         .expect("budget");
-        mgr.start(&id, Some(config.clone()), true).expect("start limitado");
+        mgr.start_without_admission_for_tests(&id, Some(config.clone()), true).expect("start limitado");
         let (_r, effective) = mgr.get_config();
         assert_eq!(effective.target_fps, 10);
         assert_eq!(effective.max_buffers, 2);
@@ -5284,7 +5337,7 @@ mod tests {
             ..Default::default()
         })
         .expect("budget");
-        let err = mgr.start(&id, Some(config), true).expect_err("start sem orçamento");
+        let err = mgr.start_without_admission_for_tests(&id, Some(config), true).expect_err("start sem orçamento");
         assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::ResourceExhausted);
         assert_eq!(mgr.get_status().state, CaptureState::Idle);
     }
@@ -5295,7 +5348,7 @@ mod tests {
         // DESCARTADA (o orçamento anterior é mantido e a configuração
         // não muda). Vale para id de sessão, geração e revisão obsoleta.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         let session_id = mgr.get_status().session.expect("sessão").session_id;
         let generation = mgr.get_status().session.expect("sessão").generation;
         let effective_before = mgr.get_config().1;
@@ -5360,7 +5413,7 @@ mod tests {
         // Item 7.2/14: concessão legada (sem identidade) NÃO sobrescreve
         // uma concessão identificada já aplicada à sessão ativa.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         let session_id = mgr.get_status().session.expect("sessão").session_id;
         let generation = mgr.get_status().session.expect("sessão").generation;
         mgr.set_granted_budget(ResourceBudget {
@@ -5384,9 +5437,9 @@ mod tests {
     fn new_session_does_not_reuse_previous_grant() {
         // Item 7.2/14: nova sessão após concessão anterior → o orçamento
         // antigo NÃO é reutilizado (a concessão identificada da sessão
-        // anterior é descartada no `start`).
+        // anterior é descartada no `start_inner`).
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start A");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start A");
         let session_a = mgr.get_status().session.expect("sessão").session_id;
         let generation_a = mgr.get_status().session.expect("sessão").generation;
         // Concessão identificada para A, que força a configuração reduzida.
@@ -5402,7 +5455,7 @@ mod tests {
         assert_eq!(mgr.get_config().1.target_fps, 10);
         mgr.stop().expect("stop A");
         // Sessão B: sem a concessão de A, o perfil cheio volta.
-        mgr.start(&id, None, true).expect("start B");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start B");
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
         let (_r, effective) = mgr.get_config();
         assert_eq!(effective.target_fps, 30);
@@ -5425,7 +5478,7 @@ mod tests {
         wm.select(&id).expect("select");
         let mgr = manager_with_provider(wm.clone(), MockCaptureConfig::default());
         mgr.report_backend_unavailable(false).expect("sincronização");
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         let before = mgr.reserved_cost().expect("reserva inicial");
         // 800×600: VRAM = 3 × 800×600×4; RAM = 3 × 640×480×4 + prévia
         // + vetor de pixels nativos 800×600×4 (Fase 08.5, item 8).
@@ -5455,7 +5508,7 @@ mod tests {
         // dois buffers (a capacidade em posições cai junto com o teto
         // de bytes — o teto de bytes sozinho não limitaria a contagem).
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         // Enche o buffer (3 posições no perfil cheio).
         for _ in 0..3 {
             mgr.tick();
@@ -5500,7 +5553,7 @@ mod tests {
             mgr.report_backend_unavailable(false).expect("sincronização");
             (wm, mgr, ids[0].clone())
         };
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         assert!(mgr.latest_frame_for_consumer().is_some());
         let ids: Vec<String> = wm
@@ -5526,7 +5579,7 @@ mod tests {
         // confirmação com identidade divergente (ou de quadro nunca
         // servido) não conta.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         let preview = mgr.get_preview_frame().expect("prévia").expect("quadro");
         let base = PreviewConfirmation {
@@ -5578,7 +5631,7 @@ mod tests {
             mgr.report_backend_unavailable(false).expect("sincronização");
             (wm, mgr, window_id)
         };
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.start_background_tasks();
         // Deixa a thread de fundo entrar na operação gráfica (que segura
         // o bloqueio interno durante o `poll_delay_ms`).
@@ -5627,7 +5680,7 @@ mod tests {
             mgr.report_backend_unavailable(false).expect("sincronização");
             (wm, mgr, window_id)
         };
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.start_background_tasks();
         std::thread::sleep(std::time::Duration::from_millis(100));
         mgr.shutdown_with_timeout(Duration::from_millis(50));
@@ -5669,7 +5722,7 @@ mod tests {
             mgr.report_backend_unavailable(false).expect("sincronização");
             (wm, mgr, window_id)
         };
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
         assert_eq!(mgr.get_statistics().reconfigurations, 1);
@@ -5698,7 +5751,7 @@ mod tests {
         // descartaria a concessão nova; a política esperada é validar
         // a nova instância e reiniciar a ordenação.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         let session_id = mgr.get_status().session.expect("sessão").session_id;
         let generation = mgr.get_status().session.expect("sessão").generation;
         // Backend A, revisão 25: aplicada (reduz a configuração).
@@ -5755,7 +5808,7 @@ mod tests {
         // descartada, nunca tratada como "nova instância" (o que
         // reiniciaria a ordenação a cada resposta atrasada).
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         let session_id = mgr.get_status().session.expect("sessão").session_id;
         let generation = mgr.get_status().session.expect("sessão").generation;
         let grant = |ram: u64, revision: u64, backend: &str| ResourceBudget {
@@ -5786,7 +5839,7 @@ mod tests {
         // EXPLÍCITO de descarte (não sucesso de aplicação). O frontend
         // só registra aplicação quando o resultado é `applied`.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         let session_id = mgr.get_status().session.expect("sessão").session_id;
         let generation = mgr.get_status().session.expect("sessão").generation;
         // Concessão válida primeiro (revisão 5).
@@ -5827,7 +5880,7 @@ mod tests {
     fn cancelled_admission_invalidates_reservation() {
         // Item 7/13: admissão cancelada → reserva invalidada. A
         // concessão vinculada à tentativa não pode mais ser transferida
-        // para nenhuma sessão: o `start` seguinte usa o orçamento
+        // para nenhuma sessão: o início seguinte usa o orçamento
         // vigente (sem a concessão cancelada).
         let (_wm, mgr, id) = started_manager();
         let admission = mgr.request_admission(&id, None, true).expect("admissão");
@@ -5858,7 +5911,7 @@ mod tests {
             ..Default::default()
         })
         .expect("budget");
-        let err = mgr.start(&id, None, true).expect_err("start sem orçamento");
+        let err = mgr.start_without_admission_for_tests(&id, None, true).expect_err("start sem orçamento");
         assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::ResourceExhausted);
     }
 
@@ -5917,7 +5970,7 @@ mod tests {
             max_buffers: 3,
             preserve_aspect_ratio: true,
         };
-        mgr.start(&id, Some(requested.clone()), true).expect("start");
+        mgr.start_without_admission_for_tests(&id, Some(requested.clone()), true).expect("start");
         assert_eq!(mgr.get_config().0, requested);
         assert_eq!(mgr.get_config().1.target_fps, 60);
         // Orçamento reduzido: a EFETIVA cai, a SOLICITADA não muda.
@@ -5947,7 +6000,7 @@ mod tests {
         // são MANTIDAS para retomada imediata — a reserva continua
         // registrada com o custo delas.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         // Enche o buffer com quadros processados.
         for _ in 0..3 {
             mgr.tick();
@@ -5984,7 +6037,7 @@ mod tests {
         // PROCESSADA incrementa; a confirmação de prévia da geração
         // antiga é descartada.
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         let preview = mgr.get_preview_frame().expect("prévia").expect("quadro");
         let (native_before, processed_before) = mgr.frame_generations().expect("gerações");
@@ -6060,7 +6113,7 @@ mod tests {
         // A janela some no Windows (sem nova descoberta — o snapshot
         // interno ainda a conhece).
         provider.set_windows(vec![]);
-        let err = mgr.start(&id, None, true).expect_err("início com origem encerrada");
+        let err = mgr.start_without_admission_for_tests(&id, None, true).expect_err("início com origem encerrada");
         assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::Unauthorized);
         assert_eq!(mgr.get_status().state, CaptureState::Idle);
         assert!(mgr.get_status().session.is_none());
@@ -6079,7 +6132,7 @@ mod tests {
         let mut recreated = RawWindow::test_window(100, 222, "App");
         recreated.process_start_time = 2_000_000;
         provider.set_windows(vec![recreated]);
-        let err = mgr.start(&id, None, true).expect_err("início com processo recriado");
+        let err = mgr.start_without_admission_for_tests(&id, None, true).expect_err("início com processo recriado");
         assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::Unauthorized);
         assert_eq!(mgr.get_status().state, CaptureState::Idle);
     }
@@ -6178,7 +6231,7 @@ mod tests {
             .start_with_admission("adm-desconhecido", &id, true)
             .expect_err("início com tentativa desconhecida");
         assert_eq!(err.kind, super::super::capture_errors::CaptureErrorKind::InvalidArgument);
-        mgr.start(&id, None, true).expect("start sem admissão");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start sem admissão");
         assert_eq!(mgr.get_config().1.target_fps, 30);
         mgr.stop().expect("stop");
     }
@@ -6332,14 +6385,14 @@ mod tests {
         // A concessão cancelada NÃO vaza para um início posterior: o
         // início sem admissão usa o orçamento vigente (desconhecido) —
         // perfil cheio, não o reduzido de 6 MiB.
-        mgr.start(&id, None, true).expect("start sem admissão");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start sem admissão");
         assert_eq!(mgr.get_config().1.target_fps, 30);
         mgr.stop().expect("stop");
     }
 
     #[test]
     fn start_without_admission_does_not_consume_pending_attempt() {
-        // Item 6/12: `start` sem Admission ID NÃO consome a tentativa
+        // Item 6/12: `start_without_admission_for_tests` (sem Admission ID) NÃO consome a tentativa
         // pendente (não há consumo implícito) e nenhuma concessão
         // pré-sessão vaza para a sessão — a tentativa continua pendente
         // e cancelável.
@@ -6354,7 +6407,7 @@ mod tests {
             ..Default::default()
         })
         .expect("budget");
-        mgr.start(&id, None, true).expect("start sem admissão");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start sem admissão");
         // Perfil cheio: a concessão de 6 MiB da tentativa NÃO foi usada.
         assert_eq!(mgr.get_config().1.target_fps, 30);
         // A tentativa continua pendente — e cancelável.
@@ -6519,6 +6572,114 @@ mod tests {
     }
 
     #[test]
+    fn start_inner_discards_grant_when_backend_disconnects_during_negotiation() {
+        // Auditoria Fase 08.6 (item 7.1) — ÚLTIMA revalidação em
+        // `start_inner`: a concessão foi armazenada enquanto o backend
+        // estava conectado (instância "backend-1", 6 MiB — que
+        // reduziria a sessão para 10 FPS se aplicada), mas o backend
+        // DESCONECTOU durante a negociação. No momento do início não
+        // há instância vigente contra a qual validar a concessão: ela
+        // é DESCARTADA e o início segue sem ela (perfil cheio, contra
+        // o teto global / política conservadora) — nunca com recursos
+        // que o backend desconectado não pode mais garantir. A
+        // tentativa continua consumida (uma tentativa é UMA tentativa).
+        let (_wm, mgr, id) = started_manager();
+        let current = backend_source(&mgr);
+        set_backend_instance(&current, Some("backend-1"));
+        let admission = mgr.request_admission(&id, None, true).expect("admissão");
+        let outcome = mgr
+            .set_granted_budget(ResourceBudget {
+                ram_bytes: Some(6 * 1024 * 1024),
+                vram_bytes: None,
+                budget_revision: Some(1),
+                backend_session_id: Some("backend-1".to_string()),
+                admission_id: Some(admission.admission_id.clone()),
+                ..Default::default()
+            })
+            .expect("budget");
+        assert_eq!(outcome.outcome, GrantOutcomeKind::Applied);
+        // Backend desconecta ENTRE o armazenamento da concessão e o início.
+        set_backend_instance(&current, None);
+        mgr.start_with_admission(&admission.admission_id, &id, true)
+            .expect("start com admissão");
+        assert_eq!(mgr.pending_admission_id(), None);
+        // Concessão descartada: perfil cheio (30 FPS), não o reduzido
+        // de 6 MiB — e o descarte fica no diagnóstico.
+        assert_eq!(mgr.get_config().1.target_fps, 30);
+        assert!(mgr
+            .get_diagnostics()
+            .recent_errors
+            .iter()
+            .any(|e| e.contains("descartada no início")));
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn start_inner_discards_grant_when_backend_instance_changes_during_negotiation() {
+        // Auditoria Fase 08.6 (item 7.1) — ÚLTIMA revalidação em
+        // `start_inner`: a concessão foi armazenada pela instância
+        // "backend-1", mas o backend reiniciou e a instância vigente
+        // agora é "backend-2". A concessão da instância anterior é
+        // resposta atrasada: DESCARTADA no início, sem transferência
+        // para a sessão (perfil cheio, 30 FPS).
+        let (_wm, mgr, id) = started_manager();
+        let current = backend_source(&mgr);
+        set_backend_instance(&current, Some("backend-1"));
+        let admission = mgr.request_admission(&id, None, true).expect("admissão");
+        let outcome = mgr
+            .set_granted_budget(ResourceBudget {
+                ram_bytes: Some(6 * 1024 * 1024),
+                vram_bytes: None,
+                budget_revision: Some(1),
+                backend_session_id: Some("backend-1".to_string()),
+                admission_id: Some(admission.admission_id.clone()),
+                ..Default::default()
+            })
+            .expect("budget");
+        assert_eq!(outcome.outcome, GrantOutcomeKind::Applied);
+        // Backend reinicia ENTRE o armazenamento da concessão e o início.
+        set_backend_instance(&current, Some("backend-2"));
+        mgr.start_with_admission(&admission.admission_id, &id, true)
+            .expect("start com admissão");
+        assert_eq!(mgr.pending_admission_id(), None);
+        assert_eq!(mgr.get_config().1.target_fps, 30);
+        assert!(mgr
+            .get_diagnostics()
+            .recent_errors
+            .iter()
+            .any(|e| e.contains("descartada no início")));
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
+    fn start_inner_keeps_grant_when_backend_instance_still_current() {
+        // Auditoria Fase 08.6 (item 7.1) — controle positivo da
+        // revalidação final: com a instância vigente INALTERADA desde
+        // o armazenamento, a concessão é transferida normalmente para
+        // a sessão (6 MiB → reduzida, 10 FPS).
+        let (_wm, mgr, id) = started_manager();
+        let current = backend_source(&mgr);
+        set_backend_instance(&current, Some("backend-1"));
+        let admission = mgr.request_admission(&id, None, true).expect("admissão");
+        let outcome = mgr
+            .set_granted_budget(ResourceBudget {
+                ram_bytes: Some(6 * 1024 * 1024),
+                vram_bytes: None,
+                budget_revision: Some(1),
+                backend_session_id: Some("backend-1".to_string()),
+                admission_id: Some(admission.admission_id.clone()),
+                ..Default::default()
+            })
+            .expect("budget");
+        assert_eq!(outcome.outcome, GrantOutcomeKind::Applied);
+        mgr.start_with_admission(&admission.admission_id, &id, true)
+            .expect("start com admissão");
+        assert_eq!(mgr.pending_admission_id(), None);
+        assert_eq!(mgr.get_config().1.target_fps, 10);
+        mgr.stop().expect("stop");
+    }
+
+    #[test]
     fn vram_below_maintained_surfaces_ends_session() {
         // Item 9/12: VRAM concedida ABAIXO das superfícies existentes →
         // LIBERAÇÃO CONTROLADA. A suspensão por orçamento insuficiente
@@ -6539,7 +6700,7 @@ mod tests {
         // Sessão simulada 800×600: superfícies = 3 × 800×600×4 =
         // 5.760.000 bytes (5,49 MiB).
         let (_wm, mgr, id) = started_manager();
-        mgr.start(&id, None, true).expect("start");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         for _ in 0..3 {
             mgr.tick();
             std::thread::sleep(std::time::Duration::from_millis(40));
@@ -6572,7 +6733,7 @@ mod tests {
         // negociado: a concessão de 1 MiB continua sendo o orçamento
         // vigente e uma admissão contra ela seguiria rejeitada.
         mgr.set_granted_budget(ResourceBudget::unknown()).expect("budget");
-        mgr.start(&id, None, true).expect("restart");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("restart");
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
         mgr.stop().expect("stop");
     }
@@ -6613,7 +6774,7 @@ mod tests {
         // o provedor saudável) usa o orçamento vigente desconhecido —
         // perfil cheio, não o reduzido de 6 MiB.
         provider.fail_create.store(false, Ordering::SeqCst);
-        mgr.start(&id, None, true).expect("start após falha");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start após falha");
         assert_eq!(mgr.get_config().1.target_fps, 30);
         mgr.stop().expect("stop");
     }
@@ -6627,7 +6788,7 @@ mod tests {
         let (_wm, mgr, id) = unsynced_manager();
         mgr.report_backend_unavailable(true).expect("backend off");
         assert!(mgr.get_status().telemetry_unavailable);
-        mgr.start(&id, None, true).expect("start sem telemetria");
+        mgr.start_without_admission_for_tests(&id, None, true).expect("start sem telemetria");
         assert_eq!(mgr.get_status().state, CaptureState::Capturing);
         let (_requested, effective) = mgr.get_config();
         assert_eq!(effective.target_fps, 10);
@@ -6643,7 +6804,7 @@ mod tests {
         // vigente segundo o portão central.
         let (_wm, mgr, id) = started_manager();
         assert_eq!(mgr.consumer_frame_identity(), None);
-        let info = mgr.start(&id, None, true).expect("start");
+        let info = mgr.start_without_admission_for_tests(&id, None, true).expect("start");
         mgr.tick();
         let identity = mgr.consumer_frame_identity().expect("identidade");
         assert_eq!(identity.capture_session_id, info.session_id);

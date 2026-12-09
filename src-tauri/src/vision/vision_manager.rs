@@ -3,7 +3,7 @@ use super::vision_types::{
     estimate_vision_memory_bytes, VisionConfig, VisionDiagnosticEntry, VisionDiagnostics,
     VisionEngineMode, VisionFrameResult, VisionResourceBudget, VisionState, VisionStatus,
 };
-use crate::capture::capture_types::CaptureState;
+use crate::capture::capture_types::{CaptureState, ConsumerFrameIdentity};
 use crate::capture::frame_buffer::FrameSlot;
 use crate::capture::{CaptureManager, ResourcePressure};
 use std::collections::VecDeque;
@@ -554,23 +554,27 @@ impl VisionManager {
         Some(result)
     }
 
-    /// Verificação no momento da ENTREGA (Fase 08.6, item 8): um
-    /// consumidor que recebeu um `VisionFrameResult` — por exemplo, um
-    /// evento `vision://detections-updated` já em trânsito quando a
-    /// autorização foi revogada — deve DESCARTÁ-LO quando ele já não
-    /// corresponde à autorização vigente. A verificação é contra UM
-    /// snapshot fresco da origem: sessão de captura, geração
-    /// processada e sequência. Um resultado de sessão encerrada, de
-    /// geração processada antiga ou com sequência à frente do fluxo
-    /// vigente é antigo e deve ser descartado, mesmo que tenha sido
-    /// válido quando emitido.
+    /// Verificação no momento da ENTREGA (Fase 08.6, item 8; item 7.2
+    /// da auditoria): um consumidor que recebeu um `VisionFrameResult`
+    /// — por exemplo, um evento `vision://detections-updated` já em
+    /// trânsito quando a autorização foi revogada — deve DESCARTÁ-LO
+    /// quando ele já não corresponde à autorização vigente. A
+    /// verificação é contra UM snapshot fresco da origem: sessão de
+    /// captura, geração da sessão, geração processada e sequência. Um
+    /// resultado de sessão encerrada, de geração processada antiga ou
+    /// com sequência à frente do fluxo vigente é antigo e deve ser
+    /// descartado, mesmo que tenha sido válido quando emitido. A
+    /// identidade de autorização CARREGADA pelo resultado
+    /// (`capture_session_generation`) também é verificada: um
+    /// resultado cuja identidade não corresponde ao snapshot vigente
+    /// é descartado, mesmo que o estado interno ainda concorde com a
+    /// origem.
     ///
     /// Esta é a implementação de referência do descarte no momento da
     /// entrega para consumidores Rust. O consumidor do frontend
-    /// (`visionService.ts` → store) precisa aplicar a MESMA verificação
-    /// (`capture_generation`/`frame_sequence` contra o status vigente)
-    /// antes de aceitar um evento — essa aplicação no frontend está
-    /// fora do escopo deste módulo (ver relatório da Fase 08.6).
+    /// (`visionService.ts` → store) aplica a MESMA verificação
+    /// (`vision_get_capture_identity` contra a identidade carregada
+    /// pelo evento) antes de aceitar um evento — ver `useVisionStore`.
     pub fn is_result_current(&self, result: &VisionFrameResult) -> bool {
         let inner = match self.inner.lock() {
             Ok(g) => g,
@@ -631,6 +635,23 @@ impl VisionManager {
     /// pendentes e armazenados são invalidados na revogação; eventos
     /// antigos já em trânsito devem ser descartados pelo consumidor
     /// (`is_result_current`).
+    ///
+    /// Item 7.2 da auditoria da Fase 08.6 — a janela restante: o
+    /// bloqueio mantido durante `publish_result` pertence ao Vision
+    /// Manager, não ao Capture Manager. O snapshot fresco é lido e o
+    /// bloqueio da captura é liberado ANTES da emissão, então uma
+    /// revogação concorrente nesse intervalo ainda poderia vazar um
+    /// evento. Por isso a publicação é em DUAS fases sob o mesmo
+    /// bloqueio interno (ver `publish_result`): a identidade de
+    /// autorização validada é CARREGADA no resultado
+    /// (`capture_session_generation`) e, imediatamente antes da
+    /// emissão, é REVALIDADA contra um snapshot fresco
+    /// (`snapshot_still_authorizes`); se a captura foi revogada ou a
+    /// identidade mudou entre validação e emissão, o resultado é
+    /// descartado — não emitido e removido do cache. O que ainda
+    /// escapar nesse micro-intervalo é descartado pelo consumidor no
+    /// momento da entrega (`is_result_current` no Rust,
+    /// `vision_get_capture_identity` no frontend).
     ///
     /// Fase 08.5, item 5 — revalidação da ORIGEM no momento da
     /// publicação: não basta o portão central na obtenção do quadro.
@@ -734,6 +755,12 @@ impl VisionManager {
         let result = VisionFrameResult {
             vision_session_id: vision_session_id.clone(),
             capture_session_id: slot.metadata.session_id.clone(),
+            // Identidade de autorização carregada no resultado
+            // (item 7.2 da auditoria da Fase 08.6): a geração da
+            // sessão de captura vigente na validação — o consumidor
+            // revalida essa identidade contra a autorização vigente
+            // no momento da entrega.
+            capture_session_generation: session_generation,
             capture_generation: processed_generation,
             frame_sequence: slot.metadata.sequence,
             source_width: slot.metadata.width,
@@ -799,6 +826,20 @@ impl VisionManager {
         ))
     }
 
+    /// Identidade de autorização VIGENTE da captura, exposta ao
+    /// frontend (item 7.2 da auditoria da Fase 08.6, comando
+    /// `vision_get_capture_identity`): o mesmo snapshot leve de
+    /// `consumer_frame_identity()`, sem clonar quadros. O frontend
+    /// revalida a identidade CARREGADA por cada evento visual contra
+    /// esta identidade antes de aceitá-lo — eventos em trânsito cuja
+    /// captura deixou de ser válida são descartados na entrega.
+    /// `None` quando não há sessão ativa, nenhum quadro retido, ou a
+    /// autorização vigente não permite publicação; a ausência já
+    /// significa "não autorizado" para o chamador.
+    pub fn current_capture_identity(&self) -> Option<ConsumerFrameIdentity> {
+        self.capture_manager.consumer_frame_identity()
+    }
+
     /// Revalidação SOMENTE da identidade/autorização da origem
     /// (Fase 08.6, item 8): o snapshot fresco, sem o quadro. Usada na
     /// publicação e na consulta — a identidade do quadro analisado é
@@ -825,6 +866,49 @@ impl VisionManager {
         })
     }
 
+    /// Revalidação da identidade de autorização NO MOMENTO DA EMISSÃO
+    /// (item 7.2 da auditoria da Fase 08.6): comparação PURA entre a
+    /// identidade VALIDADA na publicação e um snapshot FRESCO da
+    /// origem — não toca na captura nem no relógio. A emissão só vale
+    /// quando a autorização vigente AINDA é a validada:
+    /// - a autorização vigente afirma `authorized`;
+    /// - mesma sessão de captura (`capture_session_id`);
+    /// - mesma geração da sessão (`session_generation`) — uma nova
+    ///   sessão, mesmo com outro ID, invalida a identidade validada;
+    /// - mesma geração PROCESSADA (`processed_generation`) — uma
+    ///   reconfiguração ou mudança só na resolução de saída entre a
+    ///   validação e a emissão invalida o resultado;
+    /// - a sequência vigente não regrediu abaixo da validada (o fluxo
+    ///   pode ter avançado — novos quadros retidos —, mas nunca
+    ///   voltado).
+    ///
+    /// Fecha a janela entre validação e emissão: o bloqueio mantido
+    /// em `publish_result` pertence ao Vision Manager, não ao Capture
+    /// Manager, então uma revogação concorrente entre o snapshot de
+    /// validação e a emissão é detectada AQUI — imediatamente antes
+    /// de emitir — e o resultado é descartado em vez de vazar.
+    fn snapshot_still_authorizes(
+        validated: &OriginAuthorizationSnapshot,
+        current: &OriginAuthorizationSnapshot,
+    ) -> bool {
+        if !validated.authorized || !current.authorized {
+            return false;
+        }
+        if validated.capture_session_id != current.capture_session_id {
+            return false;
+        }
+        if validated.session_generation != current.session_generation {
+            return false;
+        }
+        if validated.processed_generation != current.processed_generation {
+            return false;
+        }
+        if current.frame_sequence < validated.frame_sequence {
+            return false;
+        }
+        true
+    }
+
     /// Comparação PURA de um resultado contra um snapshot de autorização
     /// (Fase 08.6, item 8): não toca na captura. Um resultado só vale
     /// sob o snapshot quando TODOS estes itens valem:
@@ -835,6 +919,11 @@ impl VisionManager {
     ///   com outro ID ou outra geração invalida o resultado;
     /// - a origem registrada na obtenção é a mesma do resultado
     ///   (`inner.last_capture_session_id`);
+    /// - a identidade de autorização CARREGADA pelo resultado
+    ///   (`result.capture_session_generation`, item 7.2 da auditoria)
+    ///   é a geração da sessão viva — um resultado cuja identidade
+    ///   não corresponde ao snapshot vigente é descartado, mesmo que
+    ///   o estado interno ainda concorde com a origem;
     /// - a geração PROCESSADA vigente é a do resultado
     ///   (`result.capture_generation`) — uma reconfiguração do pool ou
     ///   uma mudança só na resolução de saída invalida resultados
@@ -857,6 +946,9 @@ impl VisionManager {
             return false;
         }
         if snapshot.session_generation != inner.last_capture_session_generation {
+            return false;
+        }
+        if result.capture_session_generation != snapshot.session_generation {
             return false;
         }
         if snapshot.processed_generation != result.capture_generation {
@@ -900,6 +992,28 @@ impl VisionManager {
     /// bloqueio é segura quanto à ordem de bloqueios: `emit_detections`
     /// só adquire o bloqueio de `app`, que nenhum caminho adquire
     /// antes do bloqueio interno.
+    ///
+    /// Item 7.2 da auditoria da Fase 08.6 — revalidação NO MOMENTO DA
+    /// EMISSÃO: o bloqueio acima pertence ao Vision Manager, não ao
+    /// Capture Manager. O snapshot fresco de validação é lido e o
+    /// bloqueio da captura é liberado ANTES da emissão, então uma
+    /// revogação concorrente nesse intervalo ainda encontraria um
+    /// resultado "validado mas ainda não emitido". Por isso a
+    /// publicação é em DUAS fases, sob o mesmo bloqueio interno:
+    /// 1. VALIDAÇÃO: um snapshot fresco autoriza o resultado; a
+    ///    identidade validada é CARREGADA no resultado
+    ///    (`capture_session_generation`, junto com sessão, geração
+    ///    processada e sequência) e o resultado é armazenado no cache.
+    /// 2. EMISSÃO: imediatamente antes de emitir, um SEGUNDO snapshot
+    ///    fresco é lido e a identidade validada é revalidada contra
+    ///    ele (`snapshot_still_authorizes`). Se a captura foi revogada
+    ///    ou a identidade mudou entre validação e emissão, o resultado
+    ///    é descartado — REMOVIDO do cache (não fica armazenado como
+    ///    vigente) e NÃO emitido. A janela restante é só o intervalo
+    ///    entre essa última leitura e a chamada de emissão, e o que
+    ///    escapar por ela é descartado pelo consumidor no momento da
+    ///    entrega (`is_result_current` no Rust,
+    ///    `vision_get_capture_identity` no frontend).
     fn publish_result(
         &self,
         expected_session_id: &str,
@@ -914,8 +1028,11 @@ impl VisionManager {
         {
             return None;
         }
-        // Snapshot fresco, ÚNICO ponto de revalidação: a publicação só
-        // vale sob a autorização vigente neste instante.
+        // Fase 1 — VALIDAÇÃO: snapshot fresco, ÚNICO ponto de
+        // revalidação. A publicação só vale sob a autorização vigente
+        // neste instante; a identidade validada é carregada no
+        // resultado para a revalidação da fase 2 e para os
+        // consumidores.
         let snapshot = self.capture_origin_identity();
         let authorized = snapshot
             .as_ref()
@@ -961,6 +1078,12 @@ impl VisionManager {
             }
             return None;
         }
+        // A identidade validada passa a ser a identidade do resultado:
+        // a geração da sessão de captura do snapshot de validação — o
+        // consumidor revalida essa identidade contra a autorização
+        // vigente no momento da entrega.
+        let validated = snapshot.expect("snapshot autorizado pela validacao acima");
+        result.capture_session_generation = validated.session_generation;
         let target_fps = inner.config_effective.target_fps;
         let now = Instant::now();
         let fps = match inner.last_analysis_at {
@@ -980,8 +1103,25 @@ impl VisionManager {
         result.inference_fps = (fps * 10.0).round() / 10.0;
         inner.latest_result = Some(result.clone());
         self.bump_revision();
-        // Emissão SOB O MESMO bloqueio e a MESMA autorização validados
-        // acima — sem janela entre validar e emitir.
+        // Fase 2 — EMISSÃO: revalidação da identidade validada contra
+        // um snapshot fresco, imediatamente antes de emitir. Se a
+        // captura foi revogada ou a identidade mudou entre validação
+        // e emissão, o resultado NÃO é emitido e é REMOVIDO do cache
+        // — não fica armazenado como vigente.
+        let still_authorized = self
+            .capture_origin_identity()
+            .map(|current| Self::snapshot_still_authorizes(&validated, &current))
+            .unwrap_or(false);
+        if !still_authorized {
+            Self::invalidate_stored_result(
+                &mut inner,
+                "Resultado visual descartado na emissao: autorizacao da captura revogada ou identidade alterada entre validacao e emissao.",
+            );
+            self.bump_revision();
+            return None;
+        }
+        // Emissão SOB O MESMO bloqueio e a MESMA autorização
+        // revalidada acima — sem janela entre validar e emitir.
         self.emit_detections(&result);
         Some(result)
     }
@@ -1153,12 +1293,14 @@ mod tests {
     fn frame_result_for(
         vision_session_id: &str,
         capture_session_id: &str,
+        capture_session_generation: u64,
         capture_generation: u64,
         frame_sequence: u64,
     ) -> VisionFrameResult {
         VisionFrameResult {
             vision_session_id: vision_session_id.to_string(),
             capture_session_id: capture_session_id.to_string(),
+            capture_session_generation,
             capture_generation,
             frame_sequence,
             source_width: 640,
@@ -1254,14 +1396,14 @@ mod tests {
             "geracao da sessao de captura registrada na obtencao do quadro"
         );
 
-        let stale = frame_result_for(&first_sid, &cap_sid, cfg_gen, seq);
+        let stale = frame_result_for(&first_sid, &cap_sid, cap_gen, cfg_gen, seq);
         assert!(
             vm.publish_result(&first_sid, stale).is_none(),
             "resultado de sessao revogada deve ser descartado"
         );
         assert_eq!(vm.get_status().frames_analyzed, 1);
 
-        let current = frame_result_for(&second_sid, &cap_sid, cfg_gen, seq);
+        let current = frame_result_for(&second_sid, &cap_sid, cap_gen, cfg_gen, seq);
         assert!(
             vm.publish_result(&second_sid, current).is_some(),
             "resultado da sessao vigente deve ser publicado"
@@ -1288,14 +1430,14 @@ mod tests {
         let vision_sid = started.session_id.clone().expect("sessao de visao");
         assert!(vm.tick(), "primeiro quadro deve ser analisado");
         assert_eq!(vm.get_status().frames_analyzed, 1);
-        let (cap_sid, _cap_gen, cfg_gen, seq) = live_origin(&cm);
+        let (cap_sid, cap_gen, cfg_gen, seq) = live_origin(&cm);
         // Revogação: a seleção muda e o poll encerra a sessão de captura.
         wm.select(&id_b).expect("select B");
         cm.tick();
         assert_eq!(cm.get_status().state, crate::capture::capture_types::CaptureState::Idle);
         assert_eq!(vm.get_status().state, VisionState::Running);
         // Publicação tardia do resultado da análise em curso: descartada.
-        let pending = frame_result_for(&vision_sid, &cap_sid, cfg_gen, seq);
+        let pending = frame_result_for(&vision_sid, &cap_sid, cap_gen, cfg_gen, seq);
         assert!(
             vm.publish_result(&vision_sid, pending).is_none(),
             "resultado de origem revogada deve ser descartado na publicacao"
@@ -1376,12 +1518,12 @@ mod tests {
         let vision_sid = started.session_id.clone().expect("sessao de visao");
         assert!(vm.tick(), "primeiro quadro deve ser analisado");
         assert!(vm.get_latest_detections().is_some(), "resultado armazenado antes da revogacao");
-        let (cap_sid, _cap_gen, cfg_gen, seq) = live_origin(&cm);
+        let (cap_sid, cap_gen, cfg_gen, seq) = live_origin(&cm);
         // Revogação entre a análise e a publicação tardia.
         wm.select(&id_b).expect("select B");
         cm.tick();
         assert_eq!(cm.get_status().state, crate::capture::capture_types::CaptureState::Idle);
-        let pending = frame_result_for(&vision_sid, &cap_sid, cfg_gen, seq);
+        let pending = frame_result_for(&vision_sid, &cap_sid, cap_gen, cfg_gen, seq);
         assert!(
             vm.publish_result(&vision_sid, pending).is_none(),
             "publicacao durante revogacao deve ser descartada"
@@ -1410,14 +1552,14 @@ mod tests {
         let vision_sid = started.session_id.clone().expect("sessao de visao");
         assert!(vm.tick(), "primeiro quadro deve ser analisado");
         assert!(vm.get_latest_detections().is_some(), "resultado armazenado");
-        let (cap_sid, _cap_gen, cfg_gen, seq) = live_origin(&cm);
+        let (cap_sid, cap_gen, cfg_gen, seq) = live_origin(&cm);
 
-        let stale_generation = frame_result_for(&vision_sid, &cap_sid, cfg_gen + 1, seq);
+        let stale_generation = frame_result_for(&vision_sid, &cap_sid, cap_gen, cfg_gen + 1, seq);
         assert!(
             vm.publish_result(&vision_sid, stale_generation).is_none(),
             "geracao processada divergente deve ser rejeitada"
         );
-        let ahead_sequence = frame_result_for(&vision_sid, &cap_sid, cfg_gen, seq + 10);
+        let ahead_sequence = frame_result_for(&vision_sid, &cap_sid, cap_gen, cfg_gen, seq + 10);
         assert!(
             vm.publish_result(&vision_sid, ahead_sequence).is_none(),
             "sequencia a frente do fluxo vigente deve ser rejeitada"
@@ -1446,13 +1588,13 @@ mod tests {
         assert!(vm.tick(), "primeiro quadro deve ser analisado");
         let in_transit = vm.get_latest_detections().expect("evento emitido");
         assert!(vm.is_result_current(&in_transit), "evento vigente deve ser aceito na entrega");
-        let (cap_sid, _cap_gen, cfg_gen, seq) = live_origin(&cm);
-        let stale_generation = frame_result_for(&vision_sid, &cap_sid, cfg_gen + 1, seq);
+        let (cap_sid, cap_gen, cfg_gen, seq) = live_origin(&cm);
+        let stale_generation = frame_result_for(&vision_sid, &cap_sid, cap_gen, cfg_gen + 1, seq);
         assert!(
             !vm.is_result_current(&stale_generation),
             "geracao processada divergente deve ser descartada na entrega"
         );
-        let ahead_sequence = frame_result_for(&vision_sid, &cap_sid, cfg_gen, seq + 10);
+        let ahead_sequence = frame_result_for(&vision_sid, &cap_sid, cap_gen, cfg_gen, seq + 10);
         assert!(
             !vm.is_result_current(&ahead_sequence),
             "sequencia a frente do fluxo deve ser descartada na entrega"
@@ -1466,6 +1608,98 @@ mod tests {
         assert!(
             !vm.is_result_current(&in_transit),
             "evento antigo em transito apos a revogacao deve ser descartado pelo consumidor"
+        );
+    }
+
+    #[test]
+    fn emission_revalidation_rejects_revoked_or_changed_identity() {
+        // Item 7.2 da auditoria da Fase 08.6 — revalidação NO MOMENTO
+        // DA EMISSÃO (`snapshot_still_authorizes`, comparação pura):
+        // a identidade validada na publicação só autoriza a emissão
+        // enquanto a autorização vigente AINDA é a mesma. A janela
+        // entre validação e emissão não pode ser reproduzida de forma
+        // determinística num teste single-thread (as duas leituras
+        // acontecem dentro de `publish_result`), então a lógica da
+        // segunda fase é testada aqui diretamente; o caminho completo
+        // é exercido pelos testes de publicação e de entrega.
+        let validated = OriginAuthorizationSnapshot {
+            capture_session_id: "cap-1".to_string(),
+            session_generation: 3,
+            processed_generation: 2,
+            frame_sequence: 7,
+            authorized: true,
+        };
+        // Identidade idêntica, ou com o fluxo avançado, autoriza.
+        assert!(VisionManager::snapshot_still_authorizes(&validated, &validated));
+        let advanced = OriginAuthorizationSnapshot { frame_sequence: 9, ..validated.clone() };
+        assert!(VisionManager::snapshot_still_authorizes(&validated, &advanced));
+        // Revogação: autorização vigente falsa não autoriza.
+        let revoked = OriginAuthorizationSnapshot { authorized: false, ..validated.clone() };
+        assert!(!VisionManager::snapshot_still_authorizes(&validated, &revoked));
+        // Outra sessão de captura não autoriza.
+        let other_session = OriginAuthorizationSnapshot {
+            capture_session_id: "cap-2".to_string(),
+            ..validated.clone()
+        };
+        assert!(!VisionManager::snapshot_still_authorizes(&validated, &other_session));
+        // Nova geração da mesma sessão não autoriza.
+        let new_generation = OriginAuthorizationSnapshot {
+            session_generation: 4,
+            ..validated.clone()
+        };
+        assert!(!VisionManager::snapshot_still_authorizes(&validated, &new_generation));
+        // Reconfiguração / mudança só na resolução de saída entre
+        // validação e emissão não autoriza.
+        let new_processed = OriginAuthorizationSnapshot {
+            processed_generation: 3,
+            ..validated.clone()
+        };
+        assert!(!VisionManager::snapshot_still_authorizes(&validated, &new_processed));
+        // Sequência vigente regredida não autoriza.
+        let regressed = OriginAuthorizationSnapshot { frame_sequence: 5, ..validated.clone() };
+        assert!(!VisionManager::snapshot_still_authorizes(&validated, &regressed));
+    }
+
+    #[test]
+    fn published_result_carries_verifiable_authorization_identity() {
+        // Item 7.2 da auditoria da Fase 08.6 — o resultado publicado
+        // CARREGA a identidade de autorização verificável (geração da
+        // sessão de captura validada, junto com sessão, geração
+        // processada e sequência). Um resultado cuja identidade
+        // carregada não corresponde à autorização vigente é descartado
+        // na publicação E na entrega, mesmo com todo o resto coerente.
+        let (_wm, cm, _id) = setup_capture_with_content(1);
+        let vm = VisionManager::new(cm.clone());
+        let started = vm.start(None).expect("start vision");
+        let vision_sid = started.session_id.clone().expect("sessao de visao");
+        assert!(vm.tick(), "primeiro quadro deve ser analisado");
+        let published = vm.get_latest_detections().expect("resultado publicado");
+        let (cap_sid, cap_gen, cfg_gen, seq) = live_origin(&cm);
+        assert_eq!(published.capture_session_id, cap_sid);
+        assert_eq!(
+            published.capture_session_generation, cap_gen,
+            "resultado publicado carrega a geracao da sessao de captura validada"
+        );
+        assert_eq!(published.capture_generation, cfg_gen);
+        assert_eq!(published.frame_sequence, seq);
+        assert!(vm.is_result_current(&published), "identidade carregada e vigente: aceito na entrega");
+
+        // Identidade carregada FORJADA (geração da sessão divergente):
+        // rejeitada na publicação e na entrega, sem tocar no cache.
+        let forged = frame_result_for(&vision_sid, &cap_sid, cap_gen + 1, cfg_gen, seq);
+        assert!(
+            vm.publish_result(&vision_sid, forged).is_none(),
+            "resultado com identidade de autorizacao divergente deve ser descartado na publicacao"
+        );
+        let forged = frame_result_for(&vision_sid, &cap_sid, cap_gen + 1, cfg_gen, seq);
+        assert!(
+            !vm.is_result_current(&forged),
+            "resultado com identidade de autorizacao divergente deve ser descartado na entrega"
+        );
+        assert_eq!(vm.get_status().frames_analyzed, 1, "nenhum resultado novo");
+        assert!(
+            vm.get_latest_detections().is_some(),
+            "origem vigente inalterada: o resultado armazenado permanece disponivel"
         );
     }
 

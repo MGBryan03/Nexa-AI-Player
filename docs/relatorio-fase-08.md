@@ -6,7 +6,7 @@
 
 **Histórico preservado abaixo:** Fase 08 (v0.8.0, seções 0–13) → Fase 08.1 (v0.8.1, seções 14.0–14.15) → hotfix v0.8.2 (seções 15.0–15.6) → homologação Windows da v0.8.2 executada pelo Miguel (seção 16) → Fase 08.3 (v0.8.3, seção 17) → Fase 08.4 (v0.8.4, seção 18) → homologação Windows da v0.8.4 e fechamento da Fase 08 executados pelo Miguel (commit `e8cdc3d`, registrados na seção 18.12) → Fase 08.5 (v0.8.5, seção 19) → homologação Windows da v0.8.5 executada pelo Miguel (commit `8975cc7`, seção "Homologação Física no Windows — v0.8.5") → Fase 08.6 (v0.8.6, seção 20). Nada do histórico foi reescrito — só foram acrescentados o resumo atual e o adendo da 08.6.
 
-**Estado da homologação:** a v0.8.2 foi homologada no Windows do Miguel (seção 16: `cargo test` 186 passed, `cargo check --locked` OK, build Tauri com instalador NSIS de 3,65 MiB e SHA-256 `2557FFAD52B09FA5FC13CCF81D65AF573593AB80954D1E949C2DA7B81E9FF0EE`, captura real WGC validada ao vivo). A v0.8.4 foi homologada no Windows do Miguel e a Fase 08 foi fechada por ele (commit `e8cdc3d`, seção 18.12: `cargo test` 251/251, `cargo check --locked` OK, build Tauri com instalador NSIS de 3,73 MiB — SHA-256 do instalador 0.8.4 não registrado no relatório — e benchmark real WGC/D3D11 em `docs/benchmark-fase-08-windows.json`: inicialização 211,92 ms; Minimal 10,0 FPS; Low 15,09 FPS com todas as metas batidas; Balanced 23,59 FPS; High 23,53 FPS; Extreme 16,44 FPS — teto efetivo ~23–24 FPS em build debug, limitado pelo downscale de software; zero sessões abandonadas, zero consumidores experimentais). A v0.8.5 **foi homologada** no Windows do Miguel (commit `8975cc7`, seção "Homologação Física no Windows — v0.8.5"): `cargo test` 275/275, vitest 258/258, pytest 87/87, `tsc --noEmit` 0 erros; build Tauri com instalador NSIS `Nexa AI Player_0.8.5_x64-setup.exe` de 3.918.615 bytes (3,74 MiB) — **gerado**; o SHA-256 registrado no adendo continha um caractere NUL no início e foi removido sem reconstrução por suposição — **hash a recalcular sobre o instalador real (pendente)**; benchmark rápido WGC/D3D11 em `docs/benchmark-fase-08-windows.json` (preservado intacto): inicialização 199,17 ms; Minimal 10,15 FPS recebidos (10,01 processados); Low 15,1 FPS recebidos (15,01 processados); Balanced 24,12 FPS recebidos (24,17 processados); High 24,11 FPS recebidos (24,10 processados); Extreme 16,88 FPS; estabilidade Balanced 24,29 FPS — teto efetivo ~24 FPS em build debug; zero sessões abandonadas, zero consumidores experimentais. A Fase 08.6 **não otimiza o motor para 60 FPS** e não estabelece 60 FPS como condição de aprovação: registra como **pendentes** o benchmark completo, o benchmark integrado e a comparação debug/release (ver seção 20.2). Ambiente de implementação desta fase: VM Linux sem `cargo` nem toolchain Windows.
+**Estado da homologação:** a v0.8.2 foi homologada no Windows do Miguel (seção 16: `cargo test` 186 passed, `cargo check --locked` OK, build Tauri com instalador NSIS de 3,65 MiB e SHA-256 `2557FFAD52B09FA5FC13CCF81D65AF573593AB80954D1E949C2DA7B81E9FF0EE`, captura real WGC validada ao vivo). A v0.8.4 foi homologada no Windows do Miguel e a Fase 08 foi fechada por ele (commit `e8cdc3d`, seção 18.12: `cargo test` 251/251, `cargo check --locked` OK, build Tauri com instalador NSIS de 3,73 MiB — SHA-256 do instalador 0.8.4 não registrado no relatório — e benchmark real WGC/D3D11 em `docs/benchmark-fase-08-windows.json`: inicialização 211,92 ms; Minimal 10,0 FPS; Low 15,09 FPS com todas as metas batidas; Balanced 23,59 FPS; High 23,53 FPS; Extreme 16,44 FPS — teto efetivo ~23–24 FPS em build debug, limitado pelo downscale de software; zero sessões abandonadas, zero consumidores experimentais). A v0.8.5 **foi homologada** no Windows do Miguel (commit `8975cc7`, seção "Homologação Física no Windows — v0.8.5"): `cargo test` 275/275, vitest 258/258, pytest 87/87, `tsc --noEmit` 0 erros; build Tauri com instalador NSIS `Nexa AI Player_0.8.5_x64-setup.exe` de 3.918.615 bytes (3,74 MiB) — **gerado**; o SHA-256 registrado no adendo continha um caractere NUL no início e foi removido sem reconstrução por suposição — **hash a recalcular sobre o instalador real (pendente)**; benchmark rápido WGC/D3D11 em `docs/benchmark-fase-08-windows.json` (preservado intacto): inicialização 199,17 ms; Minimal 10,15 FPS recebidos (10,01 processados); Low 15,1 FPS recebidos (15,01 processados); Balanced 24,12 FPS recebidos (24,17 processados); High 24,11 FPS recebidos (24,10 processados); Extreme 16,88 FPS; estabilidade Balanced 24,29 FPS — teto efetivo ~24 FPS em build debug; zero sessões abandonadas, zero consumidores experimentais. A Fase 08.6 **não otimiza o motor para 60 FPS** e não estabelece 60 FPS como condição de aprovação: o benchmark completo e a comparação debug/release foram **concluídos e registrados** na homologação da v0.8.6 (ver seção "Homologação Física Definitiva — v0.8.6"); permanece **pendente** o benchmark integrado (ver seção 20.2.2). Ambiente de implementação desta fase: VM Linux sem `cargo` nem toolchain Windows.
 
 **Versão:** 0.8.0
 **Data:** 2026-12-08
@@ -572,6 +572,8 @@ A Fase 08.3 corrige os pontos em que as garantias da 08.1/0.8.2 existiam no pape
 
 Medições quantitativas só podem ser feitas no Windows do Miguel (hardware i7-11800H / GTX 1650 / 8 GB RAM). **Nenhum número foi inventado — os cenários abaixo estão registrados como pendentes, sem resultados.**
 
+> **Atualização (homologação v0.8.6, auditoria itens 7.3–7.4):** estes cenários foram executados pelo Miguel em build release e os resultados estão registrados na seção "Homologação Física Definitiva — v0.8.6" — benchmark completo de 75 min (`docs/benchmark-fase-08-windows-full.json`: 105.961 quadros, inicialização 184,58 ms, Balanced 30,00 FPS, estabilidade de 30 min a 29,98 FPS, 0 sessões abandonadas) e comparação debug/release (teto de ~24 FPS confirmado como artefato do build debug). O histórico desta seção foi preservado; só o registro dos resultados mudou.
+
 | Cenário | Duração sugerida |
 |---|---|
 | Nexa aberto, captura inativa | 5 minutos |
@@ -783,7 +785,7 @@ Fluxo novo em `useCaptureStore.ts` (início da captura): estimar custo → negoc
 
 ## 18.11 Benchmark — cenários do item 14 (PENDENTES)
 
-Os mesmos cenários da seção 17.10, repetidos pelo item 15 do PDF da Fase 08.4 (nenhum número medido nesta etapa): Nexa aberto com captura inativa (5 min); perfil Minimal (5 min); Low (10 min); Balanced (10 min); High (5 min); Extreme (5 min, se sustentável); estabilidade em Balanced (30 min); captura encerrada (5 min). Janela de teste própria com conteúdo visual conhecido e movimento contínuo; comparar consumo antes, durante e depois da captura. Metas: inicialização abaixo de 2 s; Low 15 FPS; Balanced 30 FPS sustentáveis; Extreme 60 FPS experimentais; latência abaixo de 20 ms; CPU adicional em Low abaixo de 5 p.p.; RAM adicional em Low abaixo de 50 MB; memória gráfica dentro do orçamento; estabilidade 30 min; zero sessões abandonadas; **consumidores experimentais ativos: zero por padrão**.
+Os mesmos cenários da seção 17.10, repetidos pelo item 15 do PDF da Fase 08.4 (nenhum número medido nesta etapa): Nexa aberto com captura inativa (5 min); perfil Minimal (5 min); Low (10 min); Balanced (10 min); High (5 min); Extreme (5 min, se sustentável); estabilidade em Balanced (30 min); captura encerrada (5 min). Janela de teste própria com conteúdo visual conhecido e movimento contínuo; comparar consumo antes, durante e depois da captura. Metas: inicialização abaixo de 2 s; Low 15 FPS; Balanced 30 FPS sustentáveis; Extreme 60 FPS experimentais; latência abaixo de 20 ms; CPU adicional em Low abaixo de 5 p.p.; RAM adicional em Low abaixo de 50 MB; memória gráfica dentro do orçamento; estabilidade 30 min; zero sessões abandonadas; **consumidores experimentais ativos: zero por padrão**. **Atualização (homologação v0.8.6):** os cenários foram executados pelo Miguel em build release — ver seção "Homologação Física Definitiva — v0.8.6" (benchmark completo de 75 min e comparação debug/release).
 
 ## 18.12 Testes — resultados reais desta etapa
 
@@ -1032,7 +1034,7 @@ Resumo (working tree sobre a base `e8cdc3d`, sem push nesta etapa): núcleo Rust
 
 A Fase 08.6 é o patch de encerramento da Fase 08 (complexidade baixa a moderada, prioridade alta), sem novos módulos e sem novas funcionalidades: encerrar as pendências residuais de segurança e concluir a homologação de desempenho. A auditoria (nota **95**) encontrou diferenças entre as garantias descritas no relatório e o comportamento efetivamente implementado — as correções de código (itens 6–9 e os testes do item 12) fazem parte da integração desta fase e **não** fazem parte desta entrega de documentação; os itens de documentação (10, 11 e 13) estão registrados neste adendo e em `RELEASE_NOTES_v0.8.6.md`.
 
-**O que esta entrega documenta:** correção definitiva da documentação com remoção dos 3 caracteres NUL introduzidos pelo adendo de homologação da v0.8.5 (item 11, crítico); homologação de desempenho registrada como pendente — benchmark completo, benchmark integrado e comparação debug/release (item 10); configuração recomendada inicial (item 13). **Não otimizar o motor para 60 FPS nesta fase** — haverá fases específicas de otimização; 60 FPS **não** é condição obrigatória de aprovação desta fase.
+**O que esta entrega documenta:** correção definitiva da documentação com remoção dos 3 caracteres NUL introduzidos pelo adendo de homologação da v0.8.5 (item 11, crítico); benchmark completo e comparação debug/release **concluídos e registrados** na homologação da v0.8.6 (item 10, ver seção "Homologação Física Definitiva — v0.8.6"); benchmark integrado **permanece pendente** (item 10, seção 20.2.2); configuração recomendada atualizada (item 13, seção 8 do PDF da auditoria). **Não otimizar o motor para 60 FPS nesta fase** — haverá fases específicas de otimização; 60 FPS **não** é condição obrigatória de aprovação desta fase.
 
 **Base:** commit `8975cc7` (homologação Windows da v0.8.5 pelo Miguel — ver seção "Homologação Física no Windows — v0.8.5"). O trabalho do Miguel foi preservado integralmente; nenhuma reversão. `docs/benchmark-fase-08-windows.json` (artefato real do benchmark rápido da v0.8.5) foi **preservado intacto** — nenhum byte alterado nesta fase.
 
@@ -1068,6 +1070,8 @@ Os resumos iniciais dos dois documentos foram atualizados para distinguir as pen
 
 Nenhum cenário desta seção foi executado aqui (ambiente Linux, sem `cargo` nem toolchain Windows) e **nenhum número foi inventado**. Todos os cenários só podem rodar no Windows do Miguel (hardware i7-11800H / GTX 1650 / 8 GB RAM, 16 processadores lógicos). Não estabelecer 60 FPS como condição obrigatória de aprovação desta fase.
 
+**Atualização (homologação v0.8.6, auditoria itens 7.3–7.4):** o benchmark completo (20.2.1) e a comparação debug/release (20.2.3) foram executados pelo Miguel no Windows e os resultados estão registrados abaixo e na seção "Homologação Física Definitiva — v0.8.6". Permanece pendente só o benchmark integrado (20.2.2).
+
 ### 20.2.1 Benchmark completo (10.1)
 
 Executar no PowerShell, no Windows do Miguel:
@@ -1079,6 +1083,8 @@ Remove-Item Env:NEXA_BENCHMARK_MODE
 ```
 
 Duração estimada: ~75 min (rápido: 43 s). **Antes de executar o completo, preservar o JSON do benchmark rápido** (`docs/benchmark-fase-08-windows.json`, artefato real da v0.8.5, modo `quick`) — copiar para um arquivo separado (por exemplo, `docs/benchmark-fase-08-windows-quick-v0.8.5.json`) — o artefato atual **não deve ser alterado** pela execução do benchmark completo.
+
+**Resultado (homologação v0.8.6 — concluído):** executado pelo Miguel em build release; artefato bruto em `docs/benchmark-fase-08-windows-full.json`. Duração total 4.500,04 s (~75 min); **105.961 quadros processados**; inicialização **184,58 ms**; 0 sessões abandonadas. Por perfil (FPS processados, latência, CPU adicional, RAM adicional): Minimal 10,00 FPS (1,78 ms, +0,28 p.p., +24,86 MB); Low 15,01 FPS (2,29 ms, +0,46 p.p., +25,52 MB); Balanced 30,00 FPS (3,35 ms, +1,30 p.p., +29,16 MB); High 36,59 FPS (3,39 ms, +1,53 p.p., +28,65 MB); Extreme 36,93 FPS (5,13 ms, +2,13 p.p., +31,61 MB). Estabilidade contínua de 30 min em Balanced (1.800 s): 54.000 quadros, 29,98 FPS, 3,37 ms, +1,28 p.p. CPU, +29,20 MB RAM, 0 sessões abandonadas; diferença de working set entre Balanced 10 min e estabilidade 30 min: apenas 0,03 MB. Tabela completa na seção "Homologação Física Definitiva — v0.8.6".
 
 ### 20.2.2 Benchmark integrado (10.2)
 
@@ -1095,39 +1101,47 @@ Utilizar o aplicativo desktop completo, com o backend Python conectado, a prévi
 
 Registrar por cenário: CPU, RAM, FPS recebidos, FPS processados, prévia, latência e estado operacional dos recursos. O consumo deve incluir **todos os processos pertencentes ao Nexa, inclusive o backend Python e o WebView** — diferentemente do benchmark nativo (isolado), cujo JSON registra só o processo do teste Rust (ver `measurement_notes` do artefato).
 
+**Escopo da medição integrada (auditoria item 7.4 — pendente, só no Windows do Miguel):** Nexa AI Player Release — processo Rust/Tauri, backend Python, WebView2, IPC e telemetria, prévia visual e Resource Management; medir o **consumo agregado dos processos pertencentes ao Nexa**. Utilizar os perfis **Low e Balanced**, uma janela própria de teste e a **prévia ativa**. Registrar também o comportamento **após 30 minutos** e **depois do encerramento da captura**. **Não repetir os 75 minutos do benchmark nativo**, salvo se alguma alteração afetar diretamente o seu comportamento — neste caso, repetir apenas os cenários afetados.
+
 ### 20.2.3 Comparação debug e release (10.3)
 
-O relatório atribui parte do limite de FPS ao build debug — hipótese razoável, ainda a confirmar. Executar o benchmark rápido também com otimizações de release:
+O relatório atribuía parte do limite de FPS ao build debug — hipótese **confirmada** pela homologação da v0.8.6 (ver resultado abaixo). O benchmark rápido foi executado também com otimizações de release:
 
 ```powershell
 cargo test --release --manifest-path src-tauri/Cargo.toml benchmark_real_wgc_scenarios -- --ignored --nocapture
 ```
 
-| Perfil | Debug atual | Release |
-|---|---|---|
-| Minimal | 10,01 FPS | Medir |
-| Low | 15,01 FPS | Medir |
-| Balanced | 24,17 FPS | Medir |
-| High | 24,10 FPS | Medir |
-| Extreme | 16,88 FPS | Medir |
+| Perfil | Debug atual | Release | Evolução |
+|---|---|---|---|
+| Minimal | 10,01 FPS | 10,00 FPS | −0,1% |
+| Low | 15,01 FPS | 15,00 FPS | −0,1% |
+| Balanced | 24,17 FPS | 29,99 FPS | +24,1% |
+| High | 24,10 FPS | 37,03 FPS | +53,7% |
+| Extreme | 16,88 FPS | 36,11 FPS | +113,9% |
 
-Os valores da coluna debug são os FPS **processados** do benchmark rápido da v0.8.5 (ver JSON do artefato e seção "Homologação Física no Windows — v0.8.5"); os FPS **recebidos** correspondentes foram Minimal 10,15, Low 15,1, Balanced 24,12, High 24,11 e Extreme 16,88. A coluna release é "Medir" — nenhum valor foi preenchido por estimativa.
+Os valores da coluna debug são os FPS **processados** do benchmark rápido da v0.8.5 (ver JSON do artefato e seção "Homologação Física no Windows — v0.8.5"); os FPS **recebidos** correspondentes foram Minimal 10,15, Low 15,1, Balanced 24,12, High 24,11 e Extreme 16,88. **Resultado (homologação v0.8.6 — concluído):** benchmark rápido release (artefato `docs/benchmark-fase-08-windows-release-quick.json`): inicialização **182 ms**; latência 1,79–5,11 ms; CPU adicional +0,35–1,89 p.p.; RAM adicional +36,25–42,22 MB; 0 sessões abandonadas. **Conclusão: o teto de ~24 FPS era artefato do build debug — confirmado.**
 
 ## 20.3 Configuração recomendada (item 13)
 
-Política inicial recomendada pelo PDF da Fase 08.6 para o equipamento de homologação (Intel Core i7-11800H, NVIDIA GTX 1650, 8 GB de RAM, 16 processadores lógicos). O objetivo é preservar recursos para os futuros módulos de visão computacional e inteligência artificial, em vez de consumir toda a capacidade disponível somente com a captura.
+Política atualizada recomendada pela auditoria (seção 8 do PDF) para o equipamento de homologação (Intel Core i7-11800H, NVIDIA GTX 1650, 8 GB de RAM, 16 processadores lógicos). Manter Low como padrão inicial até as medições integradas, para reservar recursos para os futuros módulos de pré-processamento visual, visão computacional e treinamento — em vez de consumir toda a capacidade disponível somente com a captura.
+
+Verificação no código (esta etapa): Low 15 FPS até 416×416 com 3 buffers (`profile_limits` e configuração padrão em `capture_types.rs` / `capture_manager.rs`); modo degradado 10 FPS, 320×320, 2 buffers (`frame_scheduler.rs`: `DEGRADED_MAX_FPS = 10`, teto de 320×320 sob pressão DEGRADED/CRITICAL e `DEGRADED_MAX_BUFFERS = 2`); Balanced adaptativo 30 FPS até 640×640 já é o limite do perfil no código; ambiente operacional Release é o build da homologação. Nenhum ajuste de comportamento foi necessário — só a documentação foi atualizada.
 
 | Configuração | Recomendação |
 |---|---|
 | Perfil padrão | Low |
-| FPS de processamento | 15 |
-| Resolução processada | Até 416 × 416 |
+| Perfil adaptativo | Balanced |
+| FPS padrão | 15 |
+| FPS adaptativo | 30 |
+| Resolução padrão | Até 416 × 416 |
+| Resolução Balanced | Até 640 × 640 |
 | Prévia | Até 10 FPS |
-| Buffers | 3 |
+| Buffers padrão | 3 |
+| Modo degradado | 10 FPS |
 | Modo sem telemetria | 10 FPS, até 2 buffers |
-| Balanced | Adaptativo |
 | High | Opcional |
 | Extreme | Experimental |
+| Ambiente operacional | Release |
 
 ## 20.4 Testes — o que é simulado, nativo, isolado e integrado
 
@@ -1135,10 +1149,10 @@ Para não confundir os níveis de evidência, os resultados desta fase (e das an
 
 - **Testes simulados:** executados no ambiente Linux de implementação, com provedores simulados (mock), relógios controlados e barreiras de sincronização. Cobrem a lógica (vitest 258/258, pytest 87/87, `tsc --noEmit` 0 erros na etapa de implementação da 08.5) e os testes Rust **escritos** — os testes Rust não são considerados aprovados antes da execução no Windows.
 - **Testes nativos:** `cargo test` executado no Windows do Miguel, com o código Rust real compilado (275/275 na homologação da v0.8.5, incluindo os 24 testes novos da 08.5). São eles que validam o comportamento do motor nativo.
-- **Benchmark isolado (nativo):** `benchmark_real_wgc_scenarios` (modo rápido, 43 s) executado via `cargo test`, com WGC/D3D11 reais contra janela externa animada, mas medindo só o processo do teste Rust, com concessão sintética de 1 GiB e sem o aplicativo desktop, o backend Python, a prévia WebView nem o gerenciamento real de recursos. Artefato: `docs/benchmark-fase-08-windows.json` (modo `quick`, v0.8.5). O benchmark completo (~75 min) é a versão longa do mesmo procedimento — ainda pendente.
+- **Benchmark isolado (nativo):** `benchmark_real_wgc_scenarios` (modo rápido, 43 s) executado via `cargo test`, com WGC/D3D11 reais contra janela externa animada, mas medindo só o processo do teste Rust, com concessão sintética de 1 GiB e sem o aplicativo desktop, o backend Python, a prévia WebView nem o gerenciamento real de recursos. Artefato: `docs/benchmark-fase-08-windows.json` (modo `quick`, v0.8.5). O benchmark completo (~75 min) é a versão longa do mesmo procedimento — **concluído e registrado** na homologação da v0.8.6 (artefato `docs/benchmark-fase-08-windows-full.json`).
 - **Homologação integrada:** o aplicativo desktop completo em uso real (backend Python conectado, prévia ativa, janela de teste própria), com consumo medido em todos os processos do Nexa. É o benchmark integrado da seção 20.2.2 — ainda pendente; o benchmark isolado não o substitui.
 
-**Testes adicionais obrigatórios (item 12 do PDF) — registro; execução pendente no Windows do Miguel:** concessão de tentativa desconhecida → rejeitada; concessão após cancelamento → descartada; reutilização de Admission ID → rejeitada; cancelamento durante início → sessão não confirmada indevidamente; concessão de backend desconectado → descartada; resposta antiga após reconexão → descartada; revogação durante publicação visual → resultado invalidado; consulta após revogação → cache indisponível; VRAM concedida abaixo das superfícies existentes → liberação controlada; benchmark release → resultados registrados; estabilidade de 30 minutos → comprovada; benchmark integrado → resultados registrados. A execução e os resultados desses testes pertencem à homologação da v0.8.6 (integração + Windows do Miguel); nenhum resultado foi antecipado aqui.
+**Testes adicionais obrigatórios (item 12 do PDF) — registro; execução pendente no Windows do Miguel:** concessão de tentativa desconhecida → rejeitada; concessão após cancelamento → descartada; reutilização de Admission ID → rejeitada; cancelamento durante início → sessão não confirmada indevidamente; concessão de backend desconectado → descartada; resposta antiga após reconexão → descartada; revogação durante publicação visual → resultado invalidado; consulta após revogação → cache indisponível; VRAM concedida abaixo das superfícies existentes → liberação controlada; benchmark release → resultados registrados; estabilidade de 30 minutos → comprovada; benchmark integrado → resultados registrados. Atualização (homologação v0.8.6): **benchmark release → resultados registrados; estabilidade de 30 minutos → comprovada** (ver seção "Homologação Física Definitiva — v0.8.6"). A execução e os resultados dos demais itens — e do **benchmark integrado** — pertencem à homologação da v0.8.6 (integração + Windows do Miguel); nenhum resultado foi antecipado aqui.
 
 ## 20.5 Versão padronizada (0.8.6)
 
@@ -1152,7 +1166,7 @@ Resumo (working tree sobre a base `8975cc7`, sem push nesta etapa — só docume
 
 - **SHA-256 do instalador 0.8.5 a recalcular** sobre o instalador real, no Windows do Miguel (`Get-FileHash "Nexa AI Player_0.8.5_x64-setup.exe" -Algorithm SHA256`) — o hash registrado continha um NUL no início e foi removido sem reconstrução por suposição.
 - **Instalador 0.8.6 e seu SHA-256** — pendentes do build Tauri Windows/NSIS na integração; recálculo com `Get-FileHash "Nexa AI Player_0.8.6_x64-setup.exe" -Algorithm SHA256`.
-- **Benchmark completo** (~75 min, `$env:NEXA_BENCHMARK_MODE = "full"`), **benchmark integrado** (aplicativo desktop completo + backend Python + prévia ativa) e **comparação debug/release** — pendentes no Windows do Miguel; nenhum número inventado. Preservar o JSON do benchmark rápido antes de executar o completo.
+- **Benchmark integrado** (aplicativo desktop completo + backend Python + prévia ativa, perfis Low e Balanced — ver seção 20.2.2) — pendente no Windows do Miguel; nenhum número inventado. Benchmark completo e comparação debug/release **concluídos e registrados** na homologação da v0.8.6.
 - **Causa da telemetria defasada no Windows do Miguel ainda não determinada a partir daqui** — o diagnóstico por etapas (item 7 da 08.3) continua instrumentado; a recuperação automática a cada 15 s existe, mas não se considera o problema resolvido só por ela — a investigação precisa dos dados do runtime dele.
 - **Interpretação do item 8 a confirmar pelo Miguel:** a flag de informe de telemetria indisponível só muda após sucesso confirmado do IPC (ver seção 18.5); se a intenção era marcar a política conservadora como confirmada mesmo com falha no IPC, ajustar na próxima fase.
 - Se o backend reiniciar com o WebSocket fora do ar, o `resourcesStatus` antigo permanece visível até a próxima carga ou pacote — o hook reporta indisponível (degradado, não bloqueado) até lá.
@@ -1163,10 +1177,19 @@ Resumo (working tree sobre a base `8975cc7`, sem push nesta etapa — só docume
 ## Homologação Física Definitiva — v0.8.6 (Windows 10.0.26300 x64)
 
 - **Equipamento / Toolchain:** Intel Core i7-11800H (16 processadores lógicos) · NVIDIA GTX 1650 · Windows 10.0.26300 x64 · WebView2 158.0.4370.61 · MSVC 2026 · rustc 1.100.1 · Tauri 2.13.0 · Bun 1.4.5
-- **Suítes automatizadas:** Rust (292 passed; 0 failed), Frontend Vitest (28 files, 272 passed; 0 failed), Python Pytest (87 passed; 0 failed), 	sc --noEmit ( erros).
+- **Suítes automatizadas:** Rust (292 passed; 0 failed), Frontend Vitest (28 files, 272 passed; 0 failed), Python Pytest (87 passed; 0 failed), tsc --noEmit (0 erros).
 - **Instalador NSIS gerado:** Nexa AI Player_0.8.6_x64-setup.exe
-  - **Tamanho:** $size bytes ($sizeMiB MiB)
-  - **SHA-256:** $hash
+  - **Tamanho:** $size bytes ($sizeMiB MiB) — **pendente** (placeholder literal, não substituído; nenhum valor inventado)
+  - **SHA-256:** $hash — **pendente** (placeholder literal, não substituído; nenhum valor inventado)
+
+  Comandos para obter os valores no Windows, no diretório do instalador:
+
+  ```powershell
+  Get-Item "Nexa AI Player_0.8.6_x64-setup.exe" | Select-Object Name, Length
+  Get-FileHash "Nexa AI Player_0.8.6_x64-setup.exe" -Algorithm SHA256
+  ```
+
+  O SHA-256 do instalador **0.8.5** segue pendente de recálculo sobre o instalador real (o valor anterior continha um caractere NUL no início e foi removido sem reconstrução — ver seção 20.1).
 
 ### Comparação Debug vs. Release (Benchmark Nativo WGC — Modo Rápido)
 
@@ -1180,6 +1203,8 @@ Resumo (working tree sobre a base `8975cc7`, sem push nesta etapa — só docume
 | Balanced | 640×640 | 30 | 24,17 FPS | **29,99 FPS** | **3,32 ms** | **+1,38 p.p.** | **+40,57 MB** |
 | High | 640×640 | 45 | 24,10 FPS | **37,03 FPS** | **3,42 ms** | **+1,58 p.p.** | **+38,77 MB** |
 | Extreme | 960×960 | 60 (exp.) | 16,88 FPS | **36,11 FPS** | **5,11 ms** | **+1,89 p.p.** | **+42,22 MB** |
+
+**Conclusão (auditoria item 7.3):** o teto de ~24 FPS era artefato do build debug — **confirmado**. Evolução debug→release: Minimal 10,01→10,00 FPS (−0,1%); Low 15,01→15,00 FPS (−0,1%); Balanced 24,17→29,99 FPS (+24,1%); High 24,10→37,03 FPS (+53,7%); Extreme 16,88→36,11 FPS (+113,9%).
 
 ### Benchmark Nativo WGC Completo — 75 Minutos (Release, Estabilidade Contínua de 30 Minutos)
 
@@ -1199,3 +1224,9 @@ Resumo (working tree sobre a base `8975cc7`, sem push nesta etapa — só docume
 | Perfil Extreme | 5 min (300 s) | 960×960 | 60 (exp.) | **36,93 FPS** | **5,13 ms** | **+2,13 p.p.** | **+31,61 MB** (41,07 MB) | 0 |
 | Estabilidade em Balanced | 30 min (1.800 s) | 640×640 | 30 | **29,98 FPS** | **3,37 ms** | **+1,28 p.p.** | **+29,20 MB** (38,66 MB) | 0 |
 | Captura encerrada | 5 min (300 s) | — | — | — | — | — (0,01%) | +12,46 MB (21,93 MB) | 0 |
+
+### Observações da auditoria sobre o benchmark completo (item 7.3)
+
+- **Contador `dropped_frames` (54.000 no cenário de estabilidade):** interpretar conforme as substituições e descartes do buffer — **não** automaticamente como 54.000 quadros perdidos durante a aquisição.
+- **Working set após o encerramento:** +12,46 MB acima do inicial (21,93 MB vs 9,46 MB) — **não caracteriza necessariamente vazamento**; registrado como **item de monitoramento, não como defeito** — acompanhar em ciclos repetidos de inicialização e encerramento.
+- **Estabilidade de memória:** diferença de working set entre Balanced 10 min (38,63 MB) e estabilidade 30 min (38,66 MB): apenas **0,03 MB**.

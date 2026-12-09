@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { z } from "zod";
 import { isTauriRuntime } from "@/shared/backendBridge";
 import {
+  CaptureAuthorizationIdentitySchema,
   VisionConfigBundleSchema,
   VisionDiagnosticsSchema,
   VisionFrameResultSchema,
@@ -10,6 +11,7 @@ import {
 } from "@/shared/visionContracts";
 import type { ResourcePressure } from "@/types/capture";
 import type {
+  CaptureAuthorizationIdentity,
   VisionConfig,
   VisionConfigBundle,
   VisionDiagnostics,
@@ -96,6 +98,24 @@ export const visionService = {
       "vision_get_latest_detections",
       {},
       VisionFrameResultSchema.nullable(),
+    );
+  },
+
+  /**
+   * Identidade de autorização VIGENTE da captura (item 7.2 da
+   * auditoria da Fase 08.6): o snapshot leve
+   * `consumer_frame_identity()` do backend, sem pixels. A store
+   * revalida a identidade carregada por cada evento visual contra
+   * esta identidade antes de aceitá-lo. `null` quando não há sessão
+   * ativa, nenhum quadro retido, ou a autorização vigente foi
+   * revogada — a ausência já significa "não autorizado". Só leitura:
+   * nunca ativa o Vision Manager.
+   */
+  getCaptureIdentity(): Promise<CaptureAuthorizationIdentity | null> {
+    return invokeVisionCommand(
+      "vision_get_capture_identity",
+      {},
+      CaptureAuthorizationIdentitySchema.nullable(),
     );
   },
 

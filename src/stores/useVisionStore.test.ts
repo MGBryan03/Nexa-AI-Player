@@ -1,6 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useVisionStore } from "@/stores/useVisionStore";
-import type { VisionDiagnostics, VisionFrameResult, VisionStatus } from "@/types/vision";
+import type {
+  CaptureAuthorizationIdentity,
+  VisionDiagnostics,
+  VisionFrameResult,
+  VisionStatus,
+} from "@/types/vision";
 
 const mocks = vi.hoisted(() => ({
   getStatus: vi.fn(),
@@ -11,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   getConfig: vi.fn(),
   updateConfig: vi.fn(),
   getLatestDetections: vi.fn(),
+  getCaptureIdentity: vi.fn(),
   getDiagnostics: vi.fn(),
   reportBackendUnavailable: vi.fn(),
   applyResourceState: vi.fn(),
@@ -29,6 +35,7 @@ vi.mock("@/services/visionService", () => ({
     getConfig: mocks.getConfig,
     updateConfig: mocks.updateConfig,
     getLatestDetections: mocks.getLatestDetections,
+    getCaptureIdentity: mocks.getCaptureIdentity,
     getDiagnostics: mocks.getDiagnostics,
     reportBackendUnavailable: mocks.reportBackendUnavailable,
     applyResourceState: mocks.applyResourceState,
@@ -77,10 +84,14 @@ function makeStatus(
   };
 }
 
-function makeFrame(sessionId: string): VisionFrameResult {
+function makeFrame(
+  sessionId: string,
+  overrides: Partial<VisionFrameResult> = {},
+): VisionFrameResult {
   return {
     vision_session_id: sessionId,
     capture_session_id: "cap-1",
+    capture_session_generation: 1,
     capture_generation: 1,
     frame_sequence: 7,
     source_width: 640,
@@ -92,6 +103,22 @@ function makeFrame(sessionId: string): VisionFrameResult {
     scene: { mean_luminance: 0.4, contrast_score: 0.3, motion_ratio: 0.1, edge_density: 0.2 },
     detections: [],
     analyzed_at: "2026-12-08T00:00:00Z",
+    ...overrides,
+  };
+}
+
+// Identidade de autorização vigente da captura correspondente ao quadro
+// de `makeFrame` (sessão cap-1, geração 1, processada 1, sequência 7).
+function makeIdentity(
+  overrides: Partial<CaptureAuthorizationIdentity> = {},
+): CaptureAuthorizationIdentity {
+  return {
+    capture_session_id: "cap-1",
+    session_generation: 1,
+    processed_generation: 1,
+    frame_sequence: 7,
+    authorized: true,
+    ...overrides,
   };
 }
 
@@ -120,6 +147,7 @@ beforeEach(() => {
     mocks.getConfig,
     mocks.updateConfig,
     mocks.getLatestDetections,
+    mocks.getCaptureIdentity,
     mocks.getDiagnostics,
     mocks.reportBackendUnavailable,
     mocks.applyResourceState,
@@ -131,6 +159,7 @@ beforeEach(() => {
   mocks.detectionsHandler = null;
   mocks.getStatus.mockResolvedValue(makeStatus("vis-1"));
   mocks.getLatestDetections.mockResolvedValue(null);
+  mocks.getCaptureIdentity.mockResolvedValue(makeIdentity());
   mocks.getDiagnostics.mockResolvedValue(makeDiagnostics());
   mocks.start.mockResolvedValue(makeStatus("vis-1"));
   mocks.stop.mockResolvedValue(makeStatus(null, "IDLE"));
@@ -236,5 +265,105 @@ describe("useVisionStore (Fase 08.4, itens 9 e 10)", () => {
     mocks.getLatestDetections.mockResolvedValue(makeFrame("vis-2"));
     await useVisionStore.getState().refresh();
     expect(useVisionStore.getState().latestFrame?.vision_session_id).toBe("vis-2");
+  });
+});
+
+describe("useVisionStore — item 7.2 da auditoria da Fase 08.6 (autorizacao dos eventos visuais)", () => {
+  it("evento com autorizacao vigente correspondente e aceito e carrega identidade verificavel", async () => {
+    useVisionStore.setState({ status: makeStatus("vis-1"), latestFrame: null });
+    const unbind = useVisionStore.getState().bindEvents();
+    await flush();
+    const frame = makeFrame("vis-1");
+    mocks.detectionsHandler!(frame);
+    await flush();
+    const accepted = useVisionStore.getState().latestFrame;
+    expect(accepted?.vision_session_id).toBe("vis-1");
+    // O resultado publicado carrega a identidade de autorização
+    // verificável: geração da sessão de captura validada.
+    expect(accepted?.capture_session_id).toBe("cap-1");
+    expect(accepted?.capture_session_generation).toBe(1);
+    expect(accepted?.capture_generation).toBe(1);
+    expect(mocks.getCaptureIdentity).toHaveBeenCalled();
+    unbind();
+  });
+
+  it("evento em transito com autorizacao expirada e descartado e invalida o quadro armazenado", async () => {
+    useVisionStore.setState({ status: makeStatus("vis-1"), latestFrame: makeFrame("vis-1") });
+    const unbind = useVisionStore.getState().bindEvents();
+    await flush();
+    // Captura revogada entre a validação e a entrega: sem identidade
+    // vigente, o evento em trânsito não pode ser aceito.
+    mocks.getCaptureIdentity.mockResolvedValue(null);
+    const inTransit = makeFrame("vis-1", {
+      frame_sequence: 8,
+      analyzed_at: "2026-12-08T00:00:01Z",
+    });
+    mocks.detectionsHandler!(inTransit);
+    await flush();
+    expect(useVisionStore.getState().latestFrame).toBeNull();
+    unbind();
+  });
+
+  it("evento com identidade de autorizacao divergente e descartado", async () => {
+    useVisionStore.setState({ status: makeStatus("vis-1"), latestFrame: null });
+    const unbind = useVisionStore.getState().bindEvents();
+    await flush();
+    // Nova geração da sessão de captura: a identidade carregada pelo
+    // evento não corresponde mais à autorização vigente.
+    mocks.getCaptureIdentity.mockResolvedValue(makeIdentity({ session_generation: 2 }));
+    mocks.detectionsHandler!(makeFrame("vis-1"));
+    await flush();
+    expect(useVisionStore.getState().latestFrame).toBeNull();
+    // Geração processada divergente (reconfiguração entre validação e
+    // entrega) também descarta o evento.
+    mocks.getCaptureIdentity.mockResolvedValue(makeIdentity({ processed_generation: 2 }));
+    mocks.detectionsHandler!(makeFrame("vis-1"));
+    await flush();
+    expect(useVisionStore.getState().latestFrame).toBeNull();
+    // Autorização vigente negada (`authorized: false`) descarta.
+    mocks.getCaptureIdentity.mockResolvedValue(makeIdentity({ authorized: false }));
+    mocks.detectionsHandler!(makeFrame("vis-1"));
+    await flush();
+    expect(useVisionStore.getState().latestFrame).toBeNull();
+    unbind();
+  });
+
+  it("falha na verificacao da autorizacao nao aceita o evento nem limpa o quadro armazenado", async () => {
+    const stored = makeFrame("vis-1");
+    useVisionStore.setState({ status: makeStatus("vis-1"), latestFrame: stored });
+    const unbind = useVisionStore.getState().bindEvents();
+    await flush();
+    // IPC indisponível: a autorização não pôde ser verificada — falha
+    // fechada para o evento, sem tocar no quadro armazenado (a falha
+    // é da verificação, não da origem).
+    mocks.getCaptureIdentity.mockRejectedValue(new Error("IPC indisponivel"));
+    mocks.detectionsHandler!(
+      makeFrame("vis-1", { frame_sequence: 8, analyzed_at: "2026-12-08T00:00:01Z" }),
+    );
+    await flush();
+    expect(useVisionStore.getState().latestFrame).toBe(stored);
+    unbind();
+  });
+
+  it("evento superado enquanto a verificacao estava pendente nao e republicado", async () => {
+    useVisionStore.setState({ status: makeStatus("vis-1"), latestFrame: makeFrame("vis-1") });
+    const unbind = useVisionStore.getState().bindEvents();
+    await flush();
+    // A verificação do evento mais antigo ainda está pendente quando
+    // um quadro mais novo já foi aceito: a aceitação tardia não pode
+    // republicar o evento superado.
+    mocks.getCaptureIdentity.mockResolvedValue(makeIdentity({ frame_sequence: 10 }));
+    mocks.detectionsHandler!(
+      makeFrame("vis-1", { frame_sequence: 8, analyzed_at: "2026-12-08T00:00:01Z" }),
+    );
+    useVisionStore.setState({
+      latestFrame: makeFrame("vis-1", {
+        frame_sequence: 9,
+        analyzed_at: "2026-12-08T00:00:02Z",
+      }),
+    });
+    await flush();
+    expect(useVisionStore.getState().latestFrame?.frame_sequence).toBe(9);
+    unbind();
   });
 });

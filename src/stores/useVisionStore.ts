@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { visionService } from "@/services/visionService";
 import type { ResourcePressure } from "@/types/capture";
 import type {
+  CaptureAuthorizationIdentity,
   VisionConfig,
   VisionDiagnostics,
   VisionFrameResult,
@@ -36,6 +37,48 @@ function toMessage(err: unknown): string {
     return err.message;
   }
   return String(err);
+}
+
+// Fase 08.6, item 8: comparação síncrona contra o último quadro aceito.
+// Mesma sessão de captura: geração processada e sequência são
+// monótonas — nada igual ou mais antigo que o último quadro aceito é
+// republicado. Outra sessão de captura: só vale se foi analisado
+// depois do último aceito (um evento atrasado da sessão anterior tem
+// `analyzed_at` mais antigo). Não usamos `status.capture_session_id`
+// aqui: ele só é atualizado quando um quadro é aceito, então um status
+// defasado travaria o primeiro evento de uma sessão nova.
+function isStaleAgainst(prev: VisionFrameResult, next: VisionFrameResult): boolean {
+  if (prev.capture_session_id === next.capture_session_id) {
+    if (next.capture_generation < prev.capture_generation) return true;
+    if (
+      next.capture_generation === prev.capture_generation &&
+      next.frame_sequence <= prev.frame_sequence
+    )
+      return true;
+    return false;
+  }
+  return Date.parse(next.analyzed_at) <= Date.parse(prev.analyzed_at);
+}
+
+// Item 7.2 da auditoria da Fase 08.6: a identidade de autorização
+// CARREGADA pelo evento só vale contra a autorização VIGENTE da
+// captura quando TODOS estes itens valem — mesma sessão de captura,
+// mesma geração da sessão, mesma geração processada e sequência não à
+// frente do fluxo vigente — e a autorização vigente afirma
+// `authorized`. Espelha `snapshot_still_authorizes` /
+// `snapshot_matches_result` do backend. Um evento cuja captura foi
+// revogada, ou cuja geração mudou entre validação e entrega, é
+// descartado no momento da entrega.
+function isAuthorizedFor(
+  identity: CaptureAuthorizationIdentity,
+  frame: VisionFrameResult,
+): boolean {
+  if (!identity.authorized) return false;
+  if (identity.capture_session_id !== frame.capture_session_id) return false;
+  if (identity.session_generation !== frame.capture_session_generation) return false;
+  if (identity.processed_generation !== frame.capture_generation) return false;
+  if (identity.frame_sequence < frame.frame_sequence) return false;
+  return true;
 }
 
 export const useVisionStore = create<VisionStoreState>((set, get) => ({
@@ -167,43 +210,73 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
         // sessão conhecida, nada é aceito.
         const currentSession = get().status?.session_id;
         if (currentSession == null || currentSession !== latestFrame.vision_session_id) return;
-        // Fase 08.6, item 8: descartar eventos antigos já em trânsito.
-        // Mesma sessão de captura: geração processada e sequência são
-        // monótonas — nada igual ou mais antigo que o último quadro
-        // aceito é republicado. Outra sessão de captura: só vale se foi
-        // analisado depois do último aceito (um evento atrasado da
-        // sessão anterior tem `analyzed_at` mais antigo). Não usamos
-        // `status.capture_session_id` aqui: ele só é atualizado quando
-        // um quadro é aceito, então um status defasado travaria o
-        // primeiro evento de uma sessão nova.
-        const prev = get().latestFrame;
-        if (prev != null) {
-          if (prev.capture_session_id === latestFrame.capture_session_id) {
-            if (latestFrame.capture_generation < prev.capture_generation) return;
-            if (
-              latestFrame.capture_generation === prev.capture_generation &&
-              latestFrame.frame_sequence <= prev.frame_sequence
-            )
-              return;
-          } else if (Date.parse(latestFrame.analyzed_at) <= Date.parse(prev.analyzed_at)) {
-            return;
-          }
-        }
-        set({ latestFrame });
+        // Fase 08.6, item 8: descartar eventos antigos já em trânsito
+        // (pré-filtro síncrono contra o último quadro aceito).
+        const prevAtReceipt = get().latestFrame;
+        if (prevAtReceipt != null && isStaleAgainst(prevAtReceipt, latestFrame)) return;
+        // Item 7.2 da auditoria da Fase 08.6: além da sessão de visão
+        // e do último resultado, consultar DIRETAMENTE a autorização
+        // vigente da captura (`vision_get_capture_identity`) e
+        // revalidar a identidade de autorização CARREGADA pelo evento
+        // antes de aceitá-lo. Um evento em trânsito cuja captura foi
+        // revogada — ou cuja geração mudou — entre a validação e a
+        // entrega é descartado, e o quadro armazenado dessa origem é
+        // invalidado junto. A verificação é assíncrona (IPC): enquanto
+        // ela está pendente, outro evento pode chegar — por isso a
+        // aceitação repete as verificações síncronas contra o estado
+        // ATUAL antes de aplicar, e nunca republica um evento superado
+        // por outro já aceito.
         void visionService
-          .getStatus()
-          .then((status) => {
-            if (active) {
-              set((prev) => ({
-                status,
-                latestFrame:
-                  prev.latestFrame && status.session_id !== prev.latestFrame.vision_session_id
-                    ? null
-                    : prev.latestFrame,
-              }));
+          .getCaptureIdentity()
+          .then((identity) => {
+            if (!active) return;
+            // Falha fechada: sem identidade vigente, ou com identidade
+            // divergente da carregada pelo evento, o evento não pode
+            // ser aceito. Se o quadro armazenado é da mesma origem do
+            // evento descartado, ele também deixa de ser vigente e é
+            // invalidado; um quadro de outra origem não é tocado.
+            if (identity == null || !isAuthorizedFor(identity, latestFrame)) {
+              set((prevState) => {
+                const stored = prevState.latestFrame;
+                if (
+                  stored != null &&
+                  stored.capture_session_id === latestFrame.capture_session_id &&
+                  stored.capture_session_generation === latestFrame.capture_session_generation
+                ) {
+                  return { latestFrame: null };
+                }
+                return {};
+              });
+              return;
             }
+            // A verificação demorou: repetir as verificações síncronas
+            // contra o estado atual antes de aplicar.
+            const sessionNow = get().status?.session_id;
+            if (sessionNow == null || sessionNow !== latestFrame.vision_session_id) return;
+            const prevNow = get().latestFrame;
+            if (prevNow != null && isStaleAgainst(prevNow, latestFrame)) return;
+            set({ latestFrame });
+            void visionService
+              .getStatus()
+              .then((status) => {
+                if (active) {
+                  set((prev) => ({
+                    status,
+                    latestFrame:
+                      prev.latestFrame && status.session_id !== prev.latestFrame.vision_session_id
+                        ? null
+                        : prev.latestFrame,
+                  }));
+                }
+              })
+              .catch(() => {});
           })
-          .catch(() => {});
+          .catch(() => {
+            // IPC indisponível: a autorização não pôde ser verificada
+            // — falha fechada para o evento (não aceito), sem tocar no
+            // quadro armazenado: a falha é da verificação, não da
+            // origem.
+          });
       })
       .then((fn) => {
         if (active) unlistenDet = fn;

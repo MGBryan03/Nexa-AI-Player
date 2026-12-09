@@ -3,10 +3,7 @@ import { ResourcePressureSchema } from "@/shared/captureContracts";
 
 export const VisionStateSchema = z.enum(["IDLE", "RUNNING", "PAUSED", "SUSPENDED", "ERROR"]);
 
-export const VisionEngineModeSchema = z.enum([
-  "NATIVE_SPATIAL_ANALYZER",
-  "LOCAL_MODEL_PIPELINE",
-]);
+export const VisionEngineModeSchema = z.enum(["NATIVE_SPATIAL_ANALYZER", "LOCAL_MODEL_PIPELINE"]);
 
 export const NormalizedRoiSchema = z.object({
   x: z.number(),
@@ -54,6 +51,7 @@ export const SceneMetricsSchema = z.object({
 export const VisionFrameResultSchema = z.object({
   vision_session_id: z.string(),
   capture_session_id: z.string(),
+  capture_session_generation: z.number(),
   capture_generation: z.number(),
   frame_sequence: z.number(),
   source_width: z.number(),
@@ -65,6 +63,20 @@ export const VisionFrameResultSchema = z.object({
   scene: SceneMetricsSchema,
   detections: z.array(DetectionBoxSchema),
   analyzed_at: z.string(),
+});
+
+/**
+ * Identidade de autorização vigente da captura (item 7.2 da auditoria
+ * da Fase 08.6): o snapshot leve `consumer_frame_identity()` devolvido
+ * por `vision_get_capture_identity` — sessão, gerações, sequência do
+ * quadro mais recente retido e autorização vigente. Sem pixels.
+ */
+export const CaptureAuthorizationIdentitySchema = z.object({
+  capture_session_id: z.string(),
+  session_generation: z.number(),
+  processed_generation: z.number(),
+  frame_sequence: z.number(),
+  authorized: z.boolean(),
 });
 
 export const VisionStatusSchema = z.object({

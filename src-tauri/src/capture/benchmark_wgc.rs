@@ -230,7 +230,7 @@ fn benchmark_real_wgc_scenarios() {
 
     let init_t = Instant::now();
     let init_cfg = CaptureConfig { profile: CaptureProfile::Low, target_fps: 15, max_width: 416, max_height: 416, max_buffers: 3, preserve_aspect_ratio: true };
-    let st = cm.start(&window_id, Some(init_cfg), true).expect("start capture");
+    let st = cm.start_without_admission_for_tests(&window_id, Some(init_cfg), true).expect("start capture");
     let sid = Some(st.session_id.clone());
     let sgen = Some(st.generation);
     cm.set_granted_budget(ResourceBudget { ram_bytes: Some(1024*1024*1024), vram_bytes: Some(1024*1024*1024), session_id: sid.clone(), session_generation: sgen, budget_revision: Some(1), backend_session_id: Some("bench".into()), admission_id: None }).expect("grant");

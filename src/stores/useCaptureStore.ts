@@ -219,6 +219,11 @@ function backendSessionId(): string | null {
  * → concessão vinculada à tentativa → sessão criada ou início
  * cancelado). `crypto.randomUUID()` quando disponível; fallback sem
  * colisão prática (tempo + aleatório) fora dele.
+ *
+ * Auditoria Fase 08.6 (item 7.1): a produção NUNCA gera Admission ID
+ * local — o ID é sempre cunhado pelo Rust em `requestAdmission`, e
+ * falha no registro aborta o início. Esta função existe só para os
+ * testes (unicidade do formato); o fluxo de início não a chama.
  */
 export function createAdmissionId(): string {
   const cryptoObj = globalThis.crypto;
@@ -1178,7 +1183,8 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
     // Já há sessão rastreada: sem negociação (o Rust rejeita o início
     // duplicado como antes) — negociar aqui reservaria orçamento para
     // uma sessão que nunca será criada e marcaria a reserva da sessão
-    // ativa como obsoleta.
+    // ativa como obsoleta. A tentativa de admissão é registrada mesmo
+    // assim (item 7.1): sem ela não há início de produção.
     const alreadyTracked = get().session !== null;
     // A reserva negociada (se houver) é liberada se o início for recusado
     // ou falhar depois da negociação.
@@ -1188,28 +1194,31 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
     // (`capture_request_admission`): o Admission ID é cunhado pelo Rust
     // e a concessão negociada é vinculada a ele; a reserva é TRANSFERIDA
     // para a sessão criada ou INVALIDADA se o início for
-    // cancelado/recusado/falhar. Sem o comando no Rust (build anterior à
-    // v0.8.6), a admissão é local (`createAdmissionId`) e o início segue
-    // SEM `admission_id` — o `capture_start` do Rust continua sendo o
-    // portão final da admissão e a negociação segue inalterada.
+    // cancelado/recusado/falhar.
+    //
+    // Auditoria Fase 08.6 (item 7.1) — falha no registro da tentativa
+    // ABORTA o início: nunca se recorre ao fluxo legado nem se cria
+    // Admission ID local, por qualquer motivo de falha. Backend Python
+    // indisponível NÃO falha aqui (o registro é local ao Rust): a
+    // negociação abaixo já devolve a política conservadora (10 FPS,
+    // até 2 buffers) e o início segue COM o Admission ID registrado.
     let admissionId: string | null = null;
-    let admissionRegistered = false;
-    if (!alreadyTracked) {
-      try {
-        const info = await captureService.requestAdmission(windowId, requested, authorized);
-        admissionId = info.admission_id;
-        admissionRegistered = true;
-        // A configuração registrada no Rust é a solicitada de referência
-        // da negociação — frontend e Rust negociam sobre a mesma pedida.
-        requested = info.requested;
-        pendingAdmission = { id: admissionId, requested };
-        set({ pendingAdmissionId: admissionId });
-      } catch {
-        admissionId = createAdmissionId();
-        admissionRegistered = false;
-        pendingAdmission = { id: admissionId, requested };
-        set({ pendingAdmissionId: admissionId });
-      }
+    try {
+      const info = await captureService.requestAdmission(windowId, requested, authorized);
+      admissionId = info.admission_id;
+      // A configuração registrada no Rust é a solicitada de referência
+      // da negociação — frontend e Rust negociam sobre a mesma pedida.
+      requested = info.requested;
+      pendingAdmission = { id: admissionId, requested };
+      set({ pendingAdmissionId: admissionId });
+    } catch (err) {
+      pendingAdmission = null;
+      set({
+        actionBusy: false,
+        error: extractErrorMessage(err, "Erro ao registrar a tentativa de admissão."),
+        pendingAdmissionId: null,
+      });
+      throw err;
     }
     try {
       let admittedConfig = requested;
@@ -1261,12 +1270,12 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
         windowId,
         admittedConfig,
         authorized,
-        // Só envia o Admission ID quando a tentativa foi registrada no
-        // Rust: um ID local (admissão conservadora, sem o comando novo)
-        // é desconhecido pelo Rust e seria rejeitado por
-        // `start_with_admission` — sem ele, o `start` simples preserva
-        // o comportamento anterior.
-        !alreadyTracked && admissionRegistered && admissionId !== null ? admissionId : undefined,
+        // Auditoria Fase 08.6 (item 7.1): o início de produção SEMPRE
+        // carrega o Admission ID da tentativa registrada no Rust — sem
+        // ele o IPC de produção rejeita o início. A tentativa foi
+        // registrada acima (falha no registro aborta o início), então
+        // o ID existe aqui em todos os caminhos.
+        admissionId as string,
       );
       // Fase 08.6 (item 6) — cancelamento DURANTE a chamada de início: a
       // sessão criada nesse meio tempo NÃO é confirmada — é encerrada
@@ -1329,7 +1338,7 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
       // nenhuma chamada posterior pode consumir esta tentativa. Já
       // consumida (sessão criada e cancelada durante o início) ou já
       // cancelada pelo usuário, o Rust recusa — ignorado aqui.
-      if (admissionRegistered && admissionId !== null) {
+      if (admissionId !== null) {
         void captureService.cancelAdmission(admissionId).catch(() => {});
       }
       if (admissionId !== null) {
@@ -1431,8 +1440,7 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
     // invalidada e a concessão vinculada não pode mais ser transferida
     // para nenhuma sessão. Fire-and-forget: a invalidação local acima já
     // vale para o `startCapture` em voo, e o Rust pode recusar
-    // (tentativa já consumida pela sessão criada, ou admissão local sem
-    // o comando novo no Rust) sem que isso seja erro aqui.
+    // (tentativa já consumida pela sessão criada) sem que isso seja erro aqui.
     void captureService.cancelAdmission(admissionId).catch(() => {});
     // Invalida a reserva negociada (ENDED, uma só vez por tentativa) e
     // descarta a concessão vinculada à tentativa. O `startCapture` em

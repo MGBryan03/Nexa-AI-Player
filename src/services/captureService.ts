@@ -60,9 +60,16 @@ import type {
  * `capture_cancel_admission` estão registrados como comandos Tauri
  * em `src-tauri/src/main.rs`; `capture_start` envia `admission_id`
  * quando a tentativa foi registrada no Rust e o comando Rust roteia
- * para `start_with_admission` nesse caso; sem o parâmetro, vale o
- * `start` legado — que NÃO consome nenhuma tentativa pendente
- * (a criação e o consumo implícitos foram removidos).
+ * para `start_with_admission` nesse caso.
+ *
+ * Auditoria Fase 08.6 (item 7.1) — o caminho legado de admissão foi
+ * RESTRINGIDO: `capture_start` sem Admission ID válido é rejeitado
+ * pelo IPC de produção, então `startCapture` EXIGE o `admissionId`
+ * (e o rejeita antes do IPC quando ausente/vazio). Não existe mais
+ * início de produção sem tentativa registrada no Rust — o método
+ * simplificado sem Admission ID (`start_without_admission_for_tests`)
+ * é exclusivo de testes e do benchmark nativo, e o caminho de
+ * produção nunca o alcança.
  *
  * Nenhum quadro trafega por eventos JSON: a prévia é servida sob demanda
  * por `capture_get_preview_frame` como bytes brutos (`tauri::ipc::Response`,
@@ -302,11 +309,20 @@ export const captureService = {
     );
   },
 
+  /**
+   * Auditoria Fase 08.6 (item 7.1) — o início de produção EXIGE o
+   * Admission ID da tentativa registrada no Rust
+   * (`requestAdmission`): sem ele, o IPC de produção
+   * (`capture_start`) rejeita o início — não existe mais início de
+   * produção pelo caminho simplificado sem admissão (exclusivo de
+   * testes/benchmark). Um ID ausente ou vazio é rejeitado AQUI, antes
+   * de qualquer IPC, com `CaptureContractError`.
+   */
   startCapture: async (
     windowId: string,
     config: CaptureConfig | null,
     authorized: boolean,
-    admissionId?: string,
+    admissionId: string,
   ): Promise<CaptureSessionInfo> => {
     assertWindowId(windowId);
     if (!authorized) {
@@ -315,17 +331,17 @@ export const captureService = {
         "a captura exige autorização explícita do usuário",
       );
     }
-    // Fase 08.6 (item 6) — com Admission ID de tentativa registrada no
-    // Rust, o comando roteia para `start_with_admission`: a tentativa
-    // precisa existir, ser da mesma janela e ainda estar pendente, e é
-    // consumida definitivamente (sucesso ou falha). Sem o parâmetro,
-    // vale o `start` legado, que não consome nenhuma tentativa
-    // pendente (consumo implícito removido).
-    const params: Record<string, unknown> = { windowId, config, authorized };
-    if (typeof admissionId === "string" && admissionId.trim() !== "") {
-      params["admission_id"] = admissionId;
+    if (typeof admissionId !== "string" || admissionId.trim() === "") {
+      throw new CaptureContractError(
+        "capture_start",
+        "início de produção exige Admission ID válido (tentativa registrada por capture_request_admission) — sem ele o IPC de produção rejeita o início",
+      );
     }
-    return invokeCaptureCommand("capture_start", params, CaptureSessionInfoSchema);
+    return invokeCaptureCommand(
+      "capture_start",
+      { windowId, config, authorized, admission_id: admissionId },
+      CaptureSessionInfoSchema,
+    );
   },
 
   stopCapture: (): Promise<void> =>

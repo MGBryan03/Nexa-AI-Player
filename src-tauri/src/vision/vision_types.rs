@@ -131,6 +131,18 @@ pub struct SceneMetrics {
 pub struct VisionFrameResult {
     pub vision_session_id: String,
     pub capture_session_id: String,
+    /// Geração da SESSÃO de captura que originou o resultado
+    /// (Fase 08.6, item 7.2 da auditoria): junto com
+    /// `capture_session_id`, `capture_generation` e `frame_sequence`,
+    /// forma a identidade de autorização VERIFICÁVEL carregada pelo
+    /// resultado publicado — a mesma `OriginAuthorizationSnapshot`
+    /// validada na publicação e revalidada no momento da emissão.
+    /// Um consumidor (Rust ou frontend) revalida essa identidade
+    /// contra a autorização vigente da captura e descarta o resultado
+    /// quando a sessão foi revogada ou a geração mudou entre a
+    /// validação e a entrega. Preenchida na publicação a partir do
+    /// snapshot validado; `0` nunca é emitido por um resultado real.
+    pub capture_session_generation: u64,
     /// Geração PROCESSADA do quadro que originou o resultado
     /// (Fase 08.5, item 9): resolução de saída vigente na obtenção do
     /// quadro. Uma mudança só na resolução de saída invalida

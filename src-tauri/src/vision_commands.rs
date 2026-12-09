@@ -6,6 +6,7 @@
 //! devolvem erro/estado inativo) — nunca iniciam o consumo de quadros
 //! por si sós. O manager nasce desabilitado e o worker de fundo
 //! permanece inerte até a ativação (ver `VisionManager`).
+use crate::capture::capture_types::ConsumerFrameIdentity;
 use crate::storage::{ErrorCode, NativeError, NativeResult};
 use crate::vision::{
     VisionConfig, VisionDiagnostics, VisionError, VisionFrameResult, VisionManager,
@@ -120,6 +121,27 @@ pub fn vision_get_latest_detections(
     check_main(&window)?;
     ready(&runtime)?;
     Ok(manager.get_latest_detections())
+}
+
+/// Identidade de autorização VIGENTE da captura (item 7.2 da
+/// auditoria da Fase 08.6): o snapshot leve de
+/// `CaptureManager::consumer_frame_identity()`, sem clonar quadros.
+/// O frontend revalida a identidade CARREGADA por cada evento visual
+/// (`vision://detections-updated`) contra esta identidade antes de
+/// aceitá-lo — eventos em trânsito cuja captura deixou de ser válida
+/// são descartados na entrega. `None` sem sessão ativa, sem quadro
+/// retido, ou com a autorização vigente revogada; a ausência já
+/// significa "não autorizado". Comando só de LEITURA: nunca ativa o
+/// Vision Manager nem consome quadros.
+#[tauri::command]
+pub fn vision_get_capture_identity(
+    window: WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<VisionManager>>,
+) -> NativeResult<Option<ConsumerFrameIdentity>> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    Ok(manager.current_capture_identity())
 }
 
 #[tauri::command]
