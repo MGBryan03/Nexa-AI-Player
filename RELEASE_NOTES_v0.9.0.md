@@ -43,9 +43,9 @@ Verificada antes da escrita dos documentos, sobre a base `b6ca5bc` (detalhes em 
 
 **Não mudou:** o protocolo Python↔Rust continua `0.8.1` — nenhum envelope mudou. **`CAPTURE_CONTRACT_VERSION` continua `0.8.6`** (frontend e Rust) — o overlay apenas consome snapshots, sem alterar contratos de captura. O contrato próprio do overlay é `0.9.0`. A versão comercial 0.9.0 foi padronizada no código na **integração** (`src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.lock`, rodapé, `appVersion`, `README.md`).
 
-### 6. Integração pendente (1 linha, agente Rust)
+### 6. Rota da janela flutuante — corrigida no `c863ce7` (Miguel)
 
-A janela flutuante é criada em `src-tauri/src/overlay/overlay_window.rs:89` com `WebviewUrl::App("/overlay")`, mas o comentário no mesmo trecho diz que a rota é a página flutuante (`FloatingOverlayPage`). A rota da janela flutuante é `/floating-overlay`; com `/overlay`, a segunda janela carregaria a página de gerenciamento. Corrigir para `WebviewUrl::App("/floating-overlay".into())` antes do build de homologação.
+A janela flutuante é criada em `src-tauri/src/overlay/overlay_window.rs:89` com `WebviewUrl::App("/floating-overlay")`. A auditoria da Fase 09 (09/12/2026, seção 5.3) conferiu o arquivo e confirmou a correção — não precisa realizar novamente.
 
 ## Testes
 
@@ -76,7 +76,6 @@ Ver `docs/relatorio-fase-09.md` (seções 10 e 14) e `docs/benchmark-fase-09-win
 
 ## Pendências conhecidas (não bloqueiam o uso)
 
-* **Correção da rota da janela flutuante no Rust** (`overlay_window.rs:89`: `/overlay` → `/floating-overlay`) — 1 linha, antes do build de homologação.
 * **Build Tauri Windows/NSIS da v0.9.0** — feito em 09/12/2026 pelo Miguel: instalador `Nexa AI Player_0.9.0_x64-setup.exe`, 3,91 MiB. **SHA-256 do instalador** — ainda pendente; nenhum número inventado.
 * **Testes Rust (`cargo test`, `cargo check --locked`)** — executados em 09/12/2026 pelo Miguel: 370 passaram, 1 falhou (teste DEGRADED desatualizado, corrigido neste commit), 1 ignorado; `cargo check --locked` OK. Reexecução do `cargo test` pendente para confirmar 371/372. Testes de integração seguem pendentes.
 * **Homologação física da Fase 09** — cenários da seção 27 do PDF (Low e Balanced com/sem overlay, overlay oculto, estabilidade de 30 min, após encerramento, 10 ciclos), consumo real do WebView, impacto sobre FPS, múltiplos monitores e DPI — só no Windows do Miguel.
@@ -92,6 +91,10 @@ O Miguel revisou a v0.9.0 e subiu o commit `c863ce7` ("overlay, mas ainda não m
 ## Correção do teste DEGRADED — 09/12/2026
 
 O `cargo test` no Windows do Miguel falhou em 1 teste: `degraded_pressure_forces_compact_effective_mode` esperava que DEGRADED forçasse o modo Compacto, mas o commit `c863ce7` dele mudou isso de propósito para manter o modo solicitado e exibir todos os painéis. Correção: teste atualizado para afirmar o comportamento novo (`degraded_pressure_keeps_requested_mode`) e a política de recursos alinhada (`compact: false` sob DEGRADED, teto de 1 Hz mantido) — antes, o manager ainda redimensionava a janela para 320×120 a cada estado de recurso Degraded, o que cortaria os painéis informativos. Desvio da §17.1 registrado no relatório (seção 19.5). Rust não compilado nesta VM; confirmação pelo `cargo test` no Windows do Miguel.
+
+## Auditoria da Fase 09 — 09/12/2026 (nota 82/100)
+
+Documento: `Nexa_AI_Player_Auditoria_Fase_09.pdf`. **Nota da fase: 82/100** (Fase 08 permanece 95/100); classificação: **correções obrigatórias** antes da aprovação definitiva. Confirmado: pendências da Fase 08 todas resolvidas (sem retorno à Fase 08); Python 87/87 reproduzido pela auditoria; 14 módulos do overlay + adaptador IPC; rota da flutuante já corrigida para `/floating-overlay` (as menções desatualizadas nestes documentos foram corrigidas neste commit). Em aberto: reexecução do `cargo test` após a correção do teste DEGRADED, SHA-256 do instalador 0.9.0, benchmark da Fase 09 e homologação física §27 (detalhes em `docs/relatorio-fase-09.md`, seção 20). Alerta da auditoria (§6): com a RAM global em ~86–88,5%, a política de recursos deve ser preservada — o desvio DEGRADED (manter o modo) é só de exibição e mantém os limites, mas o bypass da pressão crítica no `show()` para fontes live desvia da §17.1 na proteção em si; decisão de manter ou reverter está com o Miguel.
 
 ## Homologação Física — v0.9.0 (Windows)
 

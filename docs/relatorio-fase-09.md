@@ -7,7 +7,7 @@
 
 **Estado da entrega:** implementação da interface (UI) e da documentação da Fase 09. O core do frontend do overlay (store, serviço IPC, contratos, tipos e hook) e o backend nativo Rust foram escritos em paralelo por outros agentes no mesmo clone e já estavam presentes quando as páginas foram integradas — esta entrega importa esses módulos pelos nomes do PDF, sem duplicá-los. Os testes de frontend, o TypeScript e o build do frontend desktop foram executados e aprovados nesta VM (seção 12). A homologação física no Windows do Miguel — incluindo o consumo real do novo WebView, o impacto sobre o FPS e os ciclos de criação/destruição — permanece pendente (seção 14).
 
-> **Integração pendente (1 linha, agente Rust):** a janela flutuante é criada em `src-tauri/src/overlay/overlay_window.rs:89` com `WebviewUrl::App("/overlay")`, mas o comentário no mesmo trecho diz que a rota é a página flutuante (`FloatingOverlayPage`). A rota da janela flutuante é `/floating-overlay`; com `/overlay`, a segunda janela carregaria a página de gerenciamento (com AppShell). Corrigir para `WebviewUrl::App("/floating-overlay".into())` antes do build de homologação. Nenhum arquivo Rust foi tocado nesta entrega.
+> **Rota da janela flutuante — corrigida no `c863ce7` (Miguel):** a janela flutuante é criada em `src-tauri/src/overlay/overlay_window.rs:89` com `WebviewUrl::App("/floating-overlay")`. A auditoria da Fase 09 (09/12/2026, seção 5.3) conferiu o arquivo e confirmou a correção — não precisa realizar novamente.
 
 ---
 
@@ -424,3 +424,64 @@ O único teste falho foi `overlay::overlay_config::tests::degraded_pressure_forc
 - Build com 9 warnings (imports sem uso, `unsafe` desnecessário em `overlay_data.rs:188`, `mut` desnecessário, variável não usada, método morto em `vision_manager.rs`) — limpeza futura, não bloqueia.
 - **Verificação deste commit:** Rust não compilado aqui (sem `cargo`); `cargo test` no Windows do Miguel é a confirmação (esperado: 371 passaram, 1 ignorado). `vitest`/`tsc` não afetados (só Rust + docs).
 - **Ainda pendente:** SHA-256 do instalador 0.9.0 e os cenários formais da §27 (5 min por cenário, estabilidade 30 min, 10 ciclos, CPU/RAM da árvore de processos).
+
+## 20. Auditoria da Fase 09 — 09/12/2026 (nota 82/100)
+
+**Documento:** `workspace/user/files/Nexa_AI_Player_Auditoria_Fase_09.pdf` (4 páginas, seções 1–7, ReportLab, 09/12/2026 15:42). **Nota da fase: 82/100** (Fase 08 permanece 95/100). Classificação da auditoria: **correções obrigatórias** antes da aprovação definitiva da Fase 09.
+
+| Critério | Nota |
+|---|---|
+| Funcionalidades | 21/25 |
+| Arquitetura | 19/20 |
+| Qualidade do código | 13/15 |
+| Segurança | 11/15 |
+| Desempenho | 6/10 |
+| Testes automatizados | 8/10 |
+| Documentação | 4/5 |
+
+### 20.1 Confirmado pela auditoria
+
+- **Fase 08 encerrada, sem retorno:** todas as pendências pré-integração verificadas (invalidar telemetria após desconexão — método `invalidate_telemetry_after_backend_loss` confirmado no Capture Manager; política conservadora de 10 FPS; limite de 2 buffers; teste de 30 FPS corrigido; pressão crítica anterior preservada; Vision Manager desabilitado; caracteres de controle removidos; limitações do benchmark documentadas). Quatro documentos técnicos conferidos: UTF-8 válido, 0 caracteres de controle.
+- **Python 87/87 reproduzido independentemente** pela auditoria (2,16 s). Total aprovado incluindo reportados: **818** (87 Python + 370 Rust + 361 Vitest).
+- **Arquitetura:** 14 módulos do overlay presentes + `overlay_ipc_adapter.rs` (separação adequada, com a ressalva de que o adaptador não pode virar fonte paralela de configurações/estados fictícios).
+- **Rota da janela flutuante:** o código já estava corrigido para `/floating-overlay` (`overlay_window.rs:89`, commit `c863ce7`) — a auditoria conferiu o arquivo (§5.3). As menções desatualizadas a `/overlay` neste relatório e nas release notes foram corrigidas neste commit.
+- **Overlay com dados reais:** funcionamento reportado (CPU 23–26%, RAM 6,7–6,9/7,8 GB, VRAM 0,2/4,0 GB, captura 6,9 FPS — observações em `tauri dev`, não benchmark controlado em Release).
+
+### 20.2 Avaliação por componente (§5.2 da auditoria)
+
+| Componente | Avaliação |
+|---|---|
+| Overlay Manager | Implementado |
+| Overlay Window Engine | Implementado com ressalvas |
+| Máquina de estados | Implementada |
+| Sessões e gerações | Implementadas com ressalvas |
+| Overlay Data Aggregator | Implementado |
+| Overlay Position Manager | Parcial |
+| Overlay Scheduler | Parcial |
+| Resource Controller | Integração incompleta |
+| Configurações persistentes | Implementadas |
+| Contratos Zod | Implementados |
+| Comunicação IPC | Implementada com ressalvas |
+| Eventos direcionados | Parcial |
+| Página Overlay Management | Implementada |
+| Rota Floating Overlay | Implementada |
+| Isolamento de pixels | Preservado |
+| Homologação física | Pendente |
+
+A auditoria não lista os defeitos específicos por trás de cada "Parcial"/"com ressalvas" — aponta como causa geral "divergências entre o comportamento dos provedores simulados e o comportamento utilizado em produção" e como problema principal "a integração efetiva das políticas operacionais". As limitações já conhecidas que mapeiam para essas avaliações estão na seção 13 (registro de consumidor sem tipagem no Rust, perfis de captura N/D na flutuante, latência de resposta N/D, reporte do grant `floating_overlay` sem IPC na §19) e na seção 19.3. O levantamento detalhado de cada divergência simulado × produção, confrontando o código com o PDF da Fase 09, fica como próximo passo, a combinar com o Miguel.
+
+### 20.3 Correções obrigatórias (o que falta para aprovar a Fase 09)
+
+| Item | Responsável | Estado |
+|---|---|---|
+| Reexecução do `cargo test` após a correção do teste DEGRADED (`2181f22`) — a auditoria não contabilizou 371 como aprovados sem a nova execução | Miguel (Windows) | Pendente |
+| SHA-256 do instalador 0.9.0 (3,91 MiB) | Miguel (Windows) | Pendente |
+| Benchmark da Fase 09 (`docs/benchmark-fase-09-windows.json`, hoje com campos `null`/status `pending`): inicialização < 1,5 s, geometria < 100 ms, CPU adicional < 1 p.p., RAM adicional < 60 MB (ref. 100 MB), perda de FPS < 5%, estabilidade 30 min, 10 ciclos | Miguel (Windows, release) | Pendente — os resultados da Fase 08 não podem ser atribuídos ao overlay |
+| Homologação física §27 (cenários Low/Balanced com/sem overlay, overlay oculto, após encerramento, múltiplos monitores e DPI) | Miguel (Windows) | Pendente |
+
+### 20.4 Alerta da auditoria sobre a política de recursos (§6)
+
+A RAM global observada ficou entre ~86% e 88,5% (6,7–6,9 de 7,8 GB). A auditoria reforça que a política de gerenciamento de recursos deve ser preservada: **"Não podemos desabilitar essa proteção simplesmente para manter o overlay visível."** Isso toca diretamente os dois desvios do `c863ce7`:
+
+- **DEGRADED mantém o modo solicitado** (em vez de forçar Compacto): desvio limitado à exibição — os limites seguem valendo (teto de 1 Hz, animações desligadas, captura em config efetiva minimal). Confirmado pelo Miguel e registrado na seção 19.5.
+- **Bypass da pressão crítica no `show()`** (`overlay_manager.rs:670`: com fontes live, Critical/Error não bloqueiam a exibição): este desvia da §17.1 na proteção em si, não só na exibição. **Decisão pendente do Miguel: manter ou reverter o bypass** (restaurar o bloqueio para fontes live também).
