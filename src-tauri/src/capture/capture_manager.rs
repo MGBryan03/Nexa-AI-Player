@@ -195,6 +195,12 @@ enum GrantDecision {
     Apply,
     /// A concessão deve ser descartada (o motivo vai para o diagnóstico).
     Discard(String),
+    /// A concessão deve ser descartada porque o backend que a concedeu
+    /// foi perdido — desconectado ou substituído pela instância vigente,
+    /// confirmada pelo Backend Bridge: além do descarte, a confirmação
+    /// anterior da telemetria é invalidada (auditoria de encerramento
+    /// da Fase 08, seção 4.2 — política conservadora após desconexão).
+    DiscardAfterBackendLoss(String),
 }
 
 /// Classificação de uma concessão quanto à instância do backend
@@ -731,6 +737,26 @@ impl CaptureManager {
         }
     }
 
+    /// Invalida a confirmação anterior da telemetria quando o backend
+    /// que a sustentava é perdido (auditoria de encerramento da
+    /// Fase 08, seção 4.2 — condição prévia à integração da Fase 09):
+    /// a concessão descartada não é o único dado que perde a validade —
+    /// a pressão registrada (`resource_state`) só é confiável enquanto
+    /// a telemetria está confirmada. Sem confirmação válida, a política
+    /// central aplica os limites conservadores (10 FPS, 416×416,
+    /// 2 buffers) até receber dados confiáveis. A perda é registrada
+    /// como `Unavailable` (e não `Unknown`): houve confirmação antes
+    /// e ela foi perdida — quando a telemetria voltar
+    /// (`report_backend_unavailable(false)`), a janela de recuperação
+    /// gradual vale. A pressão CONFIRMADA (`last_confirmed_pressure`)
+    /// é preservada de propósito: uma pressão crítica confirmada antes
+    /// da perda continua bloqueando o início — a falta de telemetria
+    /// nunca apaga uma suspensão confirmada.
+    fn invalidate_telemetry_after_backend_loss(inner: &mut CaptureInner) {
+        inner.telemetry = TelemetryAvailability::Unavailable;
+        inner.telemetry_recovered_at = None;
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::SeqCst)
     }
@@ -972,7 +998,11 @@ impl CaptureManager {
             match self.current_backend_instance() {
                 CurrentBackendInstance::Connected(current) => {
                     if backend != &current {
-                        return GrantDecision::Discard(format!(
+                        // Auditoria de encerramento da Fase 08
+                        // (seção 4.2): a instância concedente foi
+                        // SUBSTITUÍDA — a confirmação anterior da
+                        // telemetria também perde a validade.
+                        return GrantDecision::DiscardAfterBackendLoss(format!(
                             "concessão da instância {backend}, divergente da instância vigente {current} — descartada."
                         ));
                     }
@@ -995,7 +1025,10 @@ impl CaptureManager {
                     }
                 }
                 CurrentBackendInstance::Disconnected => {
-                    return GrantDecision::Discard(format!(
+                    // Auditoria de encerramento da Fase 08 (seção 4.2):
+                    // backend DESCONECTADO — a confirmação anterior da
+                    // telemetria também perde a validade.
+                    return GrantDecision::DiscardAfterBackendLoss(format!(
                         "backend sem instância vigente (desconectado ou sem identidade confirmada): concessão da instância {backend} descartada."
                     ));
                 }
@@ -1009,6 +1042,17 @@ impl CaptureManager {
                     ) {
                         BackendInstance::Current => {}
                         BackendInstance::Stale => {
+                            // Resposta atrasada sem fonte viva: NÃO é
+                            // perda do backend — sem Backend Bridge não
+                            // há prova de desconexão ou substituição, só
+                            // ordenação anti flip-flop pelo histórico. O
+                            // descarte é simples (`Discard`): a
+                            // telemetria confirmada via sincronização do
+                            // frontend não é invalidada por uma resposta
+                            // atrasada sem fonte (auditoria de
+                            // encerramento da Fase 08, seção 4.2: a
+                            // invalidação vale para a perda DETECTADA
+                            // pela fonte — divergente ou desconectado).
                             return GrantDecision::Discard(format!(
                                 "concessão da instância anterior do backend ({backend}) — concessão atrasada descartada."
                             ));
@@ -1871,14 +1915,25 @@ impl CaptureManager {
         // backend que a cunhou não pode mais garantir. O descarte é
         // registrado no diagnóstico; a tentativa continua consumida
         // (uma tentativa é UMA tentativa).
+        //
+        // Auditoria de encerramento da Fase 08 (seção 4.2): o descarte
+        // por perda do backend invalida TAMBÉM a confirmação anterior
+        // da telemetria — sem ela, a admissão abaixo resolve pela
+        // política central com os limites conservadores (10 FPS, até
+        // 2 buffers) até receber dados confiáveis, em vez de manter o
+        // perfil cheio (30 FPS) com dados que o backend desconectado
+        // não pode mais confirmar. Não se reconstrói a negociação de
+        // recursos: só a concessão é descartada e a telemetria é
+        // invalidada.
         let pending_grant = pending.and_then(|attempt| attempt.budget);
         let pending_grant = match &pending_grant {
             Some(grant) if self.grant_from_disconnected_backend(grant) => {
                 let reason = format!(
-                    "concessão da tentativa descartada no início: instância concedente {} divergente da instância vigente do backend (ou backend desconectado) — início segue sem a concessão.",
+                    "concessão da tentativa descartada no início: instância concedente {} divergente da instância vigente do backend (ou backend desconectado) — início segue sem a concessão, com a telemetria invalidada (política conservadora).",
                     grant.backend_session_id.as_deref().unwrap_or("desconhecida"),
                 );
                 self.record_error(&mut inner, reason);
+                Self::invalidate_telemetry_after_backend_loss(&mut inner);
                 None
             }
             grant => grant.clone(),
@@ -2765,22 +2820,50 @@ impl CaptureManager {
         // Fase 08.4 (item 7.2) + Fase 08.5 (item 6): identidade, instância
         // do backend e revisão antes de qualquer aplicação — resposta de
         // sessão antiga, de backend anterior ou obsoleta é descartada.
-        if let GrantDecision::Discard(reason) = self.check_grant_identity(&mut inner, &budget) {
-            self.record_error(
-                &mut inner,
-                format!("concessão de orçamento descartada: {reason}"),
-            );
-            drop(inner);
-            return Ok(GrantOutcome {
-                outcome: GrantOutcomeKind::Discarded,
-                status: self.get_status(),
-                reason: Some(reason),
-            });
+        //
+        // Auditoria de encerramento da Fase 08 (seção 4.2): o descarte
+        // por PERDA do backend (`DiscardAfterBackendLoss` — desconexão
+        // ou substituição da instância concedente, confirmada pela
+        // fonte) invalida também a confirmação anterior da telemetria
+        // e NÃO retorna cedo — a execução cai no bloco de re-resolução
+        // abaixo com o orçamento ANTERIOR mantido, para que a sessão
+        // ativa degrade IMEDIATAMENTE para os limites conservadores
+        // (10 FPS, até 2 buffers) em vez de manter o perfil cheio com
+        // dados que o backend perdido não pode mais confirmar. A
+        // concessão descartada nunca é aplicada (`granted_budget` não é
+        // tocado; a revisão também não). Os demais descartes retornam
+        // cedo, sem tocar na telemetria nem na sessão ativa.
+        let mut backend_lost = false;
+        let mut discard_reason: Option<String> = None;
+        match self.check_grant_identity(&mut inner, &budget) {
+            GrantDecision::Discard(reason) => {
+                self.record_error(
+                    &mut inner,
+                    format!("concessão de orçamento descartada: {reason}"),
+                );
+                drop(inner);
+                return Ok(GrantOutcome {
+                    outcome: GrantOutcomeKind::Discarded,
+                    status: self.get_status(),
+                    reason: Some(reason),
+                });
+            }
+            GrantDecision::DiscardAfterBackendLoss(reason) => {
+                Self::invalidate_telemetry_after_backend_loss(&mut inner);
+                self.record_error(
+                    &mut inner,
+                    format!("concessão de orçamento descartada: {reason}"),
+                );
+                backend_lost = true;
+                discard_reason = Some(reason);
+            }
+            GrantDecision::Apply => {
+                if let Some(revision) = budget.budget_revision {
+                    inner.last_budget_revision = revision;
+                }
+                inner.granted_budget = budget;
+            }
         }
-        if let Some(revision) = budget.budget_revision {
-            inner.last_budget_revision = revision;
-        }
-        inner.granted_budget = budget;
         // Decide com a sessão apenas emprestada; age depois, sem o
         // empréstimo (sem conflito de bloqueios).
         let requested = inner.config_requested.clone();
@@ -2849,9 +2932,13 @@ impl CaptureManager {
             self.resume_if_recovered();
         }
         Ok(GrantOutcome {
-            outcome: GrantOutcomeKind::Applied,
+            outcome: if backend_lost {
+                GrantOutcomeKind::Discarded
+            } else {
+                GrantOutcomeKind::Applied
+            },
             status: self.get_status(),
-            reason: None,
+            reason: discard_reason,
         })
     }
 
@@ -2894,6 +2981,12 @@ impl CaptureManager {
             enum Decision {
                 Accept { backend_changed: bool },
                 Discard(String),
+                /// Descarte por PERDA do backend (desconexão ou
+                /// substituição da instância concedente, confirmada
+                /// pela fonte): invalida também a confirmação anterior
+                /// da telemetria (auditoria de encerramento da Fase 08,
+                /// seção 4.2).
+                DiscardAfterBackendLoss(String),
             }
             let decision = {
                 let stored = inner
@@ -2904,6 +2997,15 @@ impl CaptureManager {
                     Some(stored) => {
                         let mut backend_changed = false;
                         let mut discard: Option<String> = None;
+                        // Auditoria de encerramento da Fase 08
+                        // (seção 4.2): o descarte por perda do backend
+                        // invalida também a telemetria — só os descartes
+                        // com a fonte CONFIRMANDO a perda (instância
+                        // divergente ou backend desconectado) marcam
+                        // `backend_lost`. Resposta atrasada sem fonte e
+                        // revisão obsoleta são só ordenação: descarte
+                        // simples, sem tocar na telemetria.
+                        let mut backend_lost = false;
                         if let Some(new_backend) = &budget.backend_session_id {
                             match self.current_backend_instance() {
                                 CurrentBackendInstance::Connected(current) => {
@@ -2911,6 +3013,7 @@ impl CaptureManager {
                                         discard = Some(format!(
                                             "concessão da instância {new_backend} para a tentativa {admission_id}, divergente da instância vigente {current} — descartada."
                                         ));
+                                        backend_lost = true;
                                     } else if stored.backend_session_id.as_deref()
                                         != Some(new_backend.as_str())
                                     {
@@ -2925,6 +3028,7 @@ impl CaptureManager {
                                     discard = Some(format!(
                                         "backend sem instância vigente (desconectado ou sem identidade confirmada): concessão da instância {new_backend} para a tentativa {admission_id} descartada."
                                     ));
+                                    backend_lost = true;
                                 }
                                 CurrentBackendInstance::NoSource => {
                                     match classify_backend_instance(
@@ -2955,7 +3059,13 @@ impl CaptureManager {
                             }
                         }
                         match discard {
-                            Some(reason) => Decision::Discard(reason),
+                            Some(reason) => {
+                                if backend_lost {
+                                    Decision::DiscardAfterBackendLoss(reason)
+                                } else {
+                                    Decision::Discard(reason)
+                                }
+                            }
                             None => Decision::Accept { backend_changed },
                         }
                     }
@@ -2963,6 +3073,7 @@ impl CaptureManager {
                         // Primeira concessão da tentativa: valida a
                         // instância quando há fonte vigente.
                         let mut discard: Option<String> = None;
+                        let mut backend_lost = false;
                         if let Some(new_backend) = &budget.backend_session_id {
                             match self.current_backend_instance() {
                                 CurrentBackendInstance::Connected(current) => {
@@ -2970,18 +3081,26 @@ impl CaptureManager {
                                         discard = Some(format!(
                                             "concessão da instância {new_backend} para a tentativa {admission_id}, divergente da instância vigente {current} — descartada."
                                         ));
+                                        backend_lost = true;
                                     }
                                 }
                                 CurrentBackendInstance::Disconnected => {
                                     discard = Some(format!(
                                         "backend sem instância vigente (desconectado ou sem identidade confirmada): concessão da instância {new_backend} para a tentativa {admission_id} descartada."
                                     ));
+                                    backend_lost = true;
                                 }
                                 CurrentBackendInstance::NoSource => {}
                             }
                         }
                         match discard {
-                            Some(reason) => Decision::Discard(reason),
+                            Some(reason) => {
+                                if backend_lost {
+                                    Decision::DiscardAfterBackendLoss(reason)
+                                } else {
+                                    Decision::Discard(reason)
+                                }
+                            }
                             None => Decision::Accept { backend_changed: false },
                         }
                     }
@@ -2989,6 +3108,23 @@ impl CaptureManager {
             };
             match decision {
                 Decision::Discard(reason) => {
+                    self.record_error(
+                        inner,
+                        format!("concessão de orçamento descartada: {reason}"),
+                    );
+                    return (GrantOutcomeKind::Discarded, Some(reason));
+                }
+                Decision::DiscardAfterBackendLoss(reason) => {
+                    // Auditoria de encerramento da Fase 08 (seção 4.2):
+                    // a concessão foi descartada porque o backend que a
+                    // concedeu foi perdido — a confirmação anterior da
+                    // telemetria também perde a validade. O início que
+                    // vier depois resolve pela política central com a
+                    // telemetria invalidada (limites conservadores);
+                    // uma sessão ativa (se houver) degrada no próximo
+                    // `tick`, que re-resolve a política central a cada
+                    // ciclo.
+                    Self::invalidate_telemetry_after_backend_loss(inner);
                     self.record_error(
                         inner,
                         format!("concessão de orçamento descartada: {reason}"),
@@ -6453,8 +6589,16 @@ mod tests {
         assert_eq!(outcome.outcome, GrantOutcomeKind::Applied);
         mgr.start_with_admission(&admission.admission_id, &id, true)
             .expect("start com admissão");
+        // Auditoria de encerramento da Fase 08 (seção 4.2): o descarte
+        // da concessão na admissão (backend desconectado) já invalidou
+        // a confirmação anterior da telemetria — a sessão nasce com a
+        // política conservadora (10 FPS), não com o perfil cheio.
+        assert_eq!(mgr.get_config().1.target_fps, 10);
+        assert!(mgr.get_status().telemetry_unavailable);
         // Concessão de sessão do backend desconectado → descartada; o
-        // orçamento anterior é mantido (perfil cheio).
+        // orçamento anterior é mantido, mas a telemetria segue
+        // invalidada — o perfil continua conservador (10 FPS), nunca o
+        // perfil cheio com dados do backend perdido.
         let session = mgr.get_status().session.expect("sessão");
         let outcome = mgr
             .set_granted_budget(ResourceBudget {
@@ -6468,7 +6612,8 @@ mod tests {
             })
             .expect("budget");
         assert_eq!(outcome.outcome, GrantOutcomeKind::Discarded);
-        assert_eq!(mgr.get_config().1.target_fps, 30);
+        assert_eq!(mgr.get_config().1.target_fps, 10);
+        assert!(mgr.get_status().telemetry_unavailable);
         mgr.stop().expect("stop");
     }
 
@@ -6537,10 +6682,20 @@ mod tests {
             .expect("budget");
         assert_eq!(outcome.outcome, GrantOutcomeKind::Discarded);
         // A tentativa é da instância vigente: o início transfere a reserva.
+        // Auditoria de encerramento da Fase 08 (seção 4.2): o descarte
+        // da resposta atrasada na admissão (instância substituída)
+        // invalidou a confirmação anterior da telemetria — a sessão
+        // nasce com a política conservadora (10 FPS) até receber dados
+        // confiáveis da instância vigente; a concessão da instância nova
+        // não revalida a telemetria sozinha.
         let info = mgr
             .start_with_admission(&admission.admission_id, &id, true)
             .expect("start com admissão");
-        // Concessão de sessão da instância anterior → descartada.
+        assert_eq!(mgr.get_config().1.target_fps, 10);
+        assert!(mgr.get_status().telemetry_unavailable);
+        // Concessão de sessão da instância anterior → descartada; o
+        // perfil continua conservador (10 FPS) — a telemetria segue
+        // invalidada desde a substituição da instância.
         let outcome = mgr
             .set_granted_budget(ResourceBudget {
                 ram_bytes: Some(1024 * 1024),
@@ -6553,7 +6708,7 @@ mod tests {
             })
             .expect("budget");
         assert_eq!(outcome.outcome, GrantOutcomeKind::Discarded);
-        assert_eq!(mgr.get_config().1.target_fps, 30);
+        assert_eq!(mgr.get_config().1.target_fps, 10);
         // Concessão de sessão da instância vigente, revisão maior → aplicada.
         let outcome = mgr
             .set_granted_budget(ResourceBudget {
@@ -6573,16 +6728,19 @@ mod tests {
 
     #[test]
     fn start_inner_discards_grant_when_backend_disconnects_during_negotiation() {
-        // Auditoria Fase 08.6 (item 7.1) — ÚLTIMA revalidação em
-        // `start_inner`: a concessão foi armazenada enquanto o backend
-        // estava conectado (instância "backend-1", 6 MiB — que
-        // reduziria a sessão para 10 FPS se aplicada), mas o backend
-        // DESCONECTOU durante a negociação. No momento do início não
-        // há instância vigente contra a qual validar a concessão: ela
-        // é DESCARTADA e o início segue sem ela (perfil cheio, contra
-        // o teto global / política conservadora) — nunca com recursos
-        // que o backend desconectado não pode mais garantir. A
-        // tentativa continua consumida (uma tentativa é UMA tentativa).
+        // Auditoria Fase 08.6 (item 7.1) + auditoria de encerramento da
+        // Fase 08 (seção 4.2) — ÚLTIMA revalidação em `start_inner`: a
+        // concessão foi armazenada enquanto o backend estava conectado
+        // (instância "backend-1", 6 MiB — que reduziria a sessão para
+        // 10 FPS se aplicada), mas o backend DESCONECTOU durante a
+        // negociação. No momento do início não há instância vigente
+        // contra a qual validar a concessão: ela é DESCARTADA — e a
+        // desconexão invalida TAMBÉM a confirmação anterior da
+        // telemetria, então o início segue com a POLÍTICA CONSERVADORA
+        // (10 FPS, até 2 buffers), nunca com o perfil cheio (30 FPS)
+        // sustentado por dados que o backend desconectado não pode mais
+        // confirmar. A tentativa continua consumida (uma tentativa é UMA
+        // tentativa).
         let (_wm, mgr, id) = started_manager();
         let current = backend_source(&mgr);
         set_backend_instance(&current, Some("backend-1"));
@@ -6603,9 +6761,12 @@ mod tests {
         mgr.start_with_admission(&admission.admission_id, &id, true)
             .expect("start com admissão");
         assert_eq!(mgr.pending_admission_id(), None);
-        // Concessão descartada: perfil cheio (30 FPS), não o reduzido
-        // de 6 MiB — e o descarte fica no diagnóstico.
-        assert_eq!(mgr.get_config().1.target_fps, 30);
+        // Concessão descartada E telemetria invalidada: perfil
+        // conservador (10 FPS, 2 buffers) — e o descarte fica no
+        // diagnóstico.
+        assert_eq!(mgr.get_config().1.target_fps, 10);
+        assert_eq!(mgr.get_config().1.max_buffers, 2);
+        assert!(mgr.get_status().telemetry_unavailable);
         assert!(mgr
             .get_diagnostics()
             .recent_errors
@@ -6616,12 +6777,15 @@ mod tests {
 
     #[test]
     fn start_inner_discards_grant_when_backend_instance_changes_during_negotiation() {
-        // Auditoria Fase 08.6 (item 7.1) — ÚLTIMA revalidação em
-        // `start_inner`: a concessão foi armazenada pela instância
-        // "backend-1", mas o backend reiniciou e a instância vigente
-        // agora é "backend-2". A concessão da instância anterior é
-        // resposta atrasada: DESCARTADA no início, sem transferência
-        // para a sessão (perfil cheio, 30 FPS).
+        // Auditoria Fase 08.6 (item 7.1) + auditoria de encerramento da
+        // Fase 08 (seção 4.2) — ÚLTIMA revalidação em `start_inner`: a
+        // concessão foi armazenada pela instância "backend-1", mas o
+        // backend reiniciou e a instância vigente agora é "backend-2".
+        // A concessão da instância anterior é resposta atrasada:
+        // DESCARTADA no início, sem transferência para a sessão — e a
+        // substituição da instância concedente invalida TAMBÉM a
+        // confirmação anterior da telemetria, então o início segue com
+        // a POLÍTICA CONSERVADORA (10 FPS), não com o perfil cheio.
         let (_wm, mgr, id) = started_manager();
         let current = backend_source(&mgr);
         set_backend_instance(&current, Some("backend-1"));
@@ -6642,7 +6806,8 @@ mod tests {
         mgr.start_with_admission(&admission.admission_id, &id, true)
             .expect("start com admissão");
         assert_eq!(mgr.pending_admission_id(), None);
-        assert_eq!(mgr.get_config().1.target_fps, 30);
+        assert_eq!(mgr.get_config().1.target_fps, 10);
+        assert!(mgr.get_status().telemetry_unavailable);
         assert!(mgr
             .get_diagnostics()
             .recent_errors

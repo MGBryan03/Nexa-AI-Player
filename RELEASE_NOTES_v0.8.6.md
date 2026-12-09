@@ -217,17 +217,17 @@ Ver `docs/relatorio-fase-08.md` (adendo da v0.8.6, seção 20) — o que mudou p
 - **Estabilidade de memória:** diferença de working set entre Balanced 10 min (38,63 MB) e estabilidade 30 min (38,66 MB): apenas **0,03 MB**.
 ---
 
-## Homologação Integrada Final e Encerramento da Auditoria da Fase 08.6 (0.8.6 — 23/23 Concluídos)
+## Homologação Integrada Final e Encerramento da Auditoria da Fase 08.6 (v0.8.6 — 23/23 Concluídos)
 
 * **Data de conclusão:** 09/12/2026 (Windows 10/11 x64, Intel Core i7-11800H, NVIDIA GeForce GTX 1650 4 GB, 8 GB RAM)
 * **Suítes automatizadas finais (100% aprovadas — 665 verificações):**
   * **Rust (cargo test):** 297 passed; 0 failed (1 ignored: benchmark WGC manual)
-  * **Frontend (itest run):** 28 arquivos, 281 passed; 0 failed (	sc --noEmit:   erros)
+  * **Frontend (vitest run):** 28 arquivos, 281 passed; 0 failed (	sc --noEmit: 0 erros)
   * **Backend Python (pytest):** 87 passed; 0 failed
 * **Correções de integração validadas ao vivo no build Release:**
-  * Permissões ACL Tauri 2 registradas em src-tauri/permissions/desktop.toml (capture_request_admission, capture_cancel_admission, ision_get_capture_identity, pp_shutdown_outcome).
-  * Chave IPC camelCase (dmissionId) alinhada entre src/services/captureService.ts e os comandos Tauri capture_start / capture_cancel_admission.
-* **Artefato final NSIS (0.8.6):**
+  * Permissões ACL Tauri 2 registradas em src-tauri/permissions/desktop.toml (capture_request_admission, capture_cancel_admission, vision_get_capture_identity, app_shutdown_outcome).
+  * Chave IPC camelCase (admissionId) alinhada entre src/services/captureService.ts e os comandos Tauri capture_start / capture_cancel_admission.
+* **Artefato final NSIS (v0.8.6):**
   * **Arquivo:** src-tauri/target/release/bundle/nsis/Nexa AI Player_0.8.6_x64-setup.exe
   * **Tamanho:** 3.927.925 bytes (3,75 MiB)
   * **SHA-256:** 1C5A665F3BC1CCD5D37774B9C7939FDDBE9A9A74B1598B31D599039448E0D888
@@ -240,6 +240,14 @@ exa-ai-player.exe: 33,49 MB, msedgewebview2.exe: 447,06 MB, python.exe: 110,29 M
 exa-ai-player.exe: 81,55 MB). Sob pressão de memória do sistema (81,9 % RAM global em uso), o orçamento concedido pelo backend acionou corretamente a degradação conservadora (minimal efetivo: 10,00 FPS captura / 10,00 FPS processamento / 6,84 FPS prévia / 1,86 ms latência / 4,39 MiB alocação nativa).
   * **3. Captura ativa — Perfil Balanced + prévia visual ativa:** CPU média total 1,00 % (-0,03 p.p.) | RAM total 674,70 MB (+86,34 MB; 
 exa-ai-player.exe: 81,67 MB).
-  * **4. Pós-encerramento da captura (app e backend abertos):** CPU média total  ,23 % | RAM total 623,10 MB (-51,60 MB liberados; 
+  * **4. Pós-encerramento da captura (app e backend abertos):** CPU média total 0,23 % | RAM total 623,10 MB (-51,60 MB liberados; 
 exa-ai-player.exe caiu de 81,67 MB para 44,73 MB).
-* **Veredito:** Todos os **23/23 itens** da Auditoria da Fase 08.6 foram concluídos e validados no Windows. **Fase 08 (0.8.6) encerrada definitivamente; Fase 09 liberada.**
+* **Veredito:** Todos os **23/23 itens** da Auditoria da Fase 08.6 foram concluídos e validados no Windows. **Fase 08 (v0.8.6) encerrada definitivamente; Fase 09 liberada.**
+
+* **Nota sobre caracteres de controle (checkpoint Git, 09/12/2026):** este adendo reintroduziu 9 caracteres de controle em cada documento (2 NUL, 2 BEL, 5 VT), já removidos com restauração dos caracteres originais. Investigação no repositório: **não existe nenhum gerador de adendos** — nenhum script, template ou ferramenta no repositório escreve estes documentos (os adendos são escritos manualmente no editor; o único gerador de relatório no repositório, `src-tauri/src/capture/benchmark_wgc.rs`, produz apenas JSON via `serde_json::to_string_pretty`, sem interpretar sequências de escape). A recorrência indica que a origem está na ferramenta de edição/geração usada fora do repositório. Recomendação: validar por leitura binária após cada adendo (contar bytes < 32, exceto TAB, LF e CR — o resultado deve ser zero).
+
+### Adendo — Política conservadora após desconexão do backend (checkpoint Git, 09/12/2026, pré-integração da Fase 09)
+
+Condição da auditoria de encerramento da Fase 08 (seção 4.2): quando o backend desconecta ou a instância concedente é substituída durante a negociação, a concessão era descartada, mas a confirmação anterior da telemetria continuava válida — o teste `start_inner_discards_grant_when_backend_disconnects_during_negotiation` esperava 30 FPS após a desconexão. Correção aplicada em `src-tauri/src/capture/capture_manager.rs`: ao detectar a perda do backend, a telemetria passa a indisponível e a política central aplica os limites conservadores já existentes (**10 FPS, 416×416, até 2 buffers**) até receber dados confiáveis; uma pressão crítica confirmada antes da perda continua bloqueando o início. Testes atualizados para o comportamento correto (10 FPS após a desconexão). A negociação de recursos não foi reconstruída.
+
+**Pendente de verificação no Windows:** `cargo test` (incluindo os 4 testes atualizados), `cargo check --locked` e testes de integração — nenhum resultado Rust foi medido nesta VM (sem `cargo`).
