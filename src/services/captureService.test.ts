@@ -133,7 +133,7 @@ describe("captureService — IPC tipado da Fase 08", () => {
       windowId: "w-100-111-0",
       config: null,
       authorized: true,
-      admission_id: "adm-rust-1",
+      admissionId: "adm-rust-1",
     });
   });
 
@@ -400,7 +400,7 @@ describe("captureService — Fase 08.6 (item 6)", () => {
     invoke.mockResolvedValueOnce(null);
     await captureService.cancelAdmission("adm-rust-1");
     expect(invoke).toHaveBeenCalledWith("capture_cancel_admission", {
-      admission_id: "adm-rust-1",
+      admissionId: "adm-rust-1",
     });
 
     invoke.mockClear();
@@ -416,7 +416,7 @@ describe("captureService — Fase 08.6 (item 6)", () => {
       windowId: "w-100-111-0",
       config: lowConfig,
       authorized: true,
-      admission_id: "adm-rust-1",
+      admissionId: "adm-rust-1",
     });
   });
 

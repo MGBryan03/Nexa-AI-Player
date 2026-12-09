@@ -1140,7 +1140,7 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
         preserve_aspect_ratio: true,
       },
       authorized: true,
-      admission_id: "adm-rust-1",
+      admissionId: "adm-rust-1",
     });
     expect(useCaptureStore.getState().session?.session_id).toBe("cap-neg-1");
     useWindowStore.setState({ selected: null });
@@ -1173,7 +1173,7 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
       windowId: "w-100-111-0",
       config: degradedCaptureConfig(),
       authorized: true,
-      admission_id: "adm-rust-1",
+      admissionId: "adm-rust-1",
     });
     expect(invoke).not.toHaveBeenCalledWith("capture_set_resource_budget", expect.anything());
     // Fase 08.5 (item 7): a SOLICITADA é preservada (Low, perfil padrão
@@ -1262,7 +1262,7 @@ describe("useCaptureStore — Fase 08.4 (itens 7, 7.1, 7.2)", () => {
       windowId: "w-100-111-0",
       config: degradedCaptureConfig(),
       authorized: true,
-      admission_id: "adm-rust-1",
+      admissionId: "adm-rust-1",
     });
     expect(invoke).toHaveBeenCalledWith(
       "capture_set_resource_budget",
@@ -2159,7 +2159,7 @@ describe("useCaptureStore — Fase 08.5 (itens 6 e 7)", () => {
     // Fase 08.6 (item 6): o cancelamento também invoca o
     // `cancel_admission` do Rust, com o Admission ID da tentativa.
     expect(invoke).toHaveBeenCalledWith("capture_cancel_admission", {
-      admission_id: admissionId,
+      admissionId,
     });
     await vi.waitFor(() => {
       expect(backendPosts().some(([, p]) => p.body["state"] === "ENDED")).toBe(true);
@@ -2675,7 +2675,7 @@ describe("useCaptureStore — Fase 08.6 (itens 6, 7, 12 e 13)", () => {
       windowId: "w-100-111-0",
       config: lowConfig,
       authorized: true,
-      admission_id: "adm-rust-1",
+      admissionId: "adm-rust-1",
     });
     // A concessão pré-sessão também carrega a tentativa registrada.
     expect(invoke).toHaveBeenCalledWith(
@@ -2823,13 +2823,13 @@ describe("useCaptureStore — Fase 08.6 (itens 6, 7, 12 e 13)", () => {
     await vi.waitFor(() => {
       expect(invoke).toHaveBeenCalledWith(
         "capture_start",
-        expect.objectContaining({ admission_id: "adm-rust-4" }),
+        expect.objectContaining({ admissionId: "adm-rust-4" }),
       );
     });
     // O usuário cancela enquanto o IPC de início está em voo.
     useCaptureStore.getState().cancelAdmission();
     expect(invoke).toHaveBeenCalledWith("capture_cancel_admission", {
-      admission_id: "adm-rust-4",
+      admissionId: "adm-rust-4",
     });
     // O Rust devolve a sessão — mas a tentativa foi cancelada: a sessão
     // NÃO é confirmada e é encerrada (limpeza).
@@ -2979,9 +2979,9 @@ describe("useCaptureStore — Fase 08.6 (itens 6, 7, 12 e 13)", () => {
       Record<string, unknown>,
     ][];
     expect(startCalls).toHaveLength(2);
-    expect(startCalls[0]![1]["admission_id"]).toBe("adm-rust-86-1");
-    expect(startCalls[1]![1]["admission_id"]).toBe("adm-rust-86-2");
-    expect(startCalls[0]![1]["admission_id"]).not.toBe(startCalls[1]![1]["admission_id"]);
+    expect(startCalls[0]![1]["admissionId"]).toBe("adm-rust-86-1");
+    expect(startCalls[1]![1]["admissionId"]).toBe("adm-rust-86-2");
+    expect(startCalls[0]![1]["admissionId"]).not.toBe(startCalls[1]![1]["admissionId"]);
     // Uma tentativa é UMA tentativa: o segundo início registrou outra.
     expect(invoke.mock.calls.filter(([cmd]) => cmd === "capture_request_admission")).toHaveLength(
       2,
@@ -3179,7 +3179,7 @@ describe("useCaptureStore — Auditoria Fase 08.6 (item 7.1: restrição do cami
       windowId: "w-100-111-0",
       config: degradedCaptureConfig(),
       authorized: true,
-      admission_id: "adm-71-2",
+      admissionId: "adm-71-2",
     });
     expect(invoke).not.toHaveBeenCalledWith("capture_set_resource_budget", expect.anything());
     expect(useCaptureStore.getState().session?.session_id).toBe("cap-71-deg");

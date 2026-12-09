@@ -304,7 +304,7 @@ export const captureService = {
     }
     return invokeCaptureCommand(
       "capture_cancel_admission",
-      { admission_id: admissionId },
+      { admissionId },
       NativeAckSchema,
     );
   },
@@ -339,7 +339,7 @@ export const captureService = {
     }
     return invokeCaptureCommand(
       "capture_start",
-      { windowId, config, authorized, admission_id: admissionId },
+      { windowId, config, authorized, admissionId },
       CaptureSessionInfoSchema,
     );
   },

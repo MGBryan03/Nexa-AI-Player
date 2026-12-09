@@ -1,0 +1,120 @@
+{
+    "version":  "0.8.6",
+    "build_profile":  "release",
+    "installer_sha256":  "1C5A665F3BC1CCD5D37774B9C7939FDDBE9A9A74B1598B31D599039448E0D888",
+    "recorded_at":  "2026-12-09T07:05:46.5007612-03:00",
+    "stages":  [
+                   {
+                       "stage":  "1_inactive_backend_connected",
+                       "process_count":  10,
+                       "cpu_avg_pct":  1.03,
+                       "ram_avg_mb":  588.36,
+                       "processes":  [
+                                         {
+                                             "process":  "nexa-ai-player",
+                                             "count":  1,
+                                             "ram_mb":  33.49
+                                         },
+                                         {
+                                             "process":  "msedgewebview2",
+                                             "count":  6,
+                                             "ram_mb":  447.06
+                                         },
+                                         {
+                                             "process":  "python",
+                                             "count":  2,
+                                             "ram_mb":  110.29
+                                         },
+                                         {
+                                             "process":  "conhost",
+                                             "count":  1,
+                                             "ram_mb":  7.07
+                                         }
+                                     ]
+                   },
+                   {
+                       "stage":  "2_capturing_low_with_preview",
+                       "process_count":  10,
+                       "cpu_avg_pct":  1.12,
+                       "ram_avg_mb":  677.49,
+                       "processes":  [
+                                         {
+                                             "process":  "nexa-ai-player",
+                                             "count":  1,
+                                             "ram_mb":  81.55
+                                         },
+                                         {
+                                             "process":  "msedgewebview2",
+                                             "count":  6,
+                                             "ram_mb":  476.18
+                                         },
+                                         {
+                                             "process":  "python",
+                                             "count":  2,
+                                             "ram_mb":  110.32
+                                         },
+                                         {
+                                             "process":  "conhost",
+                                             "count":  1,
+                                             "ram_mb":  7.05
+                                         }
+                                     ]
+                   },
+                   {
+                       "stage":  "3_capturing_balanced_with_preview",
+                       "process_count":  10,
+                       "cpu_avg_pct":  1,
+                       "ram_avg_mb":  674.7,
+                       "processes":  [
+                                         {
+                                             "process":  "nexa-ai-player",
+                                             "count":  1,
+                                             "ram_mb":  81.67
+                                         },
+                                         {
+                                             "process":  "msedgewebview2",
+                                             "count":  6,
+                                             "ram_mb":  473.63
+                                         },
+                                         {
+                                             "process":  "python",
+                                             "count":  2,
+                                             "ram_mb":  110.32
+                                         },
+                                         {
+                                             "process":  "conhost",
+                                             "count":  1,
+                                             "ram_mb":  7.05
+                                         }
+                                     ]
+                   },
+                   {
+                       "stage":  "4_post_stop_capture_ended",
+                       "process_count":  10,
+                       "cpu_avg_pct":  0.23,
+                       "ram_avg_mb":  623.1,
+                       "processes":  [
+                                         {
+                                             "process":  "nexa-ai-player",
+                                             "count":  1,
+                                             "ram_mb":  44.73
+                                         },
+                                         {
+                                             "process":  "msedgewebview2",
+                                             "count":  6,
+                                             "ram_mb":  430.68
+                                         },
+                                         {
+                                             "process":  "python",
+                                             "count":  2,
+                                             "ram_mb":  110.27
+                                         },
+                                         {
+                                             "process":  "conhost",
+                                             "count":  1,
+                                             "ram_mb":  7.05
+                                         }
+                                     ]
+                   }
+               ]
+}

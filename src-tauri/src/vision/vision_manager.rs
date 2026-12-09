@@ -1148,7 +1148,7 @@ mod tests {
         wm.select(&id).expect("select");
         let cap_provider = Arc::new(MockCaptureProvider::new(MockCaptureConfig::default()));
         let cm = Arc::new(CaptureManager::with_provider(wm.clone(), cap_provider));
-        cm.start(&id, None, true).expect("start capture");
+        cm.start_without_admission_for_tests(&id, None, true).expect("start capture");
         cm.tick();
         (wm, cm, id)
     }
@@ -1273,7 +1273,7 @@ mod tests {
         wm.select(&ids[0]).expect("select A");
         let cap_provider = Arc::new(MockCaptureProvider::new(MockCaptureConfig::default()));
         let cm = Arc::new(CaptureManager::with_provider(wm.clone(), cap_provider));
-        cm.start(&ids[0], None, true).expect("start capture");
+        cm.start_without_admission_for_tests(&ids[0], None, true).expect("start capture");
         cm.tick();
         (wm, cm, ids[0].clone(), ids[1].clone())
     }

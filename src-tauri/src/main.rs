@@ -422,7 +422,7 @@ fn capture_start(
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::capture::CaptureManager>>,
     window_id: String,
-    config: Option<crate::capture::CaptureConfig>,
+    _config: Option<crate::capture::CaptureConfig>,
     authorized: bool,
     admission_id: Option<String>,
 ) -> NativeResult<crate::capture::CaptureSessionInfo> {
