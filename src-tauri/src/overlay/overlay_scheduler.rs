@@ -11,7 +11,7 @@
 //! tratadas por eventos, independentemente deste agendamento (§16).
 
 use super::overlay_types::{OverlaySnapshot, MAX_UPDATE_HZ_EXTREME};
-use crate::capture::CaptureProfile;
+use crate::capture::capture_types::CaptureProfile;
 use std::time::{Duration, Instant};
 
 /// Frequência máxima de atualização do overlay por perfil (§16).
@@ -129,7 +129,7 @@ impl OverlayScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capture::CaptureProfile;
+    use crate::capture::capture_types::CaptureProfile;
 
     fn snapshot(seq: u64) -> OverlaySnapshot {
         OverlaySnapshot {

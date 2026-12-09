@@ -19,18 +19,9 @@ import { isTauriRuntime } from "@/shared/backendBridge";
 import { OverlayControls } from "@/components/overlay/OverlayControls";
 import { OverlaySettings } from "@/components/overlay/OverlaySettings";
 import { OverlayPreview } from "@/components/overlay/OverlayPreview";
+import { OverlayContainer } from "@/components/overlay/OverlayContainer";
+import { appearanceToCoreConfig, coreConfigToAppearance, coreModeToViewMode, diagnosticsToView, initialAppearance, sessionToView, snapshotToCaptureView, snapshotToHardwareView, snapshotToResourceView, statusToPerformanceView, viewModeToCoreMode } from "@/components/overlay/overlayAdapter";
 import { OverlayDiagnostics } from "@/components/overlay/OverlayDiagnostics";
-import {
-  appearanceToCoreConfig,
-  coreConfigToAppearance,
-  coreModeToViewMode,
-  diagnosticsToView,
-  initialAppearance,
-  snapshotToCaptureView,
-  snapshotToResourceView,
-  statusToPerformanceView,
-  viewModeToCoreMode,
-} from "@/components/overlay/overlayAdapter";
 import {
   OVERLAY_STATE_LABELS,
   formatHz,
@@ -38,12 +29,8 @@ import {
   type OverlayMode as ViewMode,
 } from "@/components/overlay/overlayTypes";
 import { maxOverlayUpdateHz } from "@/types/overlay";
-import type { CaptureProfile } from "@/types/capture";
-
 /**
- * Fase 09 — Overlay Management (PDF, seção 22).
- *
- * Página da janela principal para configurar a janela flutuante,
+ * Página de gerenciamento do Overlay.
  * acompanhar seu estado e visualizar o layout antes da ativação.
  *
  * Seções obrigatórias: Status, Source, Layout Preview, Controls,
@@ -54,6 +41,13 @@ import type { CaptureProfile } from "@/types/capture";
  */
 export function OverlayPage() {
   const manager = useOverlayManager();
+  // overlay-live-poll: atualiza telemetria em tempo real no painel quando ativo
+  useEffect(() => {
+    const iv = window.setInterval(() => {
+      void manager.refresh();
+    }, 1000);
+    return () => window.clearInterval(iv);
+  }, [manager]);
   const isDesktop = isTauriRuntime();
 
   const available = useOverlayStore((s) => s.available);
@@ -235,9 +229,37 @@ export function OverlayPage() {
         </Panel>
       </div>
 
-      <Panel title="Layout Preview" icon={LayoutGrid}>
+            <Panel
+        title={session ? "Telemetria ao Vivo (Overlay Ativo)" : "Layout Preview"}
+        icon={LayoutGrid}
+        action={
+          session ? (
+            <Status tone={overlayState === "VISIBLE" ? "ok" : "warn"}>{overlayState === "VISIBLE" ? "LIVE · TEMPO REAL" : "SUSPENSO · JANELA MINIMIZADA"}</Status>
+          ) : undefined
+        }
+      >
         <div className="panel-body">
-          <OverlayPreview appearance={appearance} />
+          {session ? (
+            <OverlayContainer
+              mode={viewMode}
+              appearance={appearance}
+              state={overlayState}
+              capture={snapshotToCaptureView(latestSnapshot, session, {
+                requested: captureRequested.profile,
+                effective: captureEffective.profile,
+              })}
+              hardware={snapshotToHardwareView(latestSnapshot)}
+              performance={statusToPerformanceView(status)}
+              resource={snapshotToResourceView(latestSnapshot, status, telemetryUnavailable, {
+                requested: captureRequested.profile,
+                effective: captureEffective.profile,
+              })}
+              session={sessionToView(session)}
+              diagnostics={diagnosticsToView(diagnostics, overlayState, discardedEvents)}
+            />
+          ) : (
+            <OverlayPreview appearance={appearance} />
+          )}
         </div>
       </Panel>
 
@@ -272,6 +294,7 @@ export function OverlayPage() {
                 if (!win) return;
                 void manager.start(win.window_id, configRequested, true);
               }}
+              onShow={() => void manager.show()}
               onHide={() => void manager.hide()}
               onStop={() => void manager.stop()}
               onModeChange={onModeChange}

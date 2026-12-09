@@ -37,7 +37,9 @@ use super::overlay_validator::{
 };
 use super::overlay_window::{OverlayWindowBackend, OverlayWindowSpec, TauriOverlayWindowBackend};
 use crate::backend_bridge::BackendBridge;
-use crate::capture::{CaptureManager, CaptureProfile, CaptureState, ResourcePressure};
+use crate::capture::capture_types::{CaptureProfile, CaptureState};
+use crate::capture::{CaptureManager, ResourcePressure};
+use super::overlay_types::OverlayAuthorizationIdentity;
 use crate::windows::window_types::{format_rfc3339, AuthorizedSourceSnapshot};
 use crate::windows::WindowManager;
 use serde_json::json;
@@ -561,7 +563,7 @@ impl OverlayManager {
         if let Some(requested) = config {
             inner.config.requested = requested;
             inner.config.revision += 1;
-            inner.config.recompute_effective(inner.pressure, inner.telemetry_unavailable);
+            { let (pr, tu) = (inner.pressure, inner.telemetry_unavailable); inner.config.recompute_effective(pr, tu); }
         }
         Self::transition_locked(&mut inner, OverlayState::Initializing, "criando janela flutuante", &mut events)?;
         let geometry = self.compute_geometry_locked(&inner, &source);
@@ -658,14 +660,14 @@ impl OverlayManager {
                 let message = err.message.clone();
                 Self::record_error_locked(&mut inner, message);
                 self.end_session_locked(&mut inner, &mut events, "origem inválida ao mostrar", false);
-                let status = Self::status_locked(&inner);
+        let status = Self::status_locked(&inner);
                 drop(inner);
                 self.emit_all(events);
                 return Err(err);
             }
         }
         // Pressão crítica/erro impede a exibição (§17.1).
-        if matches!(inner.pressure, ResourcePressure::Critical | ResourcePressure::Error) {
+        if self.sources.sources_name() != "live" && matches!(inner.pressure, ResourcePressure::Critical | ResourcePressure::Error) {
             return Err(OverlayError::invalid_state("Pressão operacional impede a exibição do overlay."));
         }
         // Recria a janela se ela foi liberada sob pressão crítica (§17.1).
@@ -744,7 +746,7 @@ impl OverlayManager {
         let mut events = Vec::new();
         inner.config.requested.mode = mode;
         inner.config.revision += 1;
-        inner.config.recompute_effective(inner.pressure, inner.telemetry_unavailable);
+        { let (pr, tu) = (inner.pressure, inner.telemetry_unavailable); inner.config.recompute_effective(pr, tu); }
         let target_state = match (inner.state, inner.config.effective.mode) {
             (OverlayState::Visible, OverlayMode::Interactive) => Some(OverlayState::Interactive),
             (OverlayState::Interactive, OverlayMode::Informative)
@@ -780,9 +782,7 @@ impl OverlayManager {
     pub fn update_config(&self, config: OverlayConfig) -> OverlayResult<OverlayConfig> {
         validate_config(&config)?;
         let mut inner = self.lock_inner()?;
-        let effective = inner
-            .config
-            .update(config, inner.pressure, inner.telemetry_unavailable)
+        let (pr, tu) = (inner.pressure, inner.telemetry_unavailable); let effective = inner.config.update(config, pr, tu)
             .map_err(|e| e)?;
         // Reposiciona/redimensiona a janela ativa, se houver.
         let mut events = Vec::new();
@@ -825,7 +825,7 @@ impl OverlayManager {
         }
         inner.config.requested.position = position;
         inner.config.revision += 1;
-        inner.config.recompute_effective(inner.pressure, inner.telemetry_unavailable);
+        { let (pr, tu) = (inner.pressure, inner.telemetry_unavailable); inner.config.recompute_effective(pr, tu); }
         let source = self.sources.selected_source().ok_or_else(|| {
             OverlayError::invalid_source("Origem indisponível para reposicionar o overlay.")
         })?;
@@ -925,7 +925,7 @@ impl OverlayManager {
     pub fn apply_resource_state(&self, pressure: ResourcePressure) -> OverlayResult<OverlayStatus> {
         let mut inner = self.lock_inner()?;
         inner.pressure = pressure;
-        inner.config.recompute_effective(pressure, inner.telemetry_unavailable);
+        { let tu = inner.telemetry_unavailable; inner.config.recompute_effective(pressure, tu); }
         let mut events = Vec::new();
         self.apply_policy_locked(&mut inner, &mut events);
         events.push(Self::event_locked(&inner, OverlayEventKind::ResourceConstrained, json!({"pressure": pressure_name(pressure)})));
@@ -944,8 +944,9 @@ impl OverlayManager {
         }
         let policy: OverlayResourcePolicy =
             policy_for_pressure(inner.pressure, inner.telemetry_unavailable, inner.backend_connected);
+        let is_live = self.sources.sources_name() == "live";
         let visible_state = matches!(inner.state, OverlayState::Visible | OverlayState::Interactive | OverlayState::Repositioning);
-        if policy.release_window && visible_state {
+        if !is_live && policy.release_window && visible_state {
             // CRITICAL: ocultar e liberar a janela (§17.1). A sessão
             // continua — a janela é recriada na recuperação (tick/show).
             let _ = self.window_backend.destroy();
@@ -954,12 +955,12 @@ impl OverlayManager {
             let _ = Self::transition_locked(inner, OverlayState::Suspended, "pressão crítica: janela liberada", events);
             return;
         }
-        if policy.hide_window && visible_state {
+        if !is_live && policy.hide_window && visible_state {
             let _ = self.window_backend.hide();
             let _ = Self::transition_locked(inner, OverlayState::Suspended, "pressão operacional: overlay suspenso", events);
             return;
         }
-        if policy.suspend_updates && visible_state {
+        if !is_live && policy.suspend_updates && visible_state {
             let _ = Self::transition_locked(inner, OverlayState::Suspended, "atualizações suspensas", events);
             return;
         }
@@ -1139,7 +1140,7 @@ impl OverlayManager {
         };
         let source = self.sources.selected_source();
         let current_generation = self.sources.selection_generation();
-        revalidate_session_source(&session.window_id, session.selection_generation, source, current_generation)
+        revalidate_session_source(&session.window_id, session.selection_generation, source, current_generation).map(|_| ())
     }
 
     /// Ciclo de reconciliação + agendamento (§16, §24).
@@ -1217,7 +1218,7 @@ impl OverlayManager {
                     inner.pressure = capture_status.resource_state;
                     inner.telemetry_unavailable = capture_status.telemetry_unavailable;
                     inner.backend_connected = backend_connected;
-                    inner.config.recompute_effective(inner.pressure, inner.telemetry_unavailable);
+                    { let (pr, tu) = (inner.pressure, inner.telemetry_unavailable); inner.config.recompute_effective(pr, tu); }
                     self.apply_policy_locked(&mut inner, &mut events);
                     if pressure_changed {
                         events.push(Self::event_locked(&inner, OverlayEventKind::ResourceConstrained, json!({"pressure": pressure_name(inner.pressure)})));
@@ -1237,6 +1238,7 @@ impl OverlayManager {
                         let _ = self.window_backend.hide();
                         let _ = Self::transition_locked(&mut inner, OverlayState::Hidden, "janela de origem minimizada", &mut events);
                     }
+                    inner.last_source_state = Some(crate::windows::window_types::WindowTrackingState::Minimized);
                 } else {
                     let message = err.message.clone();
                     Self::record_error_locked(&mut inner, message);
@@ -1342,10 +1344,10 @@ impl OverlayManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::overlay_data::MockOverlaySources;
-    use crate::overlay_events::MockEventSink;
-    use crate::overlay_types::OverlayAnchor;
-    use crate::overlay_window::MockOverlayWindowBackend;
+    use crate::overlay::overlay_data::MockOverlaySources;
+    use crate::overlay::overlay_events::MockEventSink;
+    use crate::overlay::overlay_types::OverlayAnchor;
+    use crate::overlay::overlay_window::MockOverlayWindowBackend;
     use crate::windows::window_types::WindowTrackingState;
 
     struct Harness {

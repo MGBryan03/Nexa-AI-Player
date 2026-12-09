@@ -159,7 +159,11 @@ export const OverlayCapabilitiesSchema = z.object({
 });
 
 export const OverlayHardwareMetricsSchema = z.object({
+  cpu_name: z.string().nullable().optional(),
+    cpu_name: z.string().nullable().optional(),
   cpu_percent: z.number().nullable(),
+  gpu_name: z.string().nullable().optional(),
+    gpu_name: z.string().nullable().optional(),
   gpu_percent: z.number().nullable(),
   ram_percent: z.number().nullable(),
   ram_used_mb: z.number().nullable(),

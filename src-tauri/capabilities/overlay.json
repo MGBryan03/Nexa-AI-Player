@@ -1,1 +1,11 @@
-{"$schema":"../gen/schemas/desktop-schema.json","description":"Floating overlay window only: receives overlay events; does not inherit main window permissions.","identifier":"overlay","permissions":["core:event:allow-listen","core:event:allow-unlisten"],"windows":["overlay"]}
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay",
+  "description": "Floating overlay window only; read-only overlay status, config, snapshot and diagnostics.",
+  "windows": ["overlay"],
+  "permissions": [
+    "allow-desktop-services",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

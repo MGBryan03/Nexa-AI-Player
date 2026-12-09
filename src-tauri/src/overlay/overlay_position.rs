@@ -19,7 +19,7 @@ use crate::windows::window_geometry::{dpi_scale_factor, logical_to_physical, phy
 use crate::windows::window_types::MonitorInfo;
 
 /// Área útil de um monitor em pixels lógicos (coordenadas globais).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WorkArea {
     pub x: i32,
     pub y: i32,
@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(x, area.x + 12);
         assert_eq!(y, area.y + 12);
         // O ponto pertence ao monitor secundário, não ao principal.
-        let found = monitor_for_point(&monitors(), x, y).expect("ponto no secundário");
+        let list = monitors(); let found = monitor_for_point(&list, x, y).expect("ponto no secundário");
         assert_eq!(found.monitor_id, "DISPLAY2");
     }
 

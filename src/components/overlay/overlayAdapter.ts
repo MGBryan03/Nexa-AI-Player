@@ -131,9 +131,9 @@ export function snapshotToHardwareView(
   return {
     // O snapshot não carrega os nomes dos modelos de CPU/GPU — a vista
     // exibe N/D para eles (ver relatório da Fase 09, limitações).
-    cpuModel: null,
+    cpuModel: hw?.cpu_name ?? null,
     cpuPercent: hw?.cpu_percent ?? null,
-    gpuModel: null,
+    gpuModel: hw?.gpu_name ?? null,
     gpuPercent: hw?.gpu_percent ?? null,
     ramUsedMb: hw?.ram_used_mb ?? null,
     ramTotalMb: hw?.ram_total_mb ?? null,

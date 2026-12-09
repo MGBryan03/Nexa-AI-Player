@@ -89,10 +89,10 @@ impl OverlayWindowBackend for TauriOverlayWindowBackend {
             WebviewUrl::App("/floating-overlay".into()),
         )
         .title(spec.title.clone())
-        .inner_size(LogicalSize::new(size.width as f64, size.height as f64))
-        .min_inner_size(LogicalSize::new(MIN_OVERLAY_WIDTH as f64, MIN_OVERLAY_HEIGHT as f64))
-        .max_inner_size(LogicalSize::new(MAX_OVERLAY_WIDTH as f64, MAX_OVERLAY_HEIGHT as f64))
-        .position(LogicalPosition::new(spec.x as f64, spec.y as f64))
+        .inner_size(size.width as f64, size.height as f64)
+        .min_inner_size(MIN_OVERLAY_WIDTH as f64, MIN_OVERLAY_HEIGHT as f64)
+        .max_inner_size(MAX_OVERLAY_WIDTH as f64, MAX_OVERLAY_HEIGHT as f64)
+        .position(spec.x as f64, spec.y as f64)
         .resizable(true)
         .decorations(false)
         .transparent(true)
@@ -145,7 +145,7 @@ impl OverlayWindowBackend for TauriOverlayWindowBackend {
         // sem foco e `show()` não a foca no modo informativo; o modo
         // interativo foca explicitamente via `focus()`).
         if focusable {
-            self.with_window(|w| w.focus())
+            self.with_window(|w| w.set_focus())
         } else {
             Ok(())
         }

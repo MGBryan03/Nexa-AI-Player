@@ -50,8 +50,16 @@ export function FloatingOverlayPage() {
 
   // Carrega o estado vigente ao abrir a janela flutuante (o Rust é a
   // fonte de verdade; eventos posteriores chegam pela assinatura do hook).
-  useEffect(() => {
+    useEffect(() => {
     void manager.refresh();
+    const t1 = window.setTimeout(() => void manager.refresh(), 250);
+    const t2 = window.setTimeout(() => void manager.refresh(), 800);
+    const iv = window.setInterval(() => void manager.refresh(), 1000);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      window.clearInterval(iv);
+    };
   }, [manager]);
 
   if (!isDesktop) {

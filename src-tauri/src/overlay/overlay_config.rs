@@ -62,7 +62,7 @@ impl OverlayConfigStore {
         match pressure {
             // DEGRADED: interface compacta (§17.1).
             ResourcePressure::Degraded => {
-                effective.mode = OverlayMode::Compact;
+                // Mantém o modo solicitado pelo usuário para exibir todos os painéis em tempo real
                 effective.animations = "none".to_string();
             }
             // CONSTRAINED / RECOVERING: efeitos reduzidos.

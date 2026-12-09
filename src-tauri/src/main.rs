@@ -805,26 +805,64 @@ fn overlay_error(err: crate::overlay::overlay_errors::OverlayError) -> NativeErr
     }
 }
 
+fn check_overlay_reader(window: &tauri::WebviewWindow) -> NativeResult<()> {
+    let l = window.label();
+    if l != "main" && l != "overlay" {
+        return Err(NativeError::invalid("Acesso restrito ao overlay."));
+    }
+    Ok(())
+}
+fn overlay_status_json(
+    manager: &crate::overlay::OverlayManager,
+    wm: &crate::windows::window_manager::WindowManager,
+) -> Value {
+    let st = manager.get_status();
+    let diag = manager.get_diagnostics();
+    let (_, eff_cfg) = manager.get_config();
+    let geom = if st.state.is_active() {
+        Some(crate::overlay::OverlayGeometry {
+            x: eff_cfg.position.offset_x,
+            y: eff_cfg.position.offset_y,
+            width: 340,
+            height: 260,
+            monitor_id: diag.current_monitor_id.clone(),
+            dpi: diag.dpi,
+            scale_factor: diag.scale_factor,
+            geometry_revision: st.session.as_ref().map(|s| s.geometry_revision).unwrap_or(0),
+        })
+    } else {
+        None
+    };
+    let eff_hz = if diag.effective_update_hz > 0.0 { Some(diag.effective_update_hz) } else { None };
+    let reason = diag
+        .event_history
+        .last()
+        .map(|t| t.reason.clone())
+        .unwrap_or_else(|| "Overlay inativo.".to_string());
+    crate::overlay::overlay_ipc_adapter::status_to_ipc(&st, geom.as_ref(), eff_hz, &reason, wm)
+}
+
 #[tauri::command]
 fn overlay_get_capabilities(
     window: tauri::WebviewWindow,
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::overlay::OverlayManager>>,
-) -> NativeResult<crate::overlay::OverlayCapabilities> {
-    check_main(&window)?;
+) -> NativeResult<Value> {
+    check_overlay_reader(&window)?;
     ready(&runtime)?;
-    Ok(manager.capabilities())
+    let caps = manager.capabilities();
+    Ok(crate::overlay::overlay_ipc_adapter::capabilities_to_ipc(&caps, false))
 }
 
-#[tauri::command]
-fn overlay_start(
+#[tauri::command(rename_all = "snake_case")]
+async fn overlay_start(
     window: tauri::WebviewWindow,
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::overlay::OverlayManager>>,
     window_id: String,
     authorized: bool,
-    config: Option<crate::overlay::OverlayConfig>,
-) -> NativeResult<crate::overlay::OverlaySession> {
+    config: Option<Value>,
+) -> NativeResult<Value> {
     check_main(&window)?;
     ready(&runtime)?;
     if !manager.capabilities().supported {
@@ -833,52 +871,65 @@ fn overlay_start(
     if window_id.trim().is_empty() {
         return Err(NativeError::invalid("Identificador da janela não pode estar vazio."));
     }
-    manager.start(&window_id, authorized, config).map_err(overlay_error)
+    let (cur_req, _) = manager.get_config();
+    let parsed_cfg = match config {
+        Some(v) if !v.is_null() => Some(crate::overlay::overlay_ipc_adapter::config_from_ipc(&v, &cur_req).map_err(overlay_error)?),
+        _ => None,
+    };
+    let session = manager.start(&window_id, authorized, parsed_cfg).map_err(overlay_error)?;
+    Ok(crate::overlay::overlay_ipc_adapter::session_to_ipc(&session))
 }
 
 #[tauri::command]
-fn overlay_stop(
+async fn overlay_stop(
     window: tauri::WebviewWindow,
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::overlay::OverlayManager>>,
-) -> NativeResult<crate::overlay::OverlayStatus> {
+) -> NativeResult<Value> {
     check_main(&window)?;
     ready(&runtime)?;
-    manager.stop().map_err(overlay_error)
+    let _ = manager.stop().map_err(overlay_error)?;
+    Ok(json!({ "ok": true }))
 }
 
 #[tauri::command]
-fn overlay_show(
+async fn overlay_show(
     window: tauri::WebviewWindow,
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::overlay::OverlayManager>>,
-) -> NativeResult<crate::overlay::OverlayStatus> {
+    wm: State<'_, Arc<crate::windows::window_manager::WindowManager>>,
+) -> NativeResult<Value> {
     check_main(&window)?;
     ready(&runtime)?;
-    manager.show().map_err(overlay_error)
+    let _ = manager.show().map_err(overlay_error)?;
+    Ok(overlay_status_json(manager.inner(), wm.inner()))
 }
 
 #[tauri::command]
-fn overlay_hide(
+async fn overlay_hide(
     window: tauri::WebviewWindow,
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::overlay::OverlayManager>>,
-) -> NativeResult<crate::overlay::OverlayStatus> {
+    wm: State<'_, Arc<crate::windows::window_manager::WindowManager>>,
+) -> NativeResult<Value> {
     check_main(&window)?;
     ready(&runtime)?;
-    manager.hide().map_err(overlay_error)
+    let _ = manager.hide().map_err(overlay_error)?;
+    Ok(overlay_status_json(manager.inner(), wm.inner()))
 }
 
 #[tauri::command]
-fn overlay_set_mode(
+async fn overlay_set_mode(
     window: tauri::WebviewWindow,
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::overlay::OverlayManager>>,
+    wm: State<'_, Arc<crate::windows::window_manager::WindowManager>>,
     mode: crate::overlay::OverlayMode,
-) -> NativeResult<crate::overlay::OverlayStatus> {
-    check_main(&window)?;
+) -> NativeResult<Value> {
+    check_overlay_reader(&window)?;
     ready(&runtime)?;
-    manager.set_mode(mode).map_err(overlay_error)
+    let _ = manager.set_mode(mode).map_err(overlay_error)?;
+    Ok(overlay_status_json(manager.inner(), wm.inner()))
 }
 
 #[tauri::command]
@@ -886,22 +937,25 @@ fn overlay_get_status(
     window: tauri::WebviewWindow,
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::overlay::OverlayManager>>,
-) -> NativeResult<crate::overlay::OverlayStatus> {
-    check_main(&window)?;
+    wm: State<'_, Arc<crate::windows::window_manager::WindowManager>>,
+) -> NativeResult<Value> {
+    check_overlay_reader(&window)?;
     ready(&runtime)?;
-    Ok(manager.get_status())
+    Ok(overlay_status_json(manager.inner(), wm.inner()))
 }
-
 #[tauri::command]
 fn overlay_get_config(
     window: tauri::WebviewWindow,
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::overlay::OverlayManager>>,
 ) -> NativeResult<Value> {
-    check_main(&window)?;
+    check_overlay_reader(&window)?;
     ready(&runtime)?;
     let (requested, effective) = manager.get_config();
-    Ok(json!({ "requested": requested, "effective": effective }))
+    Ok(json!({
+        "requested": crate::overlay::overlay_ipc_adapter::config_to_ipc(&requested),
+        "effective": crate::overlay::overlay_ipc_adapter::config_to_ipc(&effective),
+    }))
 }
 
 #[tauri::command]
@@ -909,23 +963,30 @@ fn overlay_update_config(
     window: tauri::WebviewWindow,
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::overlay::OverlayManager>>,
-    config: crate::overlay::OverlayConfig,
-) -> NativeResult<crate::overlay::OverlayConfig> {
+    config: Value,
+) -> NativeResult<Value> {
     check_main(&window)?;
     ready(&runtime)?;
-    manager.update_config(config).map_err(overlay_error)
+    let (cur_req, _) = manager.get_config();
+    let rust_cfg = crate::overlay::overlay_ipc_adapter::config_from_ipc(&config, &cur_req).map_err(overlay_error)?;
+    let eff = manager.update_config(rust_cfg).map_err(overlay_error)?;
+    Ok(crate::overlay::overlay_ipc_adapter::config_to_ipc(&eff))
 }
 
 #[tauri::command]
-fn overlay_set_position(
+async fn overlay_set_position(
     window: tauri::WebviewWindow,
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::overlay::OverlayManager>>,
-    position: crate::overlay::OverlayPosition,
-) -> NativeResult<crate::overlay::OverlayGeometry> {
+    wm: State<'_, Arc<crate::windows::window_manager::WindowManager>>,
+    position: Value,
+) -> NativeResult<Value> {
     check_main(&window)?;
     ready(&runtime)?;
-    manager.set_position(position).map_err(overlay_error)
+    let (cur_req, eff_cfg) = manager.get_config();
+    let rust_pos = crate::overlay::overlay_ipc_adapter::position_from_ipc(&position, &cur_req.position).map_err(overlay_error)?;
+    let geom = manager.set_position(rust_pos).map_err(overlay_error)?;
+    Ok(crate::overlay::overlay_ipc_adapter::geometry_to_ipc(&geom, &eff_cfg, wm.inner()))
 }
 
 #[tauri::command]
@@ -933,10 +994,14 @@ fn overlay_get_snapshot(
     window: tauri::WebviewWindow,
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::overlay::OverlayManager>>,
-) -> NativeResult<Option<crate::overlay::OverlaySnapshot>> {
-    check_main(&window)?;
+) -> NativeResult<Value> {
+    check_overlay_reader(&window)?;
     ready(&runtime)?;
-    Ok(manager.get_snapshot())
+    manager.tick();
+    let snap = manager
+        .get_snapshot()
+        .ok_or_else(|| NativeError::invalid("Nenhum snapshot de overlay disponível."))?;
+    Ok(crate::overlay::overlay_ipc_adapter::snapshot_to_ipc(&snap))
 }
 
 #[tauri::command]
@@ -944,10 +1009,10 @@ fn overlay_get_authorization_identity(
     window: tauri::WebviewWindow,
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::overlay::OverlayManager>>,
-) -> NativeResult<Option<crate::overlay::OverlayAuthorizationIdentity>> {
-    check_main(&window)?;
+) -> NativeResult<Value> {
+    check_overlay_reader(&window)?;
     ready(&runtime)?;
-    Ok(manager.current_authorization_identity())
+    serde_json::to_value(manager.current_authorization_identity()).map_err(|e| NativeError::io(&e.to_string()))
 }
 
 #[tauri::command]
@@ -955,10 +1020,12 @@ fn overlay_get_diagnostics(
     window: tauri::WebviewWindow,
     runtime: State<'_, Runtime>,
     manager: State<'_, Arc<crate::overlay::OverlayManager>>,
-) -> NativeResult<crate::overlay::OverlayDiagnostics> {
-    check_main(&window)?;
+    wm: State<'_, Arc<crate::windows::window_manager::WindowManager>>,
+) -> NativeResult<Value> {
+    check_overlay_reader(&window)?;
     ready(&runtime)?;
-    Ok(manager.get_diagnostics())
+    let diag = manager.get_diagnostics();
+    Ok(crate::overlay::overlay_ipc_adapter::diagnostics_to_ipc(&diag, wm.inner()))
 }
 
 fn main() {
@@ -966,6 +1033,7 @@ fn main() {
         .setup(|app| {
             let disk = DiskStorage::initialize(app.path().app_local_data_dir()?, app.path().app_log_dir()?, app.path().app_cache_dir()?).map_err(|e| std::io::Error::other(e.message))?;
             let preferences = disk.window_preferences().map_err(|e| std::io::Error::other(e.message))?;
+            let overlay_prefs_path = disk.config_path("overlay.json").ok();
             // Invalid records abort startup without overwriting user files.
             disk.read_all().map_err(|e| std::io::Error::other(e.message))?;
             if let Some(window) = app.get_webview_window("main") { restore_geometry(&window,&preferences)?; }
@@ -981,7 +1049,7 @@ fn main() {
             // (identidade, geometria, disponibilidade) e do provedor WGC.
             // Fora do Windows responde com erro controlado de plataforma
             // sem suporte.
-            let capture_manager = Arc::new(crate::capture::CaptureManager::new(window_manager));
+            let capture_manager = Arc::new(crate::capture::CaptureManager::new(window_manager.clone()));
             capture_manager.set_app_handle(app.handle().clone());
             capture_manager.start_background_tasks();
             app.manage(capture_manager.clone());
@@ -1010,7 +1078,7 @@ fn main() {
                 Some(Arc::new(bridge.clone())),
                 app.handle().clone(),
             ));
-            if let Ok(path) = disk.config_path("overlay.json") {
+            if let Some(path) = overlay_prefs_path {
                 overlay_manager.set_prefs_path(path);
             }
             overlay_manager.load_prefs();

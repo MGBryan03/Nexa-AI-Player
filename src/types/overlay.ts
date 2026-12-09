@@ -204,7 +204,9 @@ export interface OverlayCapabilities {
 
 /** Seção 13 — métricas de hardware do snapshot (todas anuláveis). */
 export interface OverlayHardwareMetrics {
+  cpu_name?: string | null;
   cpu_percent: number | null;
+  gpu_name?: string | null;
   gpu_percent: number | null;
   ram_percent: number | null;
   ram_used_mb: number | null;

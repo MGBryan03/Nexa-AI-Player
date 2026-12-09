@@ -1,4 +1,4 @@
-import { EyeOff, LayoutGrid, Play, Square } from "lucide-react";
+import { Eye, EyeOff, LayoutGrid, Play, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { OVERLAY_MODE_LABELS } from "./overlayTypes";
 import type { OverlayMode, OverlayStateValue } from "./overlayTypes";
@@ -18,6 +18,7 @@ export function OverlayControls({
   canStart,
   busy,
   onStart,
+  onShow,
   onHide,
   onStop,
   onModeChange,
@@ -28,11 +29,13 @@ export function OverlayControls({
   canStart: boolean;
   busy: boolean;
   onStart: () => void;
+  onShow?: () => void;
   onHide: () => void;
   onStop: () => void;
   onModeChange: (mode: OverlayMode) => void;
 }) {
   const isVisible = state === "VISIBLE" || state === "INTERACTIVE";
+  const isHiddenOrSuspended = state === "HIDDEN" || state === "SUSPENDED";
   const isActive =
     state !== null &&
     state !== "IDLE" &&
@@ -46,6 +49,9 @@ export function OverlayControls({
       <div className="flex flex-wrap gap-2">
         <Button size="sm" disabled={!canStart || busy} onClick={onStart}>
           <Play /> Iniciar overlay
+        </Button>
+        <Button variant="outline" size="sm" disabled={!isHiddenOrSuspended || busy || !onShow} onClick={onShow}>
+          <Eye /> Exibir
         </Button>
         <Button variant="outline" size="sm" disabled={!isVisible || busy} onClick={onHide}>
           <EyeOff /> Ocultar

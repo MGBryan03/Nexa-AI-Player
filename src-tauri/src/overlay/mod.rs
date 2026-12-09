@@ -18,6 +18,7 @@
 //! `capabilities/overlay.json`).
 
 pub mod overlay_config;
+pub mod overlay_ipc_adapter;
 pub mod overlay_data;
 pub mod overlay_errors;
 pub mod overlay_events;
