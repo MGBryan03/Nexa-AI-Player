@@ -171,3 +171,22 @@ Ver `docs/relatorio-fase-08.md` (adendo da v0.8.6, seção 20) — o que mudou p
 | Balanced | 640×640 | 30 | 24,17 FPS | **29,99 FPS** | **3,32 ms** | **+1,38 p.p.** | **+40,57 MB** |
 | High | 640×640 | 45 | 24,10 FPS | **37,03 FPS** | **3,42 ms** | **+1,58 p.p.** | **+38,77 MB** |
 | Extreme | 960×960 | 60 (exp.) | 16,88 FPS | **36,11 FPS** | **5,11 ms** | **+1,89 p.p.** | **+42,22 MB** |
+
+### Benchmark Nativo WGC Completo — 75 Minutos (Release, Estabilidade Contínua de 30 Minutos)
+
+- **Artefato bruto:** docs/benchmark-fase-08-windows-full.json
+- **Inicialização (start até o 1º quadro WGC):** **184,58 ms** (meta: < 2.000 ms)
+- **Total de quadros processados em 75 minutos:** **105.961 quadros**
+- **Estabilidade contínua de 30 minutos (1.800,0 s em Balanced 640×640):** **54.000 quadros** (29,98 FPS processados, 3,37 ms latência, +1,28 p.p. CPU, +29,20 MB Δ RAM — zero crescimento de memória entre 10 min e 30 min)
+- **Sessões abandonadas em todo o ciclo de 75 min:** **0**
+
+| Cenário | Duração | Limite | FPS alvo | FPS proc. (Release) | Latência proc. | CPU adicional | Δ RAM vs inativo | Sessões abandonadas |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| Nexa aberto, captura inativa | 5 min (300 s) | — | — | — | — | — (0,01%) | 0,00 MB (9,46 MB) | 0 |
+| Perfil Minimal | 5 min (300 s) | 320×320 | 10 | **10,00 FPS** | **1,78 ms** | **+0,28 p.p.** | **+24,86 MB** (34,32 MB) | 0 |
+| Perfil Low | 10 min (600 s) | 416×416 | 15 | **15,01 FPS** | **2,29 ms** | **+0,46 p.p.** | **+25,52 MB** (34,98 MB) | 0 |
+| Perfil Balanced | 10 min (600 s) | 640×640 | 30 | **30,00 FPS** | **3,35 ms** | **+1,30 p.p.** | **+29,16 MB** (38,63 MB) | 0 |
+| Perfil High | 5 min (300 s) | 640×640 | 45 | **36,59 FPS** | **3,39 ms** | **+1,53 p.p.** | **+28,65 MB** (38,11 MB) | 0 |
+| Perfil Extreme | 5 min (300 s) | 960×960 | 60 (exp.) | **36,93 FPS** | **5,13 ms** | **+2,13 p.p.** | **+31,61 MB** (41,07 MB) | 0 |
+| Estabilidade em Balanced | 30 min (1.800 s) | 640×640 | 30 | **29,98 FPS** | **3,37 ms** | **+1,28 p.p.** | **+29,20 MB** (38,66 MB) | 0 |
+| Captura encerrada | 5 min (300 s) | — | — | — | — | — (0,01%) | +12,46 MB (21,93 MB) | 0 |
