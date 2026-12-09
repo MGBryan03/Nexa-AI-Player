@@ -684,6 +684,28 @@ fn capture_set_resource_budget(
     // genérico — descarte ou rejeição nunca mais parecem sucesso.
     // Fase 08.5 (item 7): `admission_id` vincula a concessão pré-sessão
     // à tentativa única de admissão negociada antes de `capture_start`.
+    //
+    // Fase 09.1 (§9) — POR QUE esta concessão NÃO é repassada ao
+    // overlay: ela pertence ao consumidor `visual_capture`, não ao
+    // `floating_overlay` (estimativa própria de 50 MiB). Repassar o
+    // orçamento da captura como se fosse do overlay seria afirmar um
+    // orçamento que o Resource Engine nunca concedeu a ele. A entrega
+    // da concessão do overlay está PENDENTE e exige, nesta ordem:
+    // (1) o Resource Engine (Python) conceder orçamento ao consumidor
+    // `overlay` — hoje `PLANNED_NOT_IMPLEMENTED`, `granted_ram_mb=0.0`
+    // (`backend/app/services/resources/resource_registry.py`) — e
+    // resolver a divergência de identidade (Python: `overlay`, P2;
+    // Rust: `floating_overlay`, P3, `overlay_resource.rs`);
+    // (2) o frontend encaminhar essa concessão (hoje só encaminha a
+    // de `visual_capture`, via `toBudgetGrant` em `useCaptureStore.ts`)
+    // por um comando IPC próprio (`overlay_set_resource_budget`),
+    // com as mesmas garantias de identidade da Fase 08.4/08.5
+    // (revisão + sessão do backend) — decisão de protocolo/IPC do
+    // Miguel, NÃO inventada aqui. O lado Rust já está pronto:
+    // `OverlayManager::set_granted_budget` é o receptor e
+    // `try_reserve()` barra a criação quando a concessão conhecida é
+    // insuficiente; sem concessão conhecida, vale o teto de referência
+    // de 100 MiB (mesmo padrão do Capture Manager).
     let budget = crate::capture::ResourceBudget {
         ram_bytes,
         vram_bytes,
@@ -812,6 +834,63 @@ fn check_overlay_reader(window: &tauri::WebviewWindow) -> NativeResult<()> {
     }
     Ok(())
 }
+/// Propagação de eventos do Window Manager para o overlay (§14, Fase
+/// 09.1): os eventos `windows://*` chegam ao `OverlayManager` pelo
+/// `on_window_event` — a detecção deixa de depender só do tick de
+/// 50 ms. `inventory-changed` é ignorado (o tick revalida). O payload
+/// é lido como JSON genérico (`window_id`, `state` como strings) — sem
+/// novos derives. A revogação tem prioridade: `target-lost` e
+/// `selection-changed` (afastamento) encerram a sessão imediatamente,
+/// sem esperar o próximo tick.
+fn register_overlay_window_event_listeners(app: &tauri::AppHandle, overlay: Arc<crate::overlay::OverlayManager>) {
+    use crate::overlay::OverlaySourceEvent;
+    use tauri::Listener;
+    // Geometria / monitor / alvo perdido: a origem moveu,
+    // redimensionou, trocou de monitor ou foi encerrada.
+    for (name, event) in [
+        (crate::windows::window_events::EVENT_GEOMETRY_CHANGED, OverlaySourceEvent::GeometryChanged),
+        (crate::windows::window_events::EVENT_MONITOR_CHANGED, OverlaySourceEvent::MonitorChanged),
+        (crate::windows::window_events::EVENT_TARGET_LOST, OverlaySourceEvent::SourceClosed),
+    ] {
+        let manager = overlay.clone();
+        app.listen(name, move |ev| {
+            let payload: serde_json::Value = serde_json::from_str(ev.payload()).unwrap_or(serde_json::Value::Null);
+            let window_id = payload.get("window_id").and_then(|v| v.as_str()).unwrap_or("");
+            manager.on_window_event(event, window_id);
+        });
+    }
+    // Estado da origem: minimizada / restaurada / perdida — o `state`
+    // do payload (SCREAMING_SNAKE_CASE) decide o evento do overlay.
+    {
+        let manager = overlay.clone();
+        app.listen(crate::windows::window_events::EVENT_STATE_CHANGED, move |ev| {
+            let payload: serde_json::Value = serde_json::from_str(ev.payload()).unwrap_or(serde_json::Value::Null);
+            let window_id = payload.get("window_id").and_then(|v| v.as_str()).unwrap_or("");
+            let state = payload.get("state").and_then(|v| v.as_str()).unwrap_or("");
+            let event = match state {
+                "MINIMIZED" => OverlaySourceEvent::SourceMinimized,
+                "TRACKING" => OverlaySourceEvent::SourceRestored,
+                _ => OverlaySourceEvent::SourceClosed,
+            };
+            manager.on_window_event(event, window_id);
+        });
+    }
+    // Seleção: só importa quando a seleção SE AFASTA da nossa origem —
+    // quando a nova seleção É a nossa janela, nada acontece.
+    {
+        let manager = overlay.clone();
+        app.listen(crate::windows::window_events::EVENT_SELECTION_CHANGED, move |ev| {
+            let payload: serde_json::Value = serde_json::from_str(ev.payload()).unwrap_or(serde_json::Value::Null);
+            let window_id = payload.get("window_id").and_then(|v| v.as_str());
+            let ours = manager.get_status().session.map(|s| s.window_id);
+            match (window_id, ours) {
+                (Some(id), Some(ours)) if id == ours => {}
+                _ => manager.on_window_event(OverlaySourceEvent::SelectionRemoved, ""),
+            }
+        });
+    }
+}
+
 fn overlay_status_json(
     manager: &crate::overlay::OverlayManager,
     wm: &crate::windows::window_manager::WindowManager,
@@ -819,17 +898,11 @@ fn overlay_status_json(
     let st = manager.get_status();
     let diag = manager.get_diagnostics();
     let (_, eff_cfg) = manager.get_config();
+    let _ = eff_cfg;
+    // Geometria REAL do manager (§19, Fase 09.1) — nunca fabricada
+    // (o 340×260 com offsets de posição era inventado aqui).
     let geom = if st.state.is_active() {
-        Some(crate::overlay::OverlayGeometry {
-            x: eff_cfg.position.offset_x,
-            y: eff_cfg.position.offset_y,
-            width: 340,
-            height: 260,
-            monitor_id: diag.current_monitor_id.clone(),
-            dpi: diag.dpi,
-            scale_factor: diag.scale_factor,
-            geometry_revision: st.session.as_ref().map(|s| s.geometry_revision).unwrap_or(0),
-        })
+        Some(manager.get_geometry())
     } else {
         None
     };
@@ -1084,6 +1157,9 @@ fn main() {
             overlay_manager.load_prefs();
             app.manage(overlay_manager.clone());
             overlay_manager.start_background_tasks();
+            // Fase 09.1 (§14): eventos do Window Manager chegam ao
+            // overlay em produção — a detecção não depende só do tick.
+            register_overlay_window_event_listeners(&app.handle().clone(), overlay_manager.clone());
             let app_boot = app.handle().clone();
             app.manage(bridge);
             tauri::async_runtime::spawn(async move {
@@ -1140,6 +1216,30 @@ fn main() {
                             // (Vision, Capture, Window Manager, backend).
                             if let Some(overlay) = app.try_state::<Arc<crate::overlay::OverlayManager>>() {
                                 overlay.shutdown();
+                                // Fase 09.1 (§19): como na captura — se o
+                                // join da thread de fundo atingiu o
+                                // timeout (`StopTimeout`), UMA nova
+                                // tentativa após 500 ms, antes dos demais
+                                // serviços. Um encerramento não confirmado
+                                // nunca é registrado como limpo.
+                                if matches!(
+                                    overlay.shutdown_state(),
+                                    crate::overlay::OverlayShutdownState::StopTimeout
+                                ) {
+                                    std::thread::sleep(std::time::Duration::from_millis(500));
+                                    overlay.shutdown();
+                                }
+                                if matches!(
+                                    overlay.shutdown_state(),
+                                    crate::overlay::OverlayShutdownState::StopTimeout
+                                        | crate::overlay::OverlayShutdownState::StopFailed
+                                ) {
+                                    eprintln!(
+                                        "Encerramento do overlay NAO confirmado: estado {:?} apos {} timeout(s) — a janela flutuante pode permanecer registrada.",
+                                        overlay.shutdown_state(),
+                                        overlay.shutdown_timeout_count()
+                                    );
+                                }
                             }
                             // Fase 08 — encerra a sessão de captura (sem
                             // sessão abandonada) antes de liberar os hooks

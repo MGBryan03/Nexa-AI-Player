@@ -13,9 +13,11 @@
 
 use super::overlay_manager::pressure_name;
 use super::overlay_types::{
-    CaptureMetricsSnapshot, DataFreshness, HardwareMetricsSnapshot, OverlaySnapshot,
-    OverlaySourceStatus, STALE_FRAME_AGE_MS,
+    CaptureMetricsSnapshot, DataFreshness, HardwareMetricsSnapshot, MetricFreshness,
+    OverlaySession, OverlaySessionKind, OverlaySnapshot, OverlaySourceStatus,
+    STALE_FRAME_AGE_MS,
 };
+use super::overlay_validator::capture_binding_matches;
 use crate::backend_bridge::{BackendBridge, ConnectionState};
 use crate::capture::{CaptureManager, CaptureStatistics, CaptureStatus};
 use crate::windows::window_types::{AuthorizedSourceSnapshot, MonitorInfo, WindowTrackingState};
@@ -35,8 +37,24 @@ pub trait OverlaySources: Send + Sync + std::fmt::Debug {
     fn telemetry_unavailable(&self) -> bool;
     /// Métricas de hardware já coletadas por outra fonte. `None` =
     /// indisponível (o frontend apresenta N/D, nunca 0%).
+    ///
+    /// Fase 09.1 (§16): o cache do Backend Bridge é consultado ANTES
+    /// de qualquer coleta nativa; a coleta nativa só preenche os campos
+    /// que o cache não cobre — e nunca espera 40 ms (a primeira leitura
+    /// de CPU devolve `None`, N/D, em vez de travar a thread do manager
+    /// sob o bloqueio interno).
     fn hardware_metrics(&self) -> Option<HardwareMetricsSnapshot>;
-    fn sources_name(&self) -> &'static str;
+    /// Proveniência da última coleta de hardware (§17): "bridge-cache",
+    /// "native", "mock" ou "none".
+    fn hardware_provenance(&self) -> &'static str {
+        "unknown"
+    }
+    /// A telemetria do backend está defasada (§17): `true` sem
+    /// telemetria recebida ou com telemetria além do limite de
+    /// atualidade do bridge. Padrão: segue `telemetry_unavailable`.
+    fn backend_telemetry_stale(&self) -> bool {
+        self.telemetry_unavailable()
+    }
 }
 
 /// Fontes vivas: Window Manager + Capture Manager + Backend Bridge.
@@ -52,6 +70,8 @@ pub struct LiveOverlaySources {
     windows: Arc<WindowManager>,
     capture: Arc<CaptureManager>,
     bridge: Option<Arc<BackendBridge>>,
+    /// Proveniência da última coleta de hardware (§17).
+    last_hardware_provenance: std::sync::Mutex<Option<&'static str>>,
 }
 
 impl LiveOverlaySources {
@@ -60,7 +80,101 @@ impl LiveOverlaySources {
         capture: Arc<CaptureManager>,
         bridge: Option<Arc<BackendBridge>>,
     ) -> Self {
-        Self { windows, capture, bridge }
+        Self { windows, capture, bridge, last_hardware_provenance: std::sync::Mutex::new(None) }
+    }
+
+    /// Hardware SÓ da telemetria do backend (sem fallback nativo):
+    /// `None` sem telemetria ou com telemetria sem hardware.
+    fn hardware_from_bridge_telemetry(telemetry: Option<&serde_json::Value>) -> Option<HardwareMetricsSnapshot> {
+        let tel = telemetry?;
+        let hw = tel.get("hardware");
+        let metrics = tel.get("metrics");
+        let primary_gpu = hw
+            .and_then(|h| h.get("gpus"))
+            .and_then(|g| g.as_array())
+            .and_then(|arr| arr.first());
+        let cpu_percent = hw
+            .and_then(|h| h.get("cpu"))
+            .and_then(|c| c.get("usage_percent"))
+            .and_then(|v| v.as_f64())
+            .or_else(|| {
+                metrics
+                    .and_then(|m| m.get("cpu"))
+                    .and_then(|c| c.get("percent"))
+                    .and_then(|v| v.as_f64())
+            });
+        let ram_used_mb = hw
+            .and_then(|h| h.get("ram"))
+            .and_then(|r| r.get("used_mb"))
+            .and_then(|v| v.as_f64())
+            .or_else(|| {
+                metrics
+                    .and_then(|m| m.get("ram"))
+                    .and_then(|r| r.get("used_mb"))
+                    .and_then(|v| v.as_f64())
+            });
+        let ram_total_mb = hw
+            .and_then(|h| h.get("ram"))
+            .and_then(|r| r.get("total_mb"))
+            .and_then(|v| v.as_f64())
+            .or_else(|| {
+                metrics
+                    .and_then(|m| m.get("ram"))
+                    .and_then(|r| r.get("total_mb"))
+                    .and_then(|v| v.as_f64())
+            });
+        if cpu_percent.is_none() && ram_used_mb.is_none() && ram_total_mb.is_none() {
+            return None;
+        }
+        Some(HardwareMetricsSnapshot {
+            cpu_name: hw
+                .and_then(|h| h.get("cpu"))
+                .and_then(|c| c.get("name"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            cpu_percent,
+            gpu_name: primary_gpu
+                .and_then(|g| g.get("name"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            gpu_percent: primary_gpu
+                .and_then(|g| g.get("usage_percent"))
+                .and_then(|v| v.as_f64())
+                .or_else(|| {
+                    metrics
+                        .and_then(|m| m.get("gpu"))
+                        .and_then(|g| g.get("utilization_percent"))
+                        .and_then(|v| v.as_f64())
+                }),
+            ram_used_mb,
+            ram_total_mb,
+            vram_used_mb: primary_gpu
+                .and_then(|g| g.get("vram_used_mb"))
+                .and_then(|v| v.as_f64())
+                .or_else(|| {
+                    metrics
+                        .and_then(|m| m.get("gpu"))
+                        .and_then(|g| g.get("vram_used_mb"))
+                        .and_then(|v| v.as_f64())
+                }),
+            vram_total_mb: primary_gpu
+                .and_then(|g| g.get("vram_total_mb"))
+                .and_then(|v| v.as_f64())
+                .or_else(|| {
+                    metrics
+                        .and_then(|m| m.get("gpu"))
+                        .and_then(|g| g.get("vram_total_mb"))
+                        .and_then(|v| v.as_f64())
+                }),
+            temperature_celsius: primary_gpu
+                .and_then(|g| g.get("temperature_celsius"))
+                .and_then(|v| v.as_f64())
+                .or_else(|| {
+                    hw.and_then(|h| h.get("cpu"))
+                        .and_then(|c| c.get("temperature_celsius"))
+                        .and_then(|v| v.as_f64())
+                }),
+        })
     }
 }
 
@@ -121,22 +235,13 @@ fn read_windows_live_hardware() -> Option<HardwareMetricsSnapshot> {
                         None
                     }
                 } else {
-                    std::thread::sleep(std::time::Duration::from_millis(40));
-                    let (mut i2, mut k2, mut u2) = (FileTime::default(), FileTime::default(), FileTime::default());
-                    if GetSystemTimes(&mut i2, &mut k2, &mut u2) != 0 {
-                        let di = i2.as_u64().saturating_sub(i);
-                        let dk = k2.as_u64().saturating_sub(k);
-                        let du = u2.as_u64().saturating_sub(u);
-                        let sys = dk.saturating_add(du);
-                        if sys > 0 {
-                            let busy = sys.saturating_sub(di);
-                            Some(((busy as f64 / sys as f64) * 1000.0).round() / 10.0)
-                        } else {
-                            Some(0.0)
-                        }
-                    } else {
-                        Some(0.0)
-                    }
+                    // Primeira leitura (§16, Fase 09.1): sem amostra
+                    // anterior não há como calcular o percentual — NÃO
+                    // se espera 40 ms por uma segunda amostra sob o
+                    // bloqueio do manager. A primeira leitura devolve
+                    // `None` (CPU N/D) e a amostra fica guardada para a
+                    // próxima coleta.
+                    None
                 }
             } else {
                 None
@@ -258,128 +363,77 @@ impl OverlaySources for LiveOverlaySources {
     }
 
         fn hardware_metrics(&self) -> Option<HardwareMetricsSnapshot> {
-        let fallback = read_windows_live_hardware();
-        let Some(bridge) = self.bridge.as_ref() else {
-            return fallback;
+        // §16 (Fase 09.1): o cache do Backend Bridge é consultado
+        // PRIMEIRO; a coleta nativa só acontece para os campos que o
+        // cache não cobre (CPU/RAM — a GPU nativa não devolve percentual
+        // mesmo). Sem bridge conectado ou sem telemetria, a coleta
+        // nativa é o fallback — nunca o contrário.
+        let bridge_hw = self.bridge.as_ref().and_then(|bridge| {
+            let snap = bridge.snapshot();
+            if snap.state != ConnectionState::Connected {
+                return None;
+            }
+            Self::hardware_from_bridge_telemetry(snap.last_telemetry.as_ref())
+        });
+        let needs_native = match &bridge_hw {
+            None => true,
+            Some(hw) => {
+                hw.cpu_percent.is_none()
+                    || hw.ram_used_mb.is_none()
+                    || hw.ram_total_mb.is_none()
+            }
         };
-        let snap = bridge.snapshot();
-        if snap.state != ConnectionState::Connected {
-            return fallback;
+        if !needs_native {
+            if let Ok(mut prov) = self.last_hardware_provenance.lock() {
+                *prov = Some("bridge-cache");
+            }
+            return bridge_hw;
         }
-        let Some(tel) = snap.last_telemetry.as_ref() else {
-            return fallback;
+        let native = read_windows_live_hardware();
+        // Proveniência: "native" só quando a coleta nativa realmente
+        // forneceu dados; sem ela, os dados são do cache do backend.
+        let provenance = match (&bridge_hw, &native) {
+            (Some(_), Some(_)) => "native",
+            (Some(_), None) => "bridge-cache",
+            (None, Some(_)) => "native",
+            (None, None) => "none",
         };
-        let hw = tel.get("hardware");
-        let metrics = tel.get("metrics");
-
-        let cpu_name = hw
-            .and_then(|h| h.get("cpu"))
-            .and_then(|c| c.get("name"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| fallback.as_ref().and_then(|f| f.cpu_name.clone()));
-
-        let cpu_percent = hw
-            .and_then(|h| h.get("cpu"))
-            .and_then(|c| c.get("usage_percent"))
-            .and_then(|v| v.as_f64())
-            .or_else(|| {
-                metrics
-                    .and_then(|m| m.get("cpu"))
-                    .and_then(|c| c.get("percent"))
-                    .and_then(|v| v.as_f64())
-            })
-            .or_else(|| fallback.as_ref().and_then(|f| f.cpu_percent));
-
-        let primary_gpu = hw
-            .and_then(|h| h.get("gpus"))
-            .and_then(|g| g.as_array())
-            .and_then(|arr| arr.first());
-
-        let gpu_name = primary_gpu
-            .and_then(|g| g.get("name"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| fallback.as_ref().and_then(|f| f.gpu_name.clone()));
-
-        let gpu_percent = primary_gpu
-            .and_then(|g| g.get("usage_percent"))
-            .and_then(|v| v.as_f64())
-            .or_else(|| {
-                metrics
-                    .and_then(|m| m.get("gpu"))
-                    .and_then(|g| g.get("utilization_percent"))
-                    .and_then(|v| v.as_f64())
-            });
-
-        let ram_used_mb = hw
-            .and_then(|h| h.get("ram"))
-            .and_then(|r| r.get("used_mb"))
-            .and_then(|v| v.as_f64())
-            .or_else(|| {
-                metrics
-                    .and_then(|m| m.get("ram"))
-                    .and_then(|r| r.get("used_mb"))
-                    .and_then(|v| v.as_f64())
-            })
-            .or_else(|| fallback.as_ref().and_then(|f| f.ram_used_mb));
-
-        let ram_total_mb = hw
-            .and_then(|h| h.get("ram"))
-            .and_then(|r| r.get("total_mb"))
-            .and_then(|v| v.as_f64())
-            .or_else(|| {
-                metrics
-                    .and_then(|m| m.get("ram"))
-                    .and_then(|r| r.get("total_mb"))
-                    .and_then(|v| v.as_f64())
-            })
-            .or_else(|| fallback.as_ref().and_then(|f| f.ram_total_mb));
-
-        let vram_used_mb = primary_gpu
-            .and_then(|g| g.get("vram_used_mb"))
-            .and_then(|v| v.as_f64())
-            .or_else(|| {
-                metrics
-                    .and_then(|m| m.get("gpu"))
-                    .and_then(|g| g.get("vram_used_mb"))
-                    .and_then(|v| v.as_f64())
-            });
-
-        let vram_total_mb = primary_gpu
-            .and_then(|g| g.get("vram_total_mb"))
-            .and_then(|v| v.as_f64())
-            .or_else(|| {
-                metrics
-                    .and_then(|m| m.get("gpu"))
-                    .and_then(|g| g.get("vram_total_mb"))
-                    .and_then(|v| v.as_f64())
-            });
-
-        let temp_c = primary_gpu
-            .and_then(|g| g.get("temperature_celsius"))
-            .and_then(|v| v.as_f64())
-            .or_else(|| {
-                hw.and_then(|h| h.get("cpu"))
-                    .and_then(|c| c.get("temperature_celsius"))
-                    .and_then(|v| v.as_f64())
-            });
-
-        Some(HardwareMetricsSnapshot {
-            cpu_name,
-            cpu_percent,
-            gpu_name,
-            gpu_percent,
-            ram_used_mb,
-            ram_total_mb,
-            vram_used_mb,
-            vram_total_mb,
-            temperature_celsius: temp_c,
-        })
+        let merged = match (bridge_hw, native) {
+            (Some(mut b), Some(n)) => {
+                // O cache tem prioridade campo a campo; o nativo só
+                // preenche o que falta.
+                if b.cpu_name.is_none() { b.cpu_name = n.cpu_name; }
+                if b.cpu_percent.is_none() { b.cpu_percent = n.cpu_percent; }
+                if b.gpu_name.is_none() { b.gpu_name = n.gpu_name; }
+                if b.ram_used_mb.is_none() { b.ram_used_mb = n.ram_used_mb; }
+                if b.ram_total_mb.is_none() { b.ram_total_mb = n.ram_total_mb; }
+                if b.vram_used_mb.is_none() { b.vram_used_mb = n.vram_used_mb; }
+                if b.vram_total_mb.is_none() { b.vram_total_mb = n.vram_total_mb; }
+                if b.temperature_celsius.is_none() { b.temperature_celsius = n.temperature_celsius; }
+                Some(b)
+            }
+            (Some(b), None) => Some(b),
+            (None, n) => n,
+        };
+        if let Ok(mut prov) = self.last_hardware_provenance.lock() {
+            *prov = Some(provenance);
+        }
+        merged
     }
 
-    fn sources_name(&self) -> &'static str {
-        "live"
+    fn hardware_provenance(&self) -> &'static str {
+        self.last_hardware_provenance
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .unwrap_or("none")
+    }
+
+    fn backend_telemetry_stale(&self) -> bool {
+        match &self.bridge {
+            Some(bridge) => bridge.snapshot().telemetry_stale,
+            None => true,
+        }
     }
 }
 
@@ -526,6 +580,33 @@ impl MockOverlaySources {
             inner.monitors = monitors;
         }
     }
+
+    pub fn set_hardware(&self, hardware: Option<HardwareMetricsSnapshot>) {
+        if let Ok(mut inner) = self.state.lock() {
+            inner.hardware = hardware;
+        }
+    }
+
+    /// Move a origem sem redimensionar (§10.2): o tick deve perceber a
+    /// mudança só por X/Y.
+    pub fn set_source_position(&self, x: i32, y: i32) {
+        if let Ok(mut inner) = self.state.lock() {
+            if let Some(source) = &mut inner.selected {
+                source.x = x;
+                source.y = y;
+                source.client_x = x;
+                source.client_y = y;
+            }
+        }
+    }
+
+    pub fn set_source_focused(&self, focused: bool) {
+        if let Ok(mut inner) = self.state.lock() {
+            if let Some(source) = &mut inner.selected {
+                source.focused = focused;
+            }
+        }
+    }
 }
 
 impl OverlaySources for MockOverlaySources {
@@ -565,7 +646,7 @@ impl OverlaySources for MockOverlaySources {
         self.state.lock().ok().and_then(|s| s.hardware.clone())
     }
 
-    fn sources_name(&self) -> &'static str {
+    fn hardware_provenance(&self) -> &'static str {
         "mock"
     }
 }
@@ -584,10 +665,17 @@ pub fn valid_source_snapshot(
         title: "Janela de teste".to_string(),
         class_name: "Test".to_string(),
         process_name: Some("test.exe".to_string()),
+        // Janela de teste em (100, 80), 800×600, em primeiro plano; a
+        // área cliente coincide com a janela no mock (sem decorações).
+        x: 100,
+        y: 80,
+        client_x: 100,
+        client_y: 80,
         width: 800,
         height: 600,
         client_width: 800,
         client_height: 600,
+        focused: true,
         state,
         revision: 1,
         identity_generation: 1,
@@ -637,12 +725,24 @@ fn capture_state_name(state: crate::capture::capture_types::CaptureState) -> &'s
 pub struct OverlayDataAggregator;
 
 impl OverlayDataAggregator {
-    /// Constrói um snapshot. `sequence` é monotônica por sessão (o
-    /// manager a incrementa). O snapshot nunca carrega pixels.
+    /// Constrói um snapshot para a sessão vigente. `sequence` é
+    /// monotônica por sessão (o manager a incrementa). O snapshot nunca
+    /// carrega pixels.
+    ///
+    /// Fase 09.1 (§13.2, §17):
+    /// - a sessão define o que o snapshot pode carregar: sessão de
+    ///   diagnóstico NÃO carrega estado nem métricas de captura (sem
+    ///   associação implícita com uma captura iniciada depois); sessão
+    ///   vinculada só carrega a captura quando a vigente é a vinculada
+    ///   (mesmo id e geração);
+    /// - cada conjunto de métricas tem proveniência, idade e
+    ///   disponibilidade independentes; `telemetry_available` deriva SÓ
+    ///   do canal do backend (Resource Engine) — uma leitura local de
+    ///   RAM nunca o comprova, e `stale` nunca é forçado a `false` por
+    ///   ela.
     pub fn build_snapshot(
         sources: &dyn OverlaySources,
-        session_id: &str,
-        generation: u64,
+        session: &OverlaySession,
         sequence: u64,
         timestamp: String,
         effective_update_hz: f64,
@@ -663,34 +763,26 @@ impl OverlayDataAggregator {
             },
             None => OverlaySourceStatus::NotSelected,
         };
-        let hw_metrics = sources.hardware_metrics();
-        let live_has_hw = sources.sources_name() == "live" && hw_metrics.as_ref().and_then(|h| h.ram_total_mb).is_some();
-        let telemetry_available = (!sources.telemetry_unavailable() && sources.backend_connected()) || live_has_hw;
-        let stale = !telemetry_available
-            || stats.frame_age_ms.map(|age| age > STALE_FRAME_AGE_MS).unwrap_or(false);
-        let mut warnings: Vec<String> = Vec::new();
-        if !telemetry_available {
-            warnings.push("Telemetria de recursos indisponível.".to_string());
-        }
-        if stats.frame_age_ms.map(|age| age > STALE_FRAME_AGE_MS).unwrap_or(false) {
-            warnings.push("Dados de captura defasados.".to_string());
-        }
-        if matches!(source_status, OverlaySourceStatus::Minimized) {
-            warnings.push("Janela de origem minimizada.".to_string());
-        }
-        if capture_status.manual_paused || matches!(capture_status.state, crate::capture::capture_types::CaptureState::Paused) {
-            warnings.push("Captura pausada.".to_string());
-        }
-        OverlaySnapshot {
-            session_id: session_id.to_string(),
-            generation,
-            sequence,
-            timestamp,
-            source_status,
-            capture_state: capture_state_name(capture_status.state).to_string(),
-            resource_pressure: pressure_name(capture_status.resource_state).to_string(),
-            hardware: hw_metrics.unwrap_or_default(),
-            capture: CaptureMetricsSnapshot {
+        // --- Captura: só a vinculada, só quando é a vigente (§13.2) ---
+        let bound = session.kind == OverlaySessionKind::CaptureBound
+            && capture_binding_matches(
+                session.capture_session_id.as_deref(),
+                session.capture_session_generation,
+                capture_status.session.as_ref().map(|s| s.session_id.as_str()),
+                capture_status.session.as_ref().map(|s| s.generation),
+            );
+        let capture_paused = bound
+            && (capture_status.manual_paused
+                || matches!(capture_status.state, crate::capture::capture_types::CaptureState::Paused));
+        let capture_frame_stale = bound
+            && stats.frame_age_ms.map(|age| age > STALE_FRAME_AGE_MS).unwrap_or(false);
+        let capture_state = if bound {
+            Some(capture_state_name(capture_status.state).to_string())
+        } else {
+            None
+        };
+        let capture_metrics = if bound {
+            CaptureMetricsSnapshot {
                 capture_fps: stats.capture_fps,
                 processing_fps: stats.processing_fps,
                 preview_fps: stats.preview_fps,
@@ -702,16 +794,79 @@ impl OverlayDataAggregator {
                 dropped_frames: stats.dropped_frames,
                 requested_profile: Some(format!("{:?}", capture_status.config_requested.profile)),
                 effective_profile: Some(format!("{:?}", capture_status.config_effective.profile)),
-                paused: capture_status.manual_paused
-                    || matches!(
-                        capture_status.state,
-                        crate::capture::capture_types::CaptureState::Paused
-                    ),
+                paused: capture_paused,
+            }
+        } else {
+            CaptureMetricsSnapshot::default()
+        };
+        let capture_freshness = if bound {
+            MetricFreshness {
+                source: "capture-manager".to_string(),
+                available: true,
+                stale: capture_frame_stale,
+                age_ms: stats.frame_age_ms,
+            }
+        } else {
+            MetricFreshness::not_applicable("capture-manager")
+        };
+        // --- Hardware: proveniência da coleta (§17) ---
+        let hw_metrics = sources.hardware_metrics();
+        let hw_provenance = sources.hardware_provenance();
+        let hardware_freshness = match &hw_metrics {
+            Some(_) => MetricFreshness {
+                source: hw_provenance.to_string(),
+                available: true,
+                stale: hw_provenance == "bridge-cache" && sources.backend_telemetry_stale(),
+                age_ms: if hw_provenance == "native" { Some(0) } else { None },
             },
+            None => MetricFreshness::unavailable(hw_provenance),
+        };
+        // --- Resource Engine / backend: SÓ o canal do backend (§17) ---
+        // Uma leitura local de RAM (fallback nativo) não comprova backend
+        // conectado nem orçamento válido — por isso `live_has_hw` não
+        // entra mais aqui.
+        let backend_connected = sources.backend_connected();
+        let telemetry_unavailable = sources.telemetry_unavailable();
+        let bridge_stale = sources.backend_telemetry_stale();
+        let resource_available = backend_connected && !telemetry_unavailable;
+        let resource_freshness = MetricFreshness {
+            source: "resource-engine".to_string(),
+            available: resource_available,
+            stale: !resource_available || bridge_stale,
+            age_ms: None,
+        };
+        let telemetry_available = resource_available;
+        let stale = !resource_available || bridge_stale || capture_frame_stale;
+        let mut warnings: Vec<String> = Vec::new();
+        if !telemetry_available {
+            warnings.push("Telemetria de recursos indisponível.".to_string());
+        }
+        if capture_frame_stale {
+            warnings.push("Dados de captura defasados.".to_string());
+        }
+        if matches!(source_status, OverlaySourceStatus::Minimized) {
+            warnings.push("Janela de origem minimizada.".to_string());
+        }
+        if capture_paused {
+            warnings.push("Captura pausada.".to_string());
+        }
+        OverlaySnapshot {
+            session_id: session.session_id.clone(),
+            generation: session.generation,
+            sequence,
+            timestamp,
+            source_status,
+            capture_state,
+            resource_pressure: pressure_name(capture_status.resource_state).to_string(),
+            hardware: hw_metrics.unwrap_or_default(),
+            capture: capture_metrics,
             freshness: DataFreshness {
                 telemetry_available,
                 capture_frame_age_ms: stats.frame_age_ms,
-                stale: if live_has_hw { false } else { stale },
+                stale,
+                hardware: hardware_freshness,
+                capture: capture_freshness,
+                resource: resource_freshness,
             },
             warnings,
             effective_update_hz,
@@ -722,24 +877,57 @@ impl OverlayDataAggregator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::overlay_types::OverlayState;
+
+    fn diagnostic_session() -> OverlaySession {
+        OverlaySession {
+            session_id: "ovl-1".to_string(),
+            generation: 1,
+            window_id: "w1".to_string(),
+            window_title: Some("Janela de teste".to_string()),
+            selection_generation: 1,
+            kind: OverlaySessionKind::Diagnostic,
+            process_start_time: 1,
+            capture_session_id: None,
+            capture_session_generation: None,
+            geometry_revision: 1,
+            configuration_revision: 1,
+            created_at: "2026-12-09T00:00:00Z".to_string(),
+            state: OverlayState::Visible,
+        }
+    }
+
+    fn bound_session() -> OverlaySession {
+        OverlaySession {
+            kind: OverlaySessionKind::CaptureBound,
+            capture_session_id: Some("cap-1".to_string()),
+            capture_session_generation: Some(1),
+            ..diagnostic_session()
+        }
+    }
+
+    fn build(sources: &MockOverlaySources, session: &OverlaySession, seq: u64) -> OverlaySnapshot {
+        OverlayDataAggregator::build_snapshot(
+            sources,
+            session,
+            seq,
+            "2026-12-09T00:00:00Z".to_string(),
+            2.0,
+        )
+    }
 
     #[test]
     fn snapshot_carries_identity_and_freshness() {
         let sources = MockOverlaySources::with_valid_source("w1");
-        let snap = OverlayDataAggregator::build_snapshot(
-            &sources,
-            "ovl-1",
-            2,
-            7,
-            "2026-12-09T00:00:00Z".to_string(),
-            2.0,
-        );
+        let snap = build(&sources, &diagnostic_session(), 7);
         assert_eq!(snap.session_id, "ovl-1");
-        assert_eq!(snap.generation, 2);
+        assert_eq!(snap.generation, 1);
         assert_eq!(snap.sequence, 7);
         assert_eq!(snap.source_status, OverlaySourceStatus::Available);
         assert!(!snap.freshness.stale);
         assert!(snap.warnings.is_empty());
+        // Sessão de diagnóstico: sem estado de captura.
+        assert_eq!(snap.capture_state, None);
     }
 
     #[test]
@@ -747,31 +935,74 @@ mod tests {
         // O contrato Zod exige SCREAMING_SNAKE_CASE; o formato Debug
         // ("Capturing"/"Normal") era rejeitado na validação e o overlay
         // nunca exibia informações reais (revisão do commit c863ce7).
+        // Sessão vinculada à captura cap-1 (a vigente no mock).
         let sources = MockOverlaySources::with_valid_source("w1");
-        let snap = OverlayDataAggregator::build_snapshot(
-            &sources,
-            "ovl-1",
-            1,
-            1,
-            "2026-12-09T00:00:00Z".to_string(),
-            2.0,
-        );
-        assert_eq!(snap.capture_state, "IDLE");
+        sources.set_capture_session(Some("cap-1".to_string()), 1);
+        let snap = build(&sources, &bound_session(), 1);
+        assert_eq!(snap.capture_state.as_deref(), Some("IDLE"));
         assert_eq!(snap.resource_pressure, "NORMAL");
+    }
+
+    #[test]
+    fn diagnostic_session_never_adopts_later_capture() {
+        // §13.2 / §20: overlay de diagnóstico iniciado sem captura NÃO
+        // passa a apresentar dados de uma captura iniciada depois — nem
+        // estado, nem métricas.
+        let sources = MockOverlaySources::with_valid_source("w1");
+        let before = build(&sources, &diagnostic_session(), 1);
+        assert_eq!(before.capture_state, None);
+        assert!(before.capture.capture_fps.is_none());
+        sources.set_capture_session(Some("cap-9".to_string()), 1);
+        sources.set_frame_age_ms(10);
+        let after = build(&sources, &diagnostic_session(), 2);
+        assert_eq!(after.capture_state, None, "sem associação implícita");
+        assert!(after.capture.capture_fps.is_none());
+        assert!(!after.freshness.capture.available, "captura não associada");
+        assert!(!after.freshness.capture.stale, "ausência esperada, não falha");
+    }
+
+    #[test]
+    fn bound_session_carries_only_its_own_capture() {
+        // §13.2: vinculada a cap-1; a captura vigente trocou para cap-2
+        // → o snapshot não carrega dados da outra captura.
+        let sources = MockOverlaySources::with_valid_source("w1");
+        sources.set_capture_session(Some("cap-1".to_string()), 1);
+        let own = build(&sources, &bound_session(), 1);
+        assert_eq!(own.capture_state.as_deref(), Some("IDLE"));
+        sources.set_capture_session(Some("cap-2".to_string()), 1);
+        let other = build(&sources, &bound_session(), 2);
+        assert_eq!(other.capture_state, None, "captura de outra sessão não vaza");
+        assert!(other.capture.capture_fps.is_none());
+    }
+
+    #[test]
+    fn local_ram_does_not_prove_backend_connected() {
+        // §17 / §20: telemetria Python defasada (backend desconectado)
+        // com RAM local válida — o backend CONTINUA indisponível; a RAM
+        // local só prova a si mesma (hardware disponível, recurso não).
+        let sources = MockOverlaySources::with_valid_source("w1");
+        sources.set_hardware(Some(HardwareMetricsSnapshot {
+            cpu_percent: Some(18.0),
+            ram_used_mb: Some(6_700.0),
+            ram_total_mb: Some(7_800.0),
+            ..Default::default()
+        }));
+        sources.set_backend_connected(false);
+        let snap = build(&sources, &diagnostic_session(), 1);
+        assert!(!snap.freshness.telemetry_available, "backend desconectado");
+        assert!(snap.freshness.stale);
+        assert!(!snap.freshness.resource.available);
+        assert!(snap.freshness.resource.stale);
+        assert!(snap.freshness.hardware.available, "RAM local é dado próprio");
+        assert_eq!(snap.freshness.hardware.source, "mock");
+        assert!(snap.warnings.iter().any(|w| w.contains("Telemetria")));
     }
 
     #[test]
     fn stale_telemetry_is_flagged_not_zeroed() {
         let sources = MockOverlaySources::with_valid_source("w1");
         sources.set_telemetry_unavailable(true);
-        let snap = OverlayDataAggregator::build_snapshot(
-            &sources,
-            "ovl-1",
-            1,
-            1,
-            "2026-12-09T00:00:00Z".to_string(),
-            1.0,
-        );
+        let snap = build(&sources, &diagnostic_session(), 1);
         assert!(snap.freshness.stale);
         assert!(!snap.freshness.telemetry_available);
         assert!(snap.warnings.iter().any(|w| w.contains("Telemetria")));
@@ -784,14 +1015,7 @@ mod tests {
     fn removed_selection_marks_source_not_selected() {
         let sources = MockOverlaySources::with_valid_source("w1");
         sources.remove_selection();
-        let snap = OverlayDataAggregator::build_snapshot(
-            &sources,
-            "ovl-1",
-            1,
-            1,
-            "2026-12-09T00:00:00Z".to_string(),
-            2.0,
-        );
+        let snap = build(&sources, &diagnostic_session(), 1);
         assert_eq!(snap.source_status, OverlaySourceStatus::NotSelected);
     }
 }

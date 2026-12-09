@@ -23,14 +23,11 @@ impl TauriOverlayEventSink {
 impl OverlayEventSink for TauriOverlayEventSink {
     fn emit(&self, payload: OverlayEventPayload) {
         let name = overlay_event_name(payload.event);
-        let to_overlay = matches!(
-            payload.event,
-            OverlayEventKind::SnapshotUpdated
-                | OverlayEventKind::GeometryChanged
-                | OverlayEventKind::AuthorizationRevoked
-                | OverlayEventKind::SessionEnded
-                | OverlayEventKind::Error
-        );
+        // Todos os 8 eventos vão para a janela flutuante (§18): a
+        // flutuante precisa de `state-changed`, `configuration-changed`
+        // e `resource-constrained` para respeitar a configuração
+        // efetiva e a pressão vigente — antes só 5 chegavam.
+        let to_overlay = true;
         // `snapshot-updated` vai também para a janela principal: o painel
         // de telemetria ao vivo da página de gerenciamento depende dele e,
         // sem isso, só um polling de 1 s o alimentaria (§16 proíbe polling
@@ -39,8 +36,16 @@ impl OverlayEventSink for TauriOverlayEventSink {
             payload.event,
             OverlayEventKind::GeometryChanged
         );
+        // Configuração EFETIVA vigente (§18): o adaptador nunca recebe
+        // `OverlayConfig::default()` — a configuração real é lida do
+        // manager (registrado em Tauri state em `main.rs`).
+        let effective_config = self
+            .app
+            .try_state::<std::sync::Arc<super::overlay_manager::OverlayManager>>()
+            .map(|manager| manager.get_config().1)
+            .unwrap_or_default();
         let ipc_val = if let Some(wm) = self.app.try_state::<std::sync::Arc<crate::windows::window_manager::WindowManager>>() {
-            super::overlay_ipc_adapter::event_to_ipc(&payload, &super::overlay_types::OverlayConfig::default(), wm.inner())
+            super::overlay_ipc_adapter::event_to_ipc(&payload, &effective_config, wm.inner())
         } else {
             serde_json::to_value(&payload).unwrap_or(serde_json::Value::Null)
         };

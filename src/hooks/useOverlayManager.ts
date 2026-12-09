@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { acquireOverlaySubscription, useOverlayStore } from "@/stores/useOverlayStore";
 import type { OverlayConfig, OverlayMode, OverlayPositionRequest } from "@/types/overlay";
 
@@ -112,5 +112,12 @@ export function useOverlayManager(): OverlayManagerResult {
     await useOverlayStore.getState().refreshAll();
   }, []);
 
-  return { start, stop, show, hide, setMode, updateConfig, setPosition, refresh };
+  // Fase 09.1 (§18): o objeto retornado é memoizado — antes, um novo
+  // literal a cada render fazia o `useEffect [manager]` da
+  // FloatingOverlayPage disparar `refresh()` em loop (4 IPCs por ciclo).
+  // Todos os callbacks acima já são estáveis (`useCallback` com `[]`).
+  return useMemo(
+    () => ({ start, stop, show, hide, setMode, updateConfig, setPosition, refresh }),
+    [start, stop, show, hide, setMode, updateConfig, setPosition, refresh],
+  );
 }

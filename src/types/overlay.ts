@@ -37,8 +37,9 @@ export type OverlayMode = "Informative" | "Interactive" | "Compact";
 /** Seção 15 — tema visual do overlay. */
 export type OverlayTheme = "dark" | "light";
 
-/** Seção 15 — animações: o padrão é mínimo. */
-export type OverlayAnimations = "minimal" | "full";
+/** Seção 15 — animações: o padrão é mínimo. Fase 09.1: "none" é o
+ * valor efetivo sob DEGRADED (efeitos reduzidos). */
+export type OverlayAnimations = "minimal" | "full" | "none";
 
 /**
  * Seção 11.2 — âncora 3×3 relativa à origem autorizada, mais a posição
@@ -145,8 +146,9 @@ export interface OverlayGeometry {
   scale_factor: number;
   monitor_id: string | null;
   monitor_name: string | null;
-  /** Área útil do monitor (sem barra de tarefas etc.), em coords lógicas. */
-  work_area: OverlayRect;
+  /** Área útil do monitor (sem barra de tarefas etc.), em coords lógicas.
+   * Fase 09.1 (§10.2): `null` sem monitor confiável. */
+  work_area: OverlayRect | null;
   anchor: OverlayAnchor;
   margin_px: number;
   /** Revisão da geometria — ordena alterações de posicionamento. */
@@ -177,6 +179,12 @@ export interface OverlaySessionInfo {
   window_id: string;
   window_title: string | null;
   selection_generation: number;
+  /** Fase 09.1 (§13.2): tipo da sessão — diagnóstico ou vinculada à
+   * captura. */
+  kind?: "diagnostic" | "capture_bound" | undefined;
+  /** Fase 09.1 (§13.1): horário de criação do processo dono da origem
+   * (FILETIME), parte da identidade. */
+  process_start_time?: number | undefined;
   capture_session_id: string | null;
   capture_session_generation: number | null;
   geometry_revision: number;
@@ -229,6 +237,15 @@ export interface OverlayCaptureMetrics {
   buffer_capacity: number | null;
 }
 
+/** Fase 09.1 (§17) — proveniência/idade/disponibilidade de UM
+ * conjunto de métricas, independentes por conjunto. */
+export interface OverlayMetricFreshness {
+  source: string;
+  available: boolean;
+  stale: boolean;
+  age_ms: number | null;
+}
+
 /**
  * Seção 13 — snapshot agregado de dados autorizados. Somente metadados
  * e indicadores — nunca pixels. `sequence` é monotônica dentro da
@@ -250,6 +267,14 @@ export interface OverlaySnapshot {
   /** `true` quando a telemetria está defasada — vira indicador de indisponibilidade, nunca 0%. */
   telemetry_stale: boolean;
   telemetry_available: boolean;
+  /** Fase 09.1 (§17): atualidade por conjunto de métricas. */
+  freshness?:
+    | {
+        hardware: OverlayMetricFreshness;
+        capture: OverlayMetricFreshness;
+        resource: OverlayMetricFreshness;
+      }
+    | undefined;
   warnings: string[];
 }
 
@@ -295,6 +320,15 @@ export interface OverlayDiagnostics {
   snapshot_age_ms: number | null;
   /** Eventos descartados por sessão/generation/sequência antiga. */
   events_discarded: number;
+  /** Fase 09.1 (§11): última posição aplicada foi validada contra a
+   * posição real da janela. */
+  geometry_validated?: boolean | undefined;
+  /** Fase 09.1 (§19): estado do encerramento — "running" | "stopping" |
+   * "stopped" | "stop_timeout" | "stop_failed". */
+  shutdown_state?: string | undefined;
+  /** Fase 09.1 (§19): quantas vezes o join da thread de fundo atingiu
+   * o timeout. */
+  shutdown_timeouts?: number | undefined;
   /** Último erro resumido; detalhes completos ficam na janela principal. */
   last_error: string | null;
   monitors: OverlayMonitorInfo[];
@@ -322,6 +356,8 @@ export interface OverlayAuthorizationIdentity {
   generation: number;
   window_id: string;
   selection_generation: number;
+  /** Fase 09.1 (§13.2): tipo da sessão. */
+  kind?: "diagnostic" | "capture_bound" | undefined;
   capture_session_id: string | null;
   capture_session_generation: number | null;
   authorized: boolean;

@@ -22,32 +22,64 @@ use super::overlay_data::{LiveOverlaySources, OverlayDataAggregator, OverlaySour
 use super::overlay_errors::{OverlayError, OverlayErrorKind, OverlayResult};
 use super::overlay_events::{NullEventSink, OverlayEventSink, TauriOverlayEventSink};
 use super::overlay_layout::size_for_mode;
-use super::overlay_position::{compute_position, monitor_for_id, WorkArea};
+use super::overlay_position::{
+    compute_position_physical, monitor_for_id, validate_applied_position, PhysicalRect, WorkArea,
+};
 use super::overlay_resource::{policy_for_pressure, OverlayResourceController, OverlayResourcePolicy};
 use super::overlay_scheduler::OverlayScheduler;
 use super::overlay_state::can_transition;
 use super::overlay_types::{
     OverlayCapabilities, OverlayConfig, OverlayDiagnostics, OverlayEventKind,
     OverlayEventPayload, OverlayGeometry, OverlayMode, OverlayPosition, OverlaySession,
-    OverlaySnapshot, OverlaySourceEvent, OverlayState, OverlayStatus,
+    OverlaySessionKind, OverlaySnapshot, OverlaySourceEvent, OverlayState, OverlayStatus,
     OverlayTransition, OVERLAY_CONTRACT_VERSION,
 };
 use super::overlay_validator::{
-    event_belongs_to_session, revalidate_session_source, validate_config, validate_start,
+    capture_binding_matches, event_belongs_to_session, revalidate_session_source, validate_config,
+    validate_start,
 };
 use super::overlay_window::{OverlayWindowBackend, OverlayWindowSpec, TauriOverlayWindowBackend};
 use crate::backend_bridge::BackendBridge;
 use crate::capture::capture_types::{CaptureProfile, CaptureState};
 use crate::capture::{CaptureManager, ResourcePressure};
 use super::overlay_types::OverlayAuthorizationIdentity;
-use crate::windows::window_types::{format_rfc3339, AuthorizedSourceSnapshot};
+use crate::windows::window_types::{format_rfc3339, AuthorizedSourceSnapshot, MonitorInfo};
 use crate::windows::WindowManager;
+use crate::windows::window_geometry::{logical_size_to_physical, physical_to_logical};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
+
+/// Prazo do join da thread de fundo no encerramento (§19, Fase 09.1 —
+/// mesmo padrão do Capture Manager, `SHUTDOWN_JOIN_TIMEOUT_SECS`).
+const SHUTDOWN_JOIN_TIMEOUT_SECS: u64 = 5;
+
+/// Estado do encerramento do overlay (§19.1). `StopTimeout` mantém o
+/// handle da thread de fundo para nova tentativa — nunca é registrado
+/// como limpo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayShutdownState {
+    Running,
+    Stopping,
+    Stopped,
+    StopTimeout,
+    StopFailed,
+}
+
+impl OverlayShutdownState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OverlayShutdownState::Running => "running",
+            OverlayShutdownState::Stopping => "stopping",
+            OverlayShutdownState::Stopped => "stopped",
+            OverlayShutdownState::StopTimeout => "stop_timeout",
+            OverlayShutdownState::StopFailed => "stop_failed",
+        }
+    }
+}
 
 /// Contador global de sessões (identificadores únicos, mesmo padrão da
 /// Fase 08: `ovl-<millis>-<contador>`).
@@ -101,6 +133,18 @@ struct OverlayInner {
     last_source_width: u32,
     last_source_height: u32,
     last_source_dpi: u32,
+    /// Última origem conhecida: posição da janela e da área cliente em
+    /// coordenadas físicas da tela (§10) e se a origem está em primeiro
+    /// plano (§12 — `always_on_top` condicionado a ela).
+    last_source_x: i32,
+    last_source_y: i32,
+    last_source_client_x: i32,
+    last_source_client_y: i32,
+    last_source_focused: bool,
+    /// `true` quando a última posição aplicada foi confirmada pela
+    /// leitura real da janela (§11); `false` quando a leitura não estava
+    /// disponível ou divergiu do solicitado.
+    geometry_validated: bool,
     last_capture_session_id: Option<String>,
     pressure: ResourcePressure,
     telemetry_unavailable: bool,
@@ -138,6 +182,12 @@ impl OverlayInner {
             last_source_width: 0,
             last_source_height: 0,
             last_source_dpi: 0,
+            last_source_x: 0,
+            last_source_y: 0,
+            last_source_client_x: 0,
+            last_source_client_y: 0,
+            last_source_focused: false,
+            geometry_validated: false,
             last_capture_session_id: None,
             pressure: ResourcePressure::Normal,
             telemetry_unavailable: false,
@@ -164,6 +214,12 @@ pub struct OverlayManager {
     prefs_path: Mutex<Option<std::path::PathBuf>>,
     stopping: AtomicBool,
     background_thread: Mutex<Option<JoinHandle<()>>>,
+    /// Estado do encerramento (§19.1, Fase 09.1): fora do `OverlayInner`
+    /// para que o diagnóstico o leia mesmo com o bloqueio tomado — o
+    /// mesmo padrão do `ShutdownState` do Capture Manager.
+    shutdown_state: Mutex<OverlayShutdownState>,
+    /// Quantas vezes o join da thread de fundo atingiu o timeout.
+    shutdown_timeouts: AtomicU64,
 }
 
 impl OverlayManager {
@@ -184,6 +240,8 @@ impl OverlayManager {
             prefs_path: Mutex::new(None),
             stopping: AtomicBool::new(false),
             background_thread: Mutex::new(None),
+            shutdown_state: Mutex::new(OverlayShutdownState::Running),
+            shutdown_timeouts: AtomicU64::new(0),
         }
     }
 
@@ -202,6 +260,8 @@ impl OverlayManager {
             prefs_path: Mutex::new(None),
             stopping: AtomicBool::new(false),
             background_thread: Mutex::new(None),
+            shutdown_state: Mutex::new(OverlayShutdownState::Running),
+            shutdown_timeouts: AtomicU64::new(0),
         }
     }
 
@@ -250,6 +310,174 @@ impl OverlayManager {
         if inner.recent_errors.len() > super::overlay_types::MAX_OVERLAY_RECENT_ERRORS {
             inner.recent_errors.remove(0);
         }
+    }
+
+    /// Registra um erro de operação de janela sem inundar
+    /// `recent_errors`: erros repetidos (ex.: todo tick de 50 ms)
+    /// só entram quando a mensagem muda (§19 — não ignorar
+    /// silenciosamente, mas também não registrar em loop).
+    fn note_window_error_locked(inner: &mut OverlayInner, context: &str, err: &OverlayError) {
+        let message = format!("{context}: {}", err.message);
+        if inner.last_error.as_deref() == Some(message.as_str()) {
+            return;
+        }
+        Self::record_error_locked(inner, message);
+    }
+
+    /// Avança a revisão oficial do Rust (§18): UM contador monotônico
+    /// (`inner.revision`) para transições de estado e mudanças de
+    /// configuração/posição — o frontend nunca incrementa revisão
+    /// localmente; ele só descarta payloads com revisão menor que a
+    /// vigente.
+    fn bump_revision_locked(inner: &mut OverlayInner) {
+        inner.revision += 1;
+    }
+
+    /// Destrói a janela e libera a reserva, preservando a referência em
+    /// caso de falha (§19): o handle NÃO é descartado antes de confirmar
+    /// o sucesso — `window_created` continua `true` e a sessão é
+    /// preservada, para nova tentativa.
+    fn destroy_window_locked(
+        &self,
+        inner: &mut OverlayInner,
+        context: &str,
+    ) -> OverlayResult<()> {
+        match self.window_backend.destroy() {
+            Ok(()) => {
+                inner.window_created = false;
+                inner.resource.release();
+                Ok(())
+            }
+            Err(err) => {
+                Self::note_window_error_locked(inner, context, &err);
+                Err(err)
+            }
+        }
+    }
+
+    /// Aplica modo + foco + click-through + `always_on_top` à janela
+    /// (§12): informativo = `set_focusable(false)` +
+    /// `set_ignore_cursor_events(true)`; interativo = o inverso.
+    /// `always_on_top` é condicionado à origem em primeiro plano
+    /// (`last_source_focused`) — nunca incondicional.
+    fn apply_mode_to_window_locked(&self, inner: &mut OverlayInner) {
+        let interactive = inner.config.effective.mode == OverlayMode::Interactive;
+        if let Err(err) = self.window_backend.set_focusable(interactive) {
+            Self::note_window_error_locked(inner, "foco da janela", &err);
+        }
+        if let Err(err) = self.window_backend.set_ignore_cursor_events(!interactive) {
+            Self::note_window_error_locked(inner, "click-through da janela", &err);
+        }
+        if let Err(err) = self.window_backend.set_always_on_top(inner.last_source_focused) {
+            Self::note_window_error_locked(inner, "always-on-top da janela", &err);
+        }
+    }
+
+    /// A restauração automática (tick/evento) está bloqueada quando há
+    /// ocultação manual, pressão crítica/erro ou atualizações pausadas
+    /// (§14, §17.1). A exibição EXPLÍCITA (`show()`) só é bloqueada por
+    /// pressão crítica/erro — a pausa não impede um `show()` manual.
+    fn restore_blocked_locked(inner: &OverlayInner) -> Option<&'static str> {
+        if inner.manual_hidden {
+            return Some("ocultação manual");
+        }
+        match inner.pressure {
+            ResourcePressure::Critical => Some("pressão crítica"),
+            ResourcePressure::Error => Some("pressão de erro"),
+            ResourcePressure::Paused => Some("atualizações pausadas"),
+            _ => None,
+        }
+    }
+
+    /// Valida a posição real da janela contra a posição solicitada
+    /// (§11): lê a posição física real do backend e compara com a
+    /// posição física derivada de `inner.geometry`. Em divergência,
+    /// corrige a geometria armazenada para a posição real e marca
+    /// `geometry_validated = false`; sem leitura disponível, não
+    /// afirma validação.
+    fn validate_position_locked(&self, inner: &mut OverlayInner) {
+        let Some((real_x, real_y)) = self.window_backend.real_position_physical() else {
+            inner.geometry_validated = false;
+            return;
+        };
+        let (req_x, req_y, _, _) = super::overlay_position::geometry_to_physical(&inner.geometry);
+        if validate_applied_position((req_x, req_y), (real_x, real_y), 1) {
+            inner.geometry_validated = true;
+        } else {
+            inner.geometry_validated = false;
+            let dpi = inner.geometry.dpi;
+            inner.geometry.x = physical_to_logical(real_x, dpi);
+            inner.geometry.y = physical_to_logical(real_y, dpi);
+            Self::record_error_locked(
+                inner,
+                format!(
+                    "Posição aplicada divergiu do solicitado (solicitado {req_x},{req_y}; real {real_x},{real_y}): geometria corrigida para a posição real."
+                ),
+            );
+        }
+    }
+
+    /// Geometria vigente (para `overlay_get_status` em `main.rs`):
+    /// a geometria REAL do manager, nunca fabricada (§19).
+    pub fn get_geometry(&self) -> OverlayGeometry {
+        self.lock_inner().map(|inner| inner.geometry.clone()).unwrap_or_default()
+    }
+
+    /// Estado do encerramento (§19.1).
+    pub fn shutdown_state(&self) -> OverlayShutdownState {
+        self.shutdown_state.lock().map(|g| *g).unwrap_or(OverlayShutdownState::Running)
+    }
+
+    /// Quantas vezes o join da thread de fundo atingiu o timeout (§19.1).
+    pub fn shutdown_timeout_count(&self) -> u64 {
+        self.shutdown_timeouts.load(Ordering::SeqCst)
+    }
+
+    fn set_shutdown_state(&self, state: OverlayShutdownState) {
+        if let Ok(mut guard) = self.shutdown_state.lock() {
+            *guard = state;
+        }
+    }
+
+    /// Espera a thread de fundo terminar, com timeout explícito (§19,
+    /// mesmo padrão do Capture Manager): verifica `is_finished()` a
+    /// cada 10 ms e MANTÉM o handle em caso de timeout, para nova
+    /// tentativa — nunca bloqueia indefinidamente.
+    fn wait_background_thread(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let finished = self
+                .background_thread
+                .lock()
+                .map(|slot| slot.as_ref().is_some_and(|h| h.is_finished()))
+                .unwrap_or(true);
+            if finished {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Entrada de eventos do Window Manager no fluxo de produção
+    /// (§14): filtra pelo `window_id` da sessão vigente — eventos de
+    /// outra janela não tocam esta sessão. `SelectionRemoved` é a
+    /// exceção: ele diz que a seleção SE AFASTOU da nossa janela, por
+    /// isso não precisa nomear a nossa origem.
+    pub fn on_window_event(&self, event: OverlaySourceEvent, window_id: &str) {
+        if event != OverlaySourceEvent::SelectionRemoved {
+            let ours = self
+                .lock_inner()
+                .ok()
+                .and_then(|inner| inner.session.as_ref().map(|s| s.window_id.clone()));
+            match ours {
+                Some(id) if id == window_id => {}
+                _ => return,
+            }
+        }
+        self.on_source_event(event);
     }
 
     /// Aplica uma transição validada, registra no histórico e coleta o
@@ -347,17 +575,40 @@ impl OverlayManager {
     /// snapshot leve da sessão ativa, sem pixels. `None` sem sessão ativa
     /// (nunca iniciada, encerrada ou revogada); a ausência já significa
     /// "não autorizado". Só leitura: nunca cria sessão nem ativa nada.
+    ///
+    /// Fase 09.1 (§13.1): a identidade é REVALIDADA contra a origem no
+    /// momento da chamada — não basta existir sessão interna. A origem
+    /// tem de ser a mesma janela, com a mesma geração de seleção e o
+    /// mesmo `process_start_time`, em estado disponível (`Tracking` ou
+    /// `Minimized` — minimizada continua autorizada, só não é exibível;
+    /// `Hidden`/`Lost`/`Unavailable`/`Error` revogam). Captura associada
+    /// só é exposta quando a sessão é `CaptureBound`.
     pub fn current_authorization_identity(&self) -> Option<OverlayAuthorizationIdentity> {
         let inner = self.lock_inner().ok()?;
-        let session = inner.session.as_ref()?;
+        let session = inner.session.clone()?;
+        let source = self.sources.selected_source();
+        let authorized = match &source {
+            Some(snapshot) => {
+                snapshot.window_id == session.window_id
+                    && snapshot.selection_generation == session.selection_generation
+                    && snapshot.process_start_time == session.process_start_time
+                    && matches!(
+                        snapshot.state,
+                        crate::windows::window_types::WindowTrackingState::Tracking
+                            | crate::windows::window_types::WindowTrackingState::Minimized
+                    )
+            }
+            None => false,
+        };
         Some(OverlayAuthorizationIdentity {
             overlay_session_id: session.session_id.clone(),
             generation: session.generation,
             window_id: session.window_id.clone(),
             selection_generation: session.selection_generation,
+            kind: session.kind,
             capture_session_id: session.capture_session_id.clone(),
             capture_session_generation: session.capture_session_generation,
-            authorized: true,
+            authorized,
         })
     }
 
@@ -386,33 +637,63 @@ impl OverlayManager {
         OverlayScheduler::effective_hz(profile, inner.config.effective.max_update_hz, policy.max_update_hz)
     }
 
-    /// Resolve a área útil do monitor da origem (§11, §12).
-    fn work_area_for(&self, source: &AuthorizedSourceSnapshot) -> WorkArea {
+    /// Resolve o monitor da origem (§11): o monitor da origem, o
+    /// principal, ou o primeiro do inventário. `None` quando não há
+    /// monitor confiável — nunca inventar geometria (§10.2).
+    fn monitor_for_source(&self, source: &AuthorizedSourceSnapshot) -> Option<MonitorInfo> {
         let monitors = self.sources.monitors();
         if let Some(monitor_id) = &source.monitor_id {
             if let Some(monitor) = monitor_for_id(&monitors, monitor_id) {
-                return WorkArea::from_monitor(monitor);
+                return Some(monitor.clone());
             }
         }
         // Monitor da origem desconectado: usa o principal, se houver.
         if let Some(primary) = monitors.iter().find(|m| m.is_primary) {
-            return WorkArea::from_monitor(primary);
+            return Some(primary.clone());
         }
-        if let Some(first) = monitors.first() {
-            return WorkArea::from_monitor(first);
-        }
-        WorkArea::fallback_primary()
+        monitors.first().cloned()
+    }
+
+    /// Resolve a área útil do monitor da origem (§11, §12). `None`
+    /// quando não há monitor confiável — o chamador recusa a criação
+    /// ou mantém a janela oculta, nunca usa o 1920×1080 inventado.
+    fn work_area_for(&self, source: &AuthorizedSourceSnapshot) -> Option<WorkArea> {
+        self.monitor_for_source(source).map(|m| WorkArea::from_monitor(&m))
     }
 
     /// Calcula a geometria a partir da posição configurada e do tamanho
     /// do modo. Incrementa a revisão só quando algo muda (§10).
-    fn compute_geometry_locked(&self, inner: &OverlayInner, source: &AuthorizedSourceSnapshot) -> OverlayGeometry {
+    ///
+    /// Fase 09.1 (§10, §11): sistema único de coordenadas FÍSICO — a
+    /// posição é ancorada na área cliente da origem (origem física +
+    /// tamanho lógico→físico do modo), contida na área útil do monitor
+    /// da origem, e convertida para lógica UMA vez (DPI da origem)
+    /// para o contrato com o Tauri/frontend. `None` sem geometria
+    /// confiável (sem monitor).
+    fn compute_geometry_locked(&self, inner: &OverlayInner, source: &AuthorizedSourceSnapshot) -> Option<OverlayGeometry> {
         let size = size_for_mode(inner.config.effective.mode);
-        let area = self.work_area_for(source);
-        let (x, y) = compute_position(&inner.config.effective.position, size.width, size.height, &area);
+        let monitor = self.monitor_for_source(source)?;
+        let area = WorkArea::from_monitor(&monitor);
+        let origin = PhysicalRect {
+            x: source.client_x,
+            y: source.client_y,
+            width: source.client_width as i32,
+            height: source.client_height as i32,
+        };
+        let limit = PhysicalRect::work_area_of(&monitor);
+        let phys_w = logical_size_to_physical(size.width, source.dpi);
+        let phys_h = logical_size_to_physical(size.height, source.dpi);
+        let (phys_x, phys_y) = compute_position_physical(
+            &inner.config.effective.position,
+            phys_w,
+            phys_h,
+            &origin,
+            &limit,
+            source.dpi,
+        );
         let mut geometry = OverlayGeometry {
-            x,
-            y,
+            x: physical_to_logical(phys_x, source.dpi),
+            y: physical_to_logical(phys_y, source.dpi),
             width: size.width,
             height: size.height,
             monitor_id: area.monitor_id,
@@ -429,7 +710,7 @@ impl OverlayManager {
         {
             geometry.geometry_revision += 1;
         }
-        geometry
+        Some(geometry)
     }
 
     fn window_spec_locked(inner: &OverlayInner, geometry: &OverlayGeometry) -> OverlayWindowSpec {
@@ -439,25 +720,28 @@ impl OverlayManager {
             height: geometry.height,
             x: geometry.x,
             y: geometry.y,
-            // Always-on-top condicionado ao modo (§7.1): ativo em todos
-            // os modos da Fase 09 (a janela flutua sobre a origem).
-            always_on_top: true,
+            // Always-on-top condicionado à origem em primeiro plano
+            // (§12, Fase 09.1): quando a origem deixa de estar em
+            // primeiro plano, o overlay não permanece sobre outros
+            // aplicativos sem relação com a sessão. `last_source_focused`
+            // é atualizado no `start` (antes da criação) e no tick.
+            always_on_top: inner.last_source_focused,
             // Foco só no modo interativo (§7.1, §8).
             focusable: inner.config.effective.mode == OverlayMode::Interactive,
         }
     }
 
     /// Limpeza completa após falha de criação da janela (§24, §26):
-    /// destrói o que existir, libera a reserva, invalida a sessão.
+    /// destrói o que existir, libera a reserva, invalida a sessão. A
+    /// falha de destruição é registrada (não ignorada), mas não impede
+    /// o estado Error — a janela nunca chegou a ser criada aqui.
     fn cleanup_after_window_failure_locked(
         &self,
         inner: &mut OverlayInner,
         events: &mut Vec<OverlayEventPayload>,
         message: String,
     ) {
-        let _ = self.window_backend.destroy();
-        inner.window_created = false;
-        inner.resource.release();
+        let _ = self.destroy_window_locked(inner, "destruição após falha de criação");
         inner.session = None;
         inner.scheduler.reset();
         Self::record_error_locked(inner, message);
@@ -467,7 +751,10 @@ impl OverlayManager {
 
     /// Encerra a sessão vigente com limpeza total (§10.1, §24). Assume o
     /// bloqueio já tomado. `revoked` emite `authorization-revoked` antes
-    /// de `session-ended`.
+    /// de `session-ended`. Falha na destruição (§19): a referência é
+    /// preservada, o erro é registrado, o estado vai a Error e a sessão
+    /// é MANTIDA — sem `session-ended`, sem descartar dados como se o
+    /// encerramento tivesse ocorrido.
     fn end_session_locked(
         &self,
         inner: &mut OverlayInner,
@@ -490,25 +777,43 @@ impl OverlayManager {
             }
             _ => {
                 if Self::transition_locked(inner, OverlayState::Stopping, reason, events).is_ok() {
-                    let _ = self.window_backend.destroy();
-                    inner.window_created = false;
-                    inner.resource.release();
-                    let _ = Self::transition_locked(inner, OverlayState::Stopped, reason, events);
+                    match self.destroy_window_locked(inner, "encerramento") {
+                        Ok(()) => {
+                            let _ = Self::transition_locked(inner, OverlayState::Stopped, reason, events);
+                        }
+                        Err(_) => {
+                            // Destruição falhou: preserva a janela e a
+                            // sessão para nova tentativa (§19.1).
+                            let _ = Self::transition_locked(inner, OverlayState::Error, "falha ao destruir a janela", events);
+                            return;
+                        }
+                    }
                 }
             }
         }
         if inner.state != OverlayState::Stopped && inner.state != OverlayState::Idle {
-            let _ = self.window_backend.destroy();
-            inner.window_created = false;
-            inner.resource.release();
-            inner.session = None;
-            inner.scheduler.reset();
-            inner.manual_hidden = false;
-            return;
+            match self.destroy_window_locked(inner, "encerramento") {
+                Ok(()) => {
+                    inner.session = None;
+                    inner.scheduler.reset();
+                    inner.manual_hidden = false;
+                    inner.last_snapshot = None;
+                    inner.last_snapshot_at = None;
+                    return;
+                }
+                Err(_) => {
+                    let _ = Self::transition_locked(inner, OverlayState::Error, "falha ao destruir a janela", events);
+                    return;
+                }
+            }
         }
         inner.session = None;
         inner.scheduler.reset();
         inner.manual_hidden = false;
+        // Dados antigos descartados: o último snapshot não sobrevive ao
+        // encerramento (§20 — revogação durante publicação).
+        inner.last_snapshot = None;
+        inner.last_snapshot_at = None;
         events.push(Self::event_locked(inner, OverlayEventKind::SessionEnded, json!({"reason": reason})));
     }
 
@@ -565,11 +870,59 @@ impl OverlayManager {
             inner.config.revision += 1;
             { let (pr, tu) = (inner.pressure, inner.telemetry_unavailable); inner.config.recompute_effective(pr, tu); }
         }
+        // Registra a origem conhecida ANTES da criação: o spec da janela
+        // (`always_on_top` condicionado ao primeiro plano) e o
+        // acompanhamento do tick dependem dela.
+        inner.last_source_state = Some(source.state);
+        inner.last_source_monitor_id = source.monitor_id.clone();
+        inner.last_source_width = source.width;
+        inner.last_source_height = source.height;
+        inner.last_source_dpi = source.dpi;
+        inner.last_source_x = source.x;
+        inner.last_source_y = source.y;
+        inner.last_source_client_x = source.client_x;
+        inner.last_source_client_y = source.client_y;
+        inner.last_source_focused = source.focused;
+        // Geometria confiável (§10.2): sem monitor, não criar — nunca
+        // inventar 1920×1080.
+        let geometry = match self.compute_geometry_locked(&inner, &source) {
+            Some(geometry) => geometry,
+            None => {
+                let err = OverlayError::invalid_source("Sem geometria confiável para a origem (nenhum monitor disponível).");
+                Self::record_error_locked(&mut inner, err.message.clone());
+                let _ = Self::transition_locked(&mut inner, OverlayState::Idle, "sem geometria confiável", &mut events);
+                events.push(Self::event_locked(&inner, OverlayEventKind::Error, json!({"reason": err.message})));
+                drop(inner);
+                self.emit_all(events);
+                return Err(err);
+            }
+        };
+        // Política aplicada DURANTE o start (§8): pressão crítica/erro
+        // impede a criação — a janela não pode nascer antes das
+        // restrições vigentes.
+        if matches!(inner.pressure, ResourcePressure::Critical | ResourcePressure::Error) {
+            let err = OverlayError::invalid_state("Pressão operacional impede o início do overlay.");
+            Self::record_error_locked(&mut inner, err.message.clone());
+            let _ = Self::transition_locked(&mut inner, OverlayState::Idle, "pressão impede o início", &mut events);
+            events.push(Self::event_locked(&inner, OverlayEventKind::Error, json!({"reason": err.message})));
+            drop(inner);
+            self.emit_all(events);
+            return Err(err);
+        }
+        // Admissão pela concessão real (§9): orçamento conhecido
+        // insuficiente recusa a criação; desconhecido usa o teto de
+        // referência (100 MiB) — a ausência nunca vira zero.
+        if let Err(err) = inner.resource.try_reserve() {
+            let message = err.message.clone();
+            Self::record_error_locked(&mut inner, message);
+            let _ = Self::transition_locked(&mut inner, OverlayState::Idle, "orçamento insuficiente", &mut events);
+            events.push(Self::event_locked(&inner, OverlayEventKind::Error, json!({"reason": err.message})));
+            drop(inner);
+            self.emit_all(events);
+            return Err(err);
+        }
         Self::transition_locked(&mut inner, OverlayState::Initializing, "criando janela flutuante", &mut events)?;
-        let geometry = self.compute_geometry_locked(&inner, &source);
         let capture_status = self.sources.capture_status();
-        // Reserva estimada antes da criação (§17).
-        inner.resource.reserve();
         let spec = Self::window_spec_locked(&inner, &geometry);
         if let Err(err) = self.window_backend.create(&spec) {
             let message = err.message.clone();
@@ -582,25 +935,34 @@ impl OverlayManager {
         inner.geometry = geometry.clone();
         let generation = inner.next_generation;
         inner.next_generation += 1;
+        // Tipo de sessão (§13.2): vinculada só quando existe captura
+        // ativa DA MESMA janela; senão, diagnóstico — que nunca adota
+        // capturas posteriores.
+        let bound_capture = capture_status
+            .session
+            .as_ref()
+            .filter(|capture| capture.window_id == source.window_id);
+        let kind = if bound_capture.is_some() {
+            OverlaySessionKind::CaptureBound
+        } else {
+            OverlaySessionKind::Diagnostic
+        };
         let session = OverlaySession {
             session_id: new_overlay_session_id(),
             generation,
             window_id: source.window_id.clone(),
             window_title: Some(source.title.clone()),
             selection_generation: source.selection_generation,
-            capture_session_id: capture_status.session.as_ref().map(|s| s.session_id.clone()),
-            capture_session_generation: capture_status.session.as_ref().map(|s| s.generation),
+            kind,
+            process_start_time: source.process_start_time,
+            capture_session_id: bound_capture.map(|s| s.session_id.clone()),
+            capture_session_generation: bound_capture.map(|s| s.generation),
             geometry_revision: geometry.geometry_revision,
             configuration_revision: inner.config.revision,
             created_at: now_str(),
             state: OverlayState::Initializing,
         };
         inner.session = Some(session.clone());
-        inner.last_source_state = Some(source.state);
-        inner.last_source_monitor_id = source.monitor_id.clone();
-        inner.last_source_width = source.width;
-        inner.last_source_height = source.height;
-        inner.last_source_dpi = source.dpi;
         inner.last_capture_session_id = session.capture_session_id.clone();
         inner.sessions_started += 1;
         inner.restarts = inner.sessions_started.saturating_sub(1);
@@ -611,8 +973,10 @@ impl OverlayManager {
             self.emit_all(events);
             return Err(err);
         }
-        // Foco só no modo interativo (§7.1).
-        let _ = self.window_backend.set_focusable(inner.config.effective.mode == OverlayMode::Interactive);
+        // Modo, foco e click-through (§12) + validação da posição
+        // real (§11).
+        self.apply_mode_to_window_locked(&mut inner);
+        self.validate_position_locked(&mut inner);
         Self::transition_locked(&mut inner, OverlayState::Visible, "janela criada e exibida", &mut events)?;
         if inner.config.effective.mode == OverlayMode::Interactive {
             let _ = Self::transition_locked(&mut inner, OverlayState::Interactive, "modo interativo solicitado", &mut events);
@@ -646,10 +1010,10 @@ impl OverlayManager {
         // Revalidação antes de mostrar: origem inválida encerra a sessão;
         // minimizada mantém oculto.
         let source = self.sources.selected_source();
-        let current_generation = self.sources.selection_generation();
         let session_window_id = inner.session.as_ref().map(|s| s.window_id.clone()).unwrap_or_default();
         let session_generation = inner.session.as_ref().map(|s| s.selection_generation).unwrap_or(0);
-        match revalidate_session_source(&session_window_id, session_generation, source, current_generation) {
+        let session_process_start_time = inner.session.as_ref().map(|s| s.process_start_time).unwrap_or(0);
+        match revalidate_session_source(&session_window_id, session_generation, session_process_start_time, source) {
             Ok(validated) => {
                 if validated.snapshot.state == crate::windows::window_types::WindowTrackingState::Minimized {
                     return Err(OverlayError::invalid_source("Janela de origem minimizada."));
@@ -666,8 +1030,10 @@ impl OverlayManager {
                 return Err(err);
             }
         }
-        // Pressão crítica/erro impede a exibição (§17.1).
-        if self.sources.sources_name() != "live" && matches!(inner.pressure, ResourcePressure::Critical | ResourcePressure::Error) {
+        // Pressão crítica/erro impede a exibição (§17.1, §8): vale para
+        // QUALQUER provedor — a isenção do provedor live foi removida na
+        // Fase 09.1; o caminho de produção é o mesmo do simulado.
+        if matches!(inner.pressure, ResourcePressure::Critical | ResourcePressure::Error) {
             return Err(OverlayError::invalid_state("Pressão operacional impede a exibição do overlay."));
         }
         // Recria a janela se ela foi liberada sob pressão crítica (§17.1).
@@ -690,10 +1056,15 @@ impl OverlayManager {
         } else {
             OverlayState::Visible
         };
-        self.window_backend.show().map_err(|e| OverlayError::window_failed(e.message.clone()))?;
+        if let Err(err) = self.window_backend.show() {
+            Self::note_window_error_locked(&mut inner, "exibição da janela", &err);
+            return Err(OverlayError::window_failed(err.message.clone()));
+        }
         Self::transition_locked(&mut inner, target, "exibição solicitada", &mut events)?;
         inner.manual_hidden = false;
         inner.resource.resume();
+        self.apply_mode_to_window_locked(&mut inner);
+        self.validate_position_locked(&mut inner);
         let status = Self::status_locked(&inner);
         drop(inner);
         self.emit_all(events);
@@ -711,7 +1082,9 @@ impl OverlayManager {
             return Ok(Self::status_locked(&inner));
         }
         let mut events = Vec::new();
-        let _ = self.window_backend.hide();
+        if let Err(err) = self.window_backend.hide() {
+            Self::note_window_error_locked(&mut inner, "ocultação da janela", &err);
+        }
         Self::transition_locked(&mut inner, OverlayState::Hidden, "ocultação solicitada", &mut events)?;
         inner.manual_hidden = true;
         inner.scheduler.reset();
@@ -730,10 +1103,10 @@ impl OverlayManager {
         }
         if mode == OverlayMode::Interactive {
             let source = self.sources.selected_source();
-            let current_generation = self.sources.selection_generation();
             let session_window_id = inner.session.as_ref().map(|s| s.window_id.clone()).unwrap_or_default();
             let session_generation = inner.session.as_ref().map(|s| s.selection_generation).unwrap_or(0);
-            if let Err(err) = revalidate_session_source(&session_window_id, session_generation, source, current_generation) {
+            let session_process_start_time = inner.session.as_ref().map(|s| s.process_start_time).unwrap_or(0);
+            if let Err(err) = revalidate_session_source(&session_window_id, session_generation, session_process_start_time, source) {
                 let mut events = Vec::new();
                 let message = err.message.clone();
                 Self::record_error_locked(&mut inner, message);
@@ -746,6 +1119,7 @@ impl OverlayManager {
         let mut events = Vec::new();
         inner.config.requested.mode = mode;
         inner.config.revision += 1;
+        Self::bump_revision_locked(&mut inner);
         { let (pr, tu) = (inner.pressure, inner.telemetry_unavailable); inner.config.recompute_effective(pr, tu); }
         let target_state = match (inner.state, inner.config.effective.mode) {
             (OverlayState::Visible, OverlayMode::Interactive) => Some(OverlayState::Interactive),
@@ -756,14 +1130,19 @@ impl OverlayManager {
         if let Some(target) = target_state {
             Self::transition_locked(&mut inner, target, "modo alterado", &mut events)?;
         }
-        // Redimensiona a janela para o tamanho do modo (§8, §14).
+        // Redimensiona a janela para o tamanho do modo (§8, §14) e
+        // aplica foco/click-through/always-on-top do modo (§12).
         let size = size_for_mode(inner.config.effective.mode);
-        let _ = self.window_backend.set_size(size.width, size.height);
-        let _ = self.window_backend.set_always_on_top(true);
-        let _ = self.window_backend.set_focusable(inner.config.effective.mode == OverlayMode::Interactive);
+        if let Err(err) = self.window_backend.set_size(size.width, size.height) {
+            Self::note_window_error_locked(&mut inner, "redimensionamento da janela", &err);
+        }
+        self.apply_mode_to_window_locked(&mut inner);
         inner.geometry.width = size.width;
         inner.geometry.height = size.height;
-        events.push(Self::event_locked(&inner, OverlayEventKind::ConfigurationChanged, json!({"mode": format!("{mode:?}")})));
+        // A flutuante recebe a configuração EFETIVA aplicada (§18) — o
+        // adaptador nunca recebe `OverlayConfig::default()` aqui.
+        let effective = inner.config.effective.clone();
+        events.push(Self::event_locked(&inner, OverlayEventKind::ConfigurationChanged, json!({"mode": format!("{mode:?}"), "effective": effective})));
         let status = Self::status_locked(&inner);
         drop(inner);
         self.emit_all(events);
@@ -784,22 +1163,31 @@ impl OverlayManager {
         let mut inner = self.lock_inner()?;
         let (pr, tu) = (inner.pressure, inner.telemetry_unavailable); let effective = inner.config.update(config, pr, tu)
             .map_err(|e| e)?;
+        Self::bump_revision_locked(&mut inner);
         // Reposiciona/redimensiona a janela ativa, se houver.
         let mut events = Vec::new();
         if let Some(session) = inner.session.clone() {
             let _ = session;
             let source = self.sources.selected_source();
             if let Some(source) = source {
-                let geometry = self.compute_geometry_locked(&inner, &source);
-                if geometry.geometry_revision != inner.geometry.geometry_revision {
-                    inner.geometry = geometry.clone();
-                    let _ = self.window_backend.set_position(geometry.x, geometry.y);
-                    let _ = self.window_backend.set_size(geometry.width, geometry.height);
-                    events.push(Self::event_locked(&inner, OverlayEventKind::GeometryChanged, json!({"x": geometry.x, "y": geometry.y, "width": geometry.width, "height": geometry.height, "geometry_revision": geometry.geometry_revision})));
+                // Sem geometria confiável, mantém a posição vigente —
+                // nunca inventar geometria numa atualização de config.
+                if let Some(geometry) = self.compute_geometry_locked(&inner, &source) {
+                    if geometry.geometry_revision != inner.geometry.geometry_revision {
+                        inner.geometry = geometry.clone();
+                        if let Err(err) = self.window_backend.set_position(geometry.x, geometry.y) {
+                            Self::note_window_error_locked(&mut inner, "posicionamento da janela", &err);
+                        }
+                        if let Err(err) = self.window_backend.set_size(geometry.width, geometry.height) {
+                            Self::note_window_error_locked(&mut inner, "redimensionamento da janela", &err);
+                        }
+                        self.validate_position_locked(&mut inner);
+                        events.push(Self::event_locked(&inner, OverlayEventKind::GeometryChanged, json!({"x": geometry.x, "y": geometry.y, "width": geometry.width, "height": geometry.height, "geometry_revision": geometry.geometry_revision})));
+                    }
                 }
             }
         }
-        events.push(Self::event_locked(&inner, OverlayEventKind::ConfigurationChanged, json!({"configuration_revision": inner.config.revision})));
+        events.push(Self::event_locked(&inner, OverlayEventKind::ConfigurationChanged, json!({"configuration_revision": inner.config.revision, "effective": effective})));
         // Persistência de preferências (só visuais, §15).
         let prefs_path = self.prefs_path.lock().ok().and_then(|g| g.clone());
         if let Some(path) = prefs_path {
@@ -825,11 +1213,14 @@ impl OverlayManager {
         }
         inner.config.requested.position = position;
         inner.config.revision += 1;
+        Self::bump_revision_locked(&mut inner);
         { let (pr, tu) = (inner.pressure, inner.telemetry_unavailable); inner.config.recompute_effective(pr, tu); }
         let source = self.sources.selected_source().ok_or_else(|| {
             OverlayError::invalid_source("Origem indisponível para reposicionar o overlay.")
         })?;
-        let mut geometry = self.compute_geometry_locked(&inner, &source);
+        let mut geometry = self.compute_geometry_locked(&inner, &source).ok_or_else(|| {
+            OverlayError::invalid_source("Sem geometria confiável para reposicionar o overlay (nenhum monitor disponível).")
+        })?;
         // `set_position` é uma ação explícita: a revisão avança pelo
         // menos uma vez (se a geometria calculada já mudou, ela já
         // avançou — não avançar duas vezes).
@@ -840,7 +1231,10 @@ impl OverlayManager {
         if let Some(session) = inner.session.as_mut() {
             session.geometry_revision = geometry.geometry_revision;
         }
-        let _ = self.window_backend.set_position(geometry.x, geometry.y);
+        if let Err(err) = self.window_backend.set_position(geometry.x, geometry.y) {
+            Self::note_window_error_locked(&mut inner, "posicionamento da janela", &err);
+        }
+        self.validate_position_locked(&mut inner);
         let mut events = Vec::new();
         events.push(Self::event_locked(&inner, OverlayEventKind::GeometryChanged, json!({"x": geometry.x, "y": geometry.y, "width": geometry.width, "height": geometry.height, "monitor_id": geometry.monitor_id, "dpi": geometry.dpi, "geometry_revision": geometry.geometry_revision})));
         drop(inner);
@@ -858,8 +1252,7 @@ impl OverlayManager {
         let hz = self.effective_hz_locked(&inner);
         let snapshot = OverlayDataAggregator::build_snapshot(
             self.sources.as_ref(),
-            &session.session_id,
-            session.generation,
+            &session,
             inner.snapshot_sequence + 1,
             now_str(),
             hz,
@@ -890,6 +1283,9 @@ impl OverlayManager {
                 scale_factor: 1.0,
                 effective_update_hz: 0.0,
                 consumer: OverlayResourceController::new().registration,
+                geometry_validated: false,
+                shutdown_state: self.shutdown_state().as_str().to_string(),
+                shutdown_timeouts: self.shutdown_timeout_count(),
                 last_error: Some("Estado do overlay indisponível.".to_string()),
                 event_history: vec![],
                 recent_errors: vec![],
@@ -912,6 +1308,9 @@ impl OverlayManager {
             scale_factor: inner.geometry.scale_factor,
             effective_update_hz: hz,
             consumer: inner.resource.registration.clone(),
+            geometry_validated: inner.geometry_validated,
+            shutdown_state: self.shutdown_state().as_str().to_string(),
+            shutdown_timeouts: self.shutdown_timeout_count(),
             last_error: inner.last_error.clone(),
             event_history: inner.transition_history.iter().cloned().collect(),
             recent_errors: inner.recent_errors.clone(),
@@ -938,29 +1337,36 @@ impl OverlayManager {
     /// Aplica a política da pressão vigente ao estado/janela (§17.1).
     /// Assume o bloqueio tomado. Não restaura interface de ocultação
     /// manual.
+    ///
+    /// Fase 09.1 (§8): a política é IDÊNTICA para o provedor live e
+    /// para o simulado — as isenções `!is_live` foram removidas. O
+    /// caminho de produção é o mesmo exercitado pelos testes com mock.
     fn apply_policy_locked(&self, inner: &mut OverlayInner, events: &mut Vec<OverlayEventPayload>) {
         if inner.session.is_none() {
             return;
         }
         let policy: OverlayResourcePolicy =
             policy_for_pressure(inner.pressure, inner.telemetry_unavailable, inner.backend_connected);
-        let is_live = self.sources.sources_name() == "live";
         let visible_state = matches!(inner.state, OverlayState::Visible | OverlayState::Interactive | OverlayState::Repositioning);
-        if !is_live && policy.release_window && visible_state {
+        if policy.release_window && visible_state {
             // CRITICAL: ocultar e liberar a janela (§17.1). A sessão
             // continua — a janela é recriada na recuperação (tick/show).
-            let _ = self.window_backend.destroy();
-            inner.window_created = false;
-            inner.resource.release();
+            // Falha na destruição: a janela é preservada e o estado NÃO
+            // vira Suspended — não se pode afirmar liberação sem ela.
+            if self.destroy_window_locked(inner, "liberação sob pressão crítica").is_err() {
+                return;
+            }
             let _ = Self::transition_locked(inner, OverlayState::Suspended, "pressão crítica: janela liberada", events);
             return;
         }
-        if !is_live && policy.hide_window && visible_state {
-            let _ = self.window_backend.hide();
+        if policy.hide_window && visible_state {
+            if let Err(err) = self.window_backend.hide() {
+                Self::note_window_error_locked(inner, "ocultação sob pressão operacional", &err);
+            }
             let _ = Self::transition_locked(inner, OverlayState::Suspended, "pressão operacional: overlay suspenso", events);
             return;
         }
-        if !is_live && policy.suspend_updates && visible_state {
+        if policy.suspend_updates && visible_state {
             let _ = Self::transition_locked(inner, OverlayState::Suspended, "atualizações suspensas", events);
             return;
         }
@@ -969,20 +1375,37 @@ impl OverlayManager {
             if !inner.window_created {
                 let geometry = inner.geometry.clone();
                 let spec = Self::window_spec_locked(inner, &geometry);
-                if self.window_backend.create(&spec).is_ok() {
-                    inner.window_created = true;
-                    inner.resource.reserve();
+                // Re-admissão (§9): a concessão vigente pode ter
+                // encolhido enquanto suspenso — orçamento insuficiente
+                // mantém o overlay suspenso, sem criar janela.
+                if inner.resource.try_reserve().is_ok() {
+                    if self.window_backend.create(&spec).is_ok() {
+                        inner.window_created = true;
+                    } else {
+                        inner.resource.release();
+                    }
+                } else {
+                    Self::record_error_locked(inner, "Recuperação adiada: orçamento de recursos insuficiente.".to_string());
                 }
             }
             if inner.window_created {
-                let _ = self.window_backend.show();
-                let target = if inner.config.effective.mode == OverlayMode::Interactive {
-                    OverlayState::Interactive
+                if let Err(err) = self.window_backend.show() {
+                    Self::note_window_error_locked(inner, "exibição na recuperação", &err);
                 } else {
-                    OverlayState::Visible
-                };
-                let _ = Self::transition_locked(inner, target, "recuperação de recursos", events);
-                inner.resource.resume();
+                    let target = if inner.config.effective.mode == OverlayMode::Interactive {
+                        OverlayState::Interactive
+                    } else {
+                        OverlayState::Visible
+                    };
+                    // Hidden → Interactive não é transição válida: passa
+                    // por Visible primeiro quando o modo é interativo.
+                    if target == OverlayState::Interactive {
+                        let _ = Self::transition_locked(inner, OverlayState::Visible, "recuperação de recursos", events);
+                    }
+                    let _ = Self::transition_locked(inner, target, "recuperação de recursos", events);
+                    inner.resource.resume();
+                    self.apply_mode_to_window_locked(inner);
+                }
             }
         }
         // Se a política vigente pedir interface compacta, redimensiona a
@@ -990,7 +1413,9 @@ impl OverlayManager {
         // compacto (DEGRADED mantém o modo solicitado desde c863ce7).
         if policy.compact && inner.window_created {
             let size = size_for_mode(OverlayMode::Compact);
-            let _ = self.window_backend.set_size(size.width, size.height);
+            if let Err(err) = self.window_backend.set_size(size.width, size.height) {
+                Self::note_window_error_locked(inner, "redimensionamento compacto", &err);
+            }
         }
     }
 
@@ -1063,27 +1488,47 @@ impl OverlayManager {
             }
             OverlaySourceEvent::SourceMinimized => {
                 if matches!(inner.state, OverlayState::Visible | OverlayState::Interactive | OverlayState::Repositioning) {
-                    let _ = self.window_backend.hide();
+                    if let Err(err) = self.window_backend.hide() {
+                        Self::note_window_error_locked(inner, "ocultação por minimização da origem", &err);
+                    }
                     let _ = Self::transition_locked(&mut inner, OverlayState::Hidden, "janela de origem minimizada", &mut events);
                 }
             }
             OverlaySourceEvent::SourceRestored => {
                 if inner.state == OverlayState::Hidden && !inner.manual_hidden {
-                    // Revalidar antes de mostrar (§10.1).
-                    let source = self.sources.selected_source();
-                    let current_generation = self.sources.selection_generation();
-                    let session_window_id = inner.session.as_ref().map(|s| s.window_id.clone()).unwrap_or_default();
-                    let session_generation = inner.session.as_ref().map(|s| s.selection_generation).unwrap_or(0);
-                    if revalidate_session_source(&session_window_id, session_generation, source, current_generation).is_ok() {
-                        let _ = self.window_backend.show();
-                        let target = if inner.config.effective.mode == OverlayMode::Interactive {
-                            OverlayState::Interactive
-                        } else {
-                            OverlayState::Visible
-                        };
-                        let _ = Self::transition_locked(&mut inner, target, "janela de origem restaurada", &mut events);
+                    // Revalidar antes de mostrar (§10.1) + portas da
+                    // restauração (§14): pressão crítica/erro, pausa ou
+                    // ocultação manual impedem o reaparecimento.
+                    if let Some(reason) = Self::restore_blocked_locked(&inner) {
+                        Self::record_error_locked(
+                            &mut inner,
+                            format!("Restauração adiada: {reason}."),
+                        );
                     } else {
-                        self.end_session_locked(&mut inner, &mut events, "revalidação falhou após restauração", false);
+                        let source = self.sources.selected_source();
+                        let session_window_id = inner.session.as_ref().map(|s| s.window_id.clone()).unwrap_or_default();
+                        let session_generation = inner.session.as_ref().map(|s| s.selection_generation).unwrap_or(0);
+                        let session_process_start_time = inner.session.as_ref().map(|s| s.process_start_time).unwrap_or(0);
+                        if revalidate_session_source(&session_window_id, session_generation, session_process_start_time, source).is_ok() {
+                            if let Err(err) = self.window_backend.show() {
+                                Self::note_window_error_locked(&mut inner, "exibição após restauração", &err);
+                            } else {
+                                let target = if inner.config.effective.mode == OverlayMode::Interactive {
+                                    OverlayState::Interactive
+                                } else {
+                                    OverlayState::Visible
+                                };
+                                // Hidden → Interactive não é transição
+                                // válida: passa por Visible primeiro.
+                                if target == OverlayState::Interactive {
+                                    let _ = Self::transition_locked(&mut inner, OverlayState::Visible, "janela de origem restaurada", &mut events);
+                                }
+                                let _ = Self::transition_locked(&mut inner, target, "janela de origem restaurada", &mut events);
+                                self.apply_mode_to_window_locked(&mut inner);
+                            }
+                        } else {
+                            self.end_session_locked(&mut inner, &mut events, "revalidação falhou após restauração", false);
+                        }
                     }
                 }
             }
@@ -1094,12 +1539,19 @@ impl OverlayManager {
                 inner.capture_paused = false;
             }
             OverlaySourceEvent::CaptureEnded => {
-                if inner.session.as_ref().and_then(|s| s.capture_session_id.clone()).is_some() {
+                // Só sessões vinculadas terminam com a captura (§13.2):
+                // uma sessão de diagnóstico nunca "perde" uma captura
+                // que não era dela.
+                if inner.session.as_ref().map(|s| s.kind) == Some(OverlaySessionKind::CaptureBound) {
                     self.end_session_locked(&mut inner, &mut events, "captura encerrada", false);
                 }
             }
             OverlaySourceEvent::GeometryChanged | OverlaySourceEvent::MonitorChanged => {
-                self.recompute_geometry_locked(&mut inner, &mut events);
+                if !self.recompute_geometry_locked(&mut inner, &mut events) {
+                    // Sem geometria confiável: mantém a janela oculta
+                    // (§10.2) em vez de inventar posição.
+                    self.hide_for_unreliable_geometry_locked(&mut inner, &mut events);
+                }
             }
         }
         drop(inner);
@@ -1107,16 +1559,19 @@ impl OverlayManager {
     }
 
     /// Recalcula a geometria a partir da origem vigente (§11.1, §12).
-    /// Assume o bloqueio tomado.
-    fn recompute_geometry_locked(&self, inner: &mut OverlayInner, events: &mut Vec<OverlayEventPayload>) {
-        let Some(source) = self.sources.selected_source() else { return };
-        let Some(session) = inner.session.clone() else { return };
+    /// Assume o bloqueio tomado. Devolve `false` quando não há
+    /// geometria confiável — o chamador decide (ocultar, nunca inventar).
+    fn recompute_geometry_locked(&self, inner: &mut OverlayInner, events: &mut Vec<OverlayEventPayload>) -> bool {
+        let Some(source) = self.sources.selected_source() else { return false };
+        let Some(session) = inner.session.clone() else { return false };
         if source.window_id != session.window_id {
-            return; // Nunca reposicionar para outra origem.
+            return false; // Nunca reposicionar para outra origem.
         }
-        let geometry = self.compute_geometry_locked(inner, &source);
+        let Some(geometry) = self.compute_geometry_locked(inner, &source) else {
+            return false;
+        };
         if geometry.geometry_revision == inner.geometry.geometry_revision {
-            return;
+            return true;
         }
         let previous = inner.state;
         let _ = Self::transition_locked(inner, OverlayState::Repositioning, "atualizando geometria", events);
@@ -1124,12 +1579,31 @@ impl OverlayManager {
         if let Some(session) = inner.session.as_mut() {
             session.geometry_revision = geometry.geometry_revision;
         }
-        let _ = self.window_backend.set_position(geometry.x, geometry.y);
-        let _ = self.window_backend.set_size(geometry.width, geometry.height);
+        if let Err(err) = self.window_backend.set_position(geometry.x, geometry.y) {
+            Self::note_window_error_locked(inner, "posicionamento da janela", &err);
+        }
+        if let Err(err) = self.window_backend.set_size(geometry.width, geometry.height) {
+            Self::note_window_error_locked(inner, "redimensionamento da janela", &err);
+        }
+        self.validate_position_locked(inner);
         events.push(Self::event_locked(inner, OverlayEventKind::GeometryChanged, json!({"x": geometry.x, "y": geometry.y, "width": geometry.width, "height": geometry.height, "monitor_id": geometry.monitor_id, "dpi": geometry.dpi, "geometry_revision": geometry.geometry_revision})));
         let back = if previous == OverlayState::Interactive { OverlayState::Interactive } else { OverlayState::Visible };
         if matches!(previous, OverlayState::Visible | OverlayState::Interactive) {
             let _ = Self::transition_locked(inner, back, "geometria atualizada", events);
+        }
+        true
+    }
+
+    /// Oculta a janela quando a geometria não é confiável (§10.2):
+    /// sem monitor, a janela não permanece visível numa posição
+    /// inventada — fica oculta até a origem ser revalidada.
+    fn hide_for_unreliable_geometry_locked(&self, inner: &mut OverlayInner, events: &mut Vec<OverlayEventPayload>) {
+        if matches!(inner.state, OverlayState::Visible | OverlayState::Interactive | OverlayState::Repositioning) {
+            if let Err(err) = self.window_backend.hide() {
+                Self::note_window_error_locked(inner, "ocultação por geometria não confiável", &err);
+            }
+            Self::record_error_locked(inner, "Geometria da origem não confiável: overlay oculto até revalidação.".to_string());
+            let _ = Self::transition_locked(inner, OverlayState::Hidden, "sem geometria confiável", events);
         }
     }
 
@@ -1140,8 +1614,7 @@ impl OverlayManager {
             return Err(OverlayError::session_not_found());
         };
         let source = self.sources.selected_source();
-        let current_generation = self.sources.selection_generation();
-        revalidate_session_source(&session.window_id, session.selection_generation, source, current_generation).map(|_| ())
+        revalidate_session_source(&session.window_id, session.selection_generation, session.process_start_time, source).map(|_| ())
     }
 
     /// Ciclo de reconciliação + agendamento (§16, §24).
@@ -1164,50 +1637,94 @@ impl OverlayManager {
             return; // Overlay inativo: sem atualizações contínuas (§26).
         };
         let mut events = Vec::new();
-        // --- Revalidação da origem (§10.1) ---
+        // --- Revalidação da origem (§10.1, §13.1) ---
         let source = self.sources.selected_source();
-        let current_generation = self.sources.selection_generation();
-        match revalidate_session_source(&session.window_id, session.selection_generation, source.clone(), current_generation) {
+        match revalidate_session_source(&session.window_id, session.selection_generation, session.process_start_time, source.clone()) {
             Ok(validated) => {
                 let snapshot = validated.snapshot;
                 let minimized = snapshot.state == crate::windows::window_types::WindowTrackingState::Minimized;
                 let was_minimized = inner.last_source_state
                     == Some(crate::windows::window_types::WindowTrackingState::Minimized);
                 if minimized && matches!(inner.state, OverlayState::Visible | OverlayState::Interactive | OverlayState::Repositioning) {
-                    let _ = self.window_backend.hide();
+                    if let Err(err) = self.window_backend.hide() {
+                        Self::note_window_error_locked(&mut inner, "ocultação por minimização da origem", &err);
+                    }
                     let _ = Self::transition_locked(&mut inner, OverlayState::Hidden, "janela de origem minimizada", &mut events);
                 } else if !minimized && was_minimized && inner.state == OverlayState::Hidden && !inner.manual_hidden {
-                    let _ = self.window_backend.show();
-                    let target = if inner.config.effective.mode == OverlayMode::Interactive {
-                        OverlayState::Interactive
-                    } else {
-                        OverlayState::Visible
-                    };
-                    let _ = Self::transition_locked(&mut inner, target, "janela de origem restaurada", &mut events);
+                    // Portas da restauração (§14): sem reaparecimento
+                    // sob pressão crítica/erro ou pausa.
+                    if Self::restore_blocked_locked(&inner).is_none() {
+                        if let Err(err) = self.window_backend.show() {
+                            Self::note_window_error_locked(&mut inner, "exibição após restauração", &err);
+                        } else {
+                            let target = if inner.config.effective.mode == OverlayMode::Interactive {
+                                OverlayState::Interactive
+                            } else {
+                                OverlayState::Visible
+                            };
+                            if target == OverlayState::Interactive {
+                                let _ = Self::transition_locked(&mut inner, OverlayState::Visible, "janela de origem restaurada", &mut events);
+                            }
+                            let _ = Self::transition_locked(&mut inner, target, "janela de origem restaurada", &mut events);
+                            self.apply_mode_to_window_locked(&mut inner);
+                        }
+                    }
                 }
-                // Mudança de geometria/DPI/monitor da origem (§11.1, §12).
-                let geometry_changed = snapshot.width != inner.last_source_width
+                // Mudança de geometria/DPI/monitor da origem (§10,
+                // §11.1, §12): X/Y e foco também contam — uma janela
+                // movida sem redimensionar mudava de lugar sem o
+                // overlay perceber.
+                let focus_changed = snapshot.focused != inner.last_source_focused;
+                let geometry_changed = snapshot.x != inner.last_source_x
+                    || snapshot.y != inner.last_source_y
+                    || snapshot.client_x != inner.last_source_client_x
+                    || snapshot.client_y != inner.last_source_client_y
+                    || snapshot.width != inner.last_source_width
                     || snapshot.height != inner.last_source_height
                     || snapshot.monitor_id != inner.last_source_monitor_id
                     || snapshot.dpi != inner.last_source_dpi;
                 if geometry_changed && matches!(inner.state, OverlayState::Visible | OverlayState::Interactive | OverlayState::Hidden | OverlayState::Suspended) {
-                    self.recompute_geometry_locked(&mut inner, &mut events);
+                    if !self.recompute_geometry_locked(&mut inner, &mut events) {
+                        self.hide_for_unreliable_geometry_locked(&mut inner, &mut events);
+                    }
+                }
+                // Primeiro plano mudou (§12): `always_on_top` acompanha
+                // a origem — sem inventar foco.
+                if focus_changed && inner.window_created {
+                    if let Err(err) = self.window_backend.set_always_on_top(snapshot.focused) {
+                        Self::note_window_error_locked(&mut inner, "always-on-top da janela", &err);
+                    }
                 }
                 inner.last_source_state = Some(snapshot.state);
                 inner.last_source_monitor_id = snapshot.monitor_id.clone();
                 inner.last_source_width = snapshot.width;
                 inner.last_source_height = snapshot.height;
                 inner.last_source_dpi = snapshot.dpi;
-                // Captura pausada/encerrada (§10.1).
+                inner.last_source_x = snapshot.x;
+                inner.last_source_y = snapshot.y;
+                inner.last_source_client_x = snapshot.client_x;
+                inner.last_source_client_y = snapshot.client_y;
+                inner.last_source_focused = snapshot.focused;
+                // Captura pausada/encerrada (§10.1, §13.2): só sessões
+                // vinculadas seguem a captura — e só a captura vinculada
+                // (mesmo id E geração, da mesma janela).
                 let capture_status = self.sources.capture_status();
                 let capture_session_id = capture_status.session.as_ref().map(|s| s.session_id.clone());
                 inner.capture_paused = capture_status.manual_paused
                     || matches!(capture_status.state, CaptureState::Paused);
-                if session.capture_session_id.is_some() && capture_session_id != session.capture_session_id {
-                    self.end_session_locked(&mut inner, &mut events, "captura encerrada", false);
-                    drop(inner);
-                    self.emit_all(events);
-                    return;
+                if session.kind == OverlaySessionKind::CaptureBound {
+                    let still_bound = capture_binding_matches(
+                        session.capture_session_id.as_deref(),
+                        session.capture_session_generation,
+                        capture_status.session.as_ref().map(|s| s.session_id.as_str()),
+                        capture_status.session.as_ref().map(|s| s.generation),
+                    ) && capture_status.session.as_ref().map(|s| s.window_id.as_str()) == Some(session.window_id.as_str());
+                    if !still_bound {
+                        self.end_session_locked(&mut inner, &mut events, "captura encerrada", false);
+                        drop(inner);
+                        self.emit_all(events);
+                        return;
+                    }
                 }
                 inner.last_capture_session_id = capture_session_id;
                 // Pressão/telemetria/backend (§17.1).
@@ -1236,7 +1753,9 @@ impl OverlayManager {
                 );
                 if minimized {
                     if matches!(inner.state, OverlayState::Visible | OverlayState::Interactive | OverlayState::Repositioning) {
-                        let _ = self.window_backend.hide();
+                        if let Err(err) = self.window_backend.hide() {
+                            Self::note_window_error_locked(&mut inner, "ocultação por minimização da origem", &err);
+                        }
                         let _ = Self::transition_locked(&mut inner, OverlayState::Hidden, "janela de origem minimizada", &mut events);
                     }
                     inner.last_source_state = Some(crate::windows::window_types::WindowTrackingState::Minimized);
@@ -1251,31 +1770,41 @@ impl OverlayManager {
             }
         }
         // --- Agendamento de snapshots (§16) ---
+        // Construir só quando a emissão está prevista (§16.1): o tick
+        // de 50 ms não constrói snapshot a cada ciclo — a 2 Hz, ~2
+        // construções/s em vez de ~20.
         if inner.state.emits_snapshots() {
             let hz = self.effective_hz_locked(&inner);
-            let snapshot = OverlayDataAggregator::build_snapshot(
-                self.sources.as_ref(),
-                &session.session_id,
-                session.generation,
-                inner.snapshot_sequence + 1,
-                now_str(),
-                hz,
-            );
-            inner.snapshot_sequence += 1;
-            inner.last_snapshot = Some(snapshot.clone());
-            inner.last_snapshot_at = Some(Instant::now());
-            inner.scheduler.offer(snapshot);
             let now = Instant::now();
-            if let Some(due) = inner.scheduler.take_due(now, hz, true) {
-                events.push(OverlayEventPayload {
-                    event: OverlayEventKind::SnapshotUpdated,
-                    session_id: Some(session.session_id.clone()),
-                    generation: Some(session.generation),
-                    revision: inner.revision,
-                    state: Some(inner.state),
-                    at: now_str(),
-                    detail: serde_json::to_value(&due).unwrap_or(serde_json::Value::Null),
-                });
+            if inner.scheduler.emission_due(now, hz, true) {
+                let snapshot = OverlayDataAggregator::build_snapshot(
+                    self.sources.as_ref(),
+                    &session,
+                    inner.snapshot_sequence + 1,
+                    now_str(),
+                    hz,
+                );
+                inner.snapshot_sequence += 1;
+                inner.last_snapshot = Some(snapshot.clone());
+                inner.last_snapshot_at = Some(Instant::now());
+                if inner.scheduler.offer(snapshot) {
+                    if let Some(due) = inner.scheduler.take_due(now, hz, true) {
+                        events.push(OverlayEventPayload {
+                            event: OverlayEventKind::SnapshotUpdated,
+                            session_id: Some(session.session_id.clone()),
+                            generation: Some(session.generation),
+                            revision: inner.revision,
+                            state: Some(inner.state),
+                            at: now_str(),
+                            detail: serde_json::to_value(&due).unwrap_or(serde_json::Value::Null),
+                        });
+                    }
+                } else {
+                    // Coalescido por dedup semântica (§16.2): os dados
+                    // exibidos continuam atuais; a próxima verificação
+                    // ocorre só no próximo intervalo de emissão.
+                    inner.scheduler.mark_checked(now);
+                }
             }
         }
         drop(inner);
@@ -1313,31 +1842,62 @@ impl OverlayManager {
         }
     }
 
-    /// Encerramento (§24): a janela flutuante é destruída ANTES dos
-    /// serviços dos quais ela depende — `main.rs` chama `shutdown()` do
-    /// overlay antes de Vision, Capture e Window Manager. Operações de
-    /// segurança/encerramento não dependem do orçamento P3 (§17).
+    /// Encerramento (§24, §19): a janela flutuante é destruída ANTES
+    /// dos serviços dos quais ela depende — `main.rs` chama `shutdown()`
+    /// do overlay antes de Vision, Capture e Window Manager. Operações
+    /// de segurança/encerramento não dependem do orçamento P3 (§17).
+    ///
+    /// Fase 09.1 (§19.1): o join da thread de fundo tem timeout
+    /// explícito de 5 s (mesmo padrão do Capture Manager). Em timeout,
+    /// o handle é MANTIDO para nova tentativa e o estado fica
+    /// `StopTimeout` — nunca registrado como limpo. Falha na
+    /// destruição da janela deixa o estado em `StopFailed`, com a
+    /// referência preservada.
     pub fn shutdown(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.set_shutdown_state(OverlayShutdownState::Stopping);
+        if !self.wait_background_thread(Duration::from_secs(SHUTDOWN_JOIN_TIMEOUT_SECS)) {
+            // Timeout: mantém o handle para nova tentativa (§19.1).
+            self.shutdown_timeouts.fetch_add(1, Ordering::SeqCst);
+            self.set_shutdown_state(OverlayShutdownState::StopTimeout);
+            if let Ok(mut inner) = self.inner.try_lock() {
+                Self::record_error_locked(
+                    &mut inner,
+                    format!(
+                        "Encerramento do overlay: a thread de fundo não finalizou em {SHUTDOWN_JOIN_TIMEOUT_SECS} s — handle mantido para nova tentativa."
+                    ),
+                );
+            }
+            return;
+        }
+        // Thread finalizada: o handle pode ser removido com segurança.
         if let Ok(mut slot) = self.background_thread.lock() {
             if let Some(handle) = slot.take() {
                 let _ = handle.join();
             }
         }
         let mut events = Vec::new();
+        let mut stopped = false;
         if let Ok(mut inner) = self.inner.lock() {
             if inner.session.is_some() {
                 self.end_session_locked(&mut inner, &mut events, "encerramento do aplicativo", false);
             }
             // Sem sessão, ainda garante a destruição da janela e a
             // liberação da reserva (nenhuma sessão abandonada, §25).
-            let _ = self.window_backend.destroy();
-            inner.window_created = false;
-            inner.resource.release();
-            if inner.state != OverlayState::Stopped && inner.state != OverlayState::Idle {
-                let _ = Self::transition_locked(&mut inner, OverlayState::Stopped, "encerramento do aplicativo", &mut events);
+            if inner.session.is_none() {
+                if self.destroy_window_locked(&mut inner, "encerramento").is_ok() {
+                    if inner.state != OverlayState::Stopped && inner.state != OverlayState::Idle {
+                        let _ = Self::transition_locked(&mut inner, OverlayState::Stopped, "encerramento do aplicativo", &mut events);
+                    }
+                    stopped = inner.state == OverlayState::Stopped || inner.state == OverlayState::Idle;
+                }
             }
         }
+        self.set_shutdown_state(if stopped {
+            OverlayShutdownState::Stopped
+        } else {
+            OverlayShutdownState::StopFailed
+        });
         self.emit_all(events);
     }
 }
@@ -1621,8 +2181,10 @@ mod tests {
             .set_position(OverlayPosition { anchor: OverlayAnchor::BottomRight, offset_x: 0, offset_y: 0, margin_px: 12 })
             .expect("reposiciona");
         assert_eq!(geometry.geometry_revision, 2);
-        let area = WorkArea::from_monitor(&h.sources.monitors()[0]);
-        assert_eq!(geometry.x, area.x + area.width - geometry.width as i32 - 12);
+        // Âncora relativa à área cliente da origem (100,80,800×600),
+        // não à área útil do monitor (§10.2, Fase 09.1).
+        assert_eq!(geometry.x, 100 + 800 - geometry.width as i32 - 12);
+        assert_eq!(geometry.y, 80 + 600 - geometry.height as i32 - 12);
         assert_eq!(h.sink.count(OverlayEventKind::GeometryChanged), 2, "start + set_position");
     }
 
@@ -1743,6 +2305,8 @@ mod tests {
     #[test]
     fn capture_paused_flags_snapshot_not_state() {
         let h = harness();
+        // Sessão vinculada (§13.2): só ela carrega estado de captura.
+        h.sources.set_capture_session(Some("cap-1".to_string()), 1);
         start(&h);
         h.sources.set_capture_state(CaptureState::Paused);
         h.manager.tick();
@@ -1772,5 +2336,293 @@ mod tests {
         assert!(second.sequence > first.sequence);
         assert_eq!(first.session_id, second.session_id);
         assert_eq!(first.generation, second.generation);
+    }
+
+    // --- Regressão Fase 09.1 (§20) ---
+
+    #[test]
+    fn start_blocked_under_critical_pressure() {
+        let h = harness();
+        h.manager.apply_resource_state(ResourcePressure::Critical).expect("aplica CRITICAL");
+        let err = h.manager.start("w1", true, None).expect_err("start sob crítica");
+        assert_eq!(err.kind, OverlayErrorKind::InvalidState);
+        assert!(!h.window.created(), "janela não pode nascer sob pressão crítica");
+        assert_eq!(h.manager.get_status().state, OverlayState::Idle);
+    }
+
+    #[test]
+    fn show_blocked_under_critical_pressure() {
+        let h = harness();
+        start(&h);
+        h.manager.apply_resource_state(ResourcePressure::Critical).expect("aplica CRITICAL");
+        assert_eq!(h.manager.get_status().state, OverlayState::Suspended);
+        assert!(!h.window.created(), "janela liberada sob pressão crítica");
+        let err = h.manager.show().expect_err("show sob crítica");
+        assert_eq!(err.kind, OverlayErrorKind::InvalidState);
+        assert!(!h.window.created(), "show não recria sob pressão crítica");
+        assert_eq!(h.manager.get_status().state, OverlayState::Suspended);
+    }
+
+    #[test]
+    fn critical_pressure_suspends_overlay_regardless_of_provider() {
+        // §8: as isenções `!is_live` foram removidas — a política é
+        // idêntica para o provedor live e para o simulado: o mesmo
+        // código é exercitado aqui e em produção. A confirmação com o
+        // provedor live real é a homologação no Windows (§21).
+        let h = harness();
+        start(&h);
+        let status = h.manager.apply_resource_state(ResourcePressure::Critical).expect("aplica CRITICAL");
+        assert_eq!(status.state, OverlayState::Suspended);
+        assert!(!h.window.created(), "janela liberada sob pressão crítica");
+        // Recuperação: a janela volta quando a pressão normaliza.
+        let status = h.manager.apply_resource_state(ResourcePressure::Normal).expect("aplica NORMAL");
+        assert_eq!(status.state, OverlayState::Visible);
+        assert!(h.window.created());
+    }
+
+    #[test]
+    fn insufficient_budget_refuses_window_creation() {
+        let h = harness();
+        // 40 MiB concedidos < 50 MiB estimados (§9.1).
+        h.manager.set_granted_budget(Some(40 * 1024 * 1024), None).expect("concessão");
+        let err = h.manager.start("w1", true, None).expect_err("orçamento insuficiente");
+        assert_eq!(err.kind, OverlayErrorKind::ResourceExhausted);
+        assert!(!h.window.created());
+        assert_eq!(h.manager.get_status().state, OverlayState::Idle);
+    }
+
+    #[test]
+    fn old_grant_discarded_by_new_grant() {
+        let h = harness();
+        h.manager.set_granted_budget(Some(40 * 1024 * 1024), None).expect("concessão 40 MiB");
+        assert!(h.manager.start("w1", true, None).is_err(), "concessão antiga insuficiente recusa");
+        // Só a concessão vigente conta: 80 MiB admitem a criação.
+        h.manager.set_granted_budget(Some(80 * 1024 * 1024), None).expect("concessão 80 MiB");
+        let session = start(&h);
+        assert_eq!(session.window_id, "w1");
+        assert!(h.window.created());
+    }
+
+    #[test]
+    fn new_generation_invalidates_previous_authorization() {
+        // §13.1: autorizada 1, snapshot 2, seleção vigente 2 → REJEITA
+        // (a condição antiga aceitava, porque 2 == 2).
+        let h = harness();
+        start(&h);
+        h.sources.set_selection_generation(2);
+        h.manager.tick();
+        let status = h.manager.get_status();
+        assert_eq!(status.state, OverlayState::Stopped, "nova geração invalida a autorização anterior");
+        assert!(status.session.is_none());
+    }
+
+    #[test]
+    fn revocation_during_publication_discards_old_data() {
+        let h = harness();
+        start(&h);
+        h.manager.tick();
+        assert_eq!(h.sink.count(OverlayEventKind::SnapshotUpdated), 1, "um snapshot publicado");
+        h.manager.on_source_event(OverlaySourceEvent::AuthorizationRevoked);
+        let status = h.manager.get_status();
+        assert_eq!(status.state, OverlayState::Stopped);
+        assert!(status.session.is_none());
+        assert!(h.manager.get_snapshot().is_none(), "dados antigos descartados após revogação");
+        assert!(h.manager.get_diagnostics().snapshot_age_ms.is_none(), "idade do snapshot limpa");
+    }
+
+    #[test]
+    fn move_without_resize_updates_position() {
+        // §10.2: a origem move 155/85 sem redimensionar — o tick tem
+        // de perceber só por X/Y.
+        let h = harness();
+        start(&h);
+        let before = {
+            let inner = h.manager.lock_inner().expect("lock");
+            inner.geometry.clone()
+        };
+        assert_eq!((before.x, before.y), (112, 92));
+        h.sources.set_source_position(255, 165);
+        h.manager.tick();
+        let after = {
+            let inner = h.manager.lock_inner().expect("lock");
+            inner.geometry.clone()
+        };
+        assert_eq!((after.x, after.y), (267, 177), "deslocamento de 155/85 percebido sem redimensionar");
+        assert_eq!(after.geometry_revision, before.geometry_revision + 1);
+        assert_eq!(h.sink.count(OverlayEventKind::GeometryChanged), 2, "start + tick");
+    }
+
+    #[test]
+    fn dynamic_dpi_change_keeps_position_consistent() {
+        let h = harness();
+        start(&h);
+        h.sources.set_source_monitor("DISPLAY2", 144);
+        h.manager.on_source_event(OverlaySourceEvent::MonitorChanged);
+        let geometry = {
+            let inner = h.manager.lock_inner().expect("lock");
+            inner.geometry.clone()
+        };
+        assert_eq!(geometry.monitor_id.as_deref(), Some("DISPLAY2"));
+        assert_eq!(geometry.dpi, 144);
+        assert!(geometry.x < 0, "x no secundário deve ser negativo, obteve {}", geometry.x);
+        assert!(geometry.x + geometry.width as i32 <= 0, "contido na área útil do secundário");
+        assert!(geometry.y >= 0);
+    }
+
+    #[test]
+    fn start_without_monitor_refuses_creation() {
+        // §10.2: sem monitor, não criar — nunca inventar 1920×1080.
+        let h = harness();
+        h.sources.set_monitors(vec![]);
+        let err = h.manager.start("w1", true, None).expect_err("sem monitor");
+        assert_eq!(err.kind, OverlayErrorKind::InvalidSource);
+        assert!(!h.window.created());
+        assert_eq!(h.manager.get_status().state, OverlayState::Idle);
+    }
+
+    #[test]
+    fn informative_mode_does_not_block_interaction() {
+        // §12: informativo = click-through + sem foco; interativo = o
+        // inverso; desativar o interativo libera foco e interação.
+        let h = harness();
+        start(&h);
+        assert!(h.window.ignore_cursor_events(), "informativo: click-through ativo");
+        assert!(!h.window.focusable(), "informativo: sem foco");
+        h.manager.set_mode(OverlayMode::Interactive).expect("modo interativo");
+        assert!(!h.window.ignore_cursor_events(), "interativo: click-through desativado");
+        assert!(h.window.focusable(), "interativo: com foco");
+        h.manager.set_mode(OverlayMode::Informative).expect("volta a informativo");
+        assert!(h.window.ignore_cursor_events(), "interativo desativado: click-through de volta");
+        assert!(!h.window.focusable(), "interativo desativado: foco liberado");
+    }
+
+    #[test]
+    fn focus_change_updates_always_on_top() {
+        // §12: `always_on_top` acompanha a origem em primeiro plano.
+        let h = harness();
+        start(&h);
+        assert!(h.window.always_on_top(), "origem em primeiro plano");
+        h.sources.set_source_focused(false);
+        h.manager.tick();
+        assert!(!h.window.always_on_top(), "origem fora do primeiro plano");
+        h.sources.set_source_focused(true);
+        h.manager.tick();
+        assert!(h.window.always_on_top(), "origem de volta ao primeiro plano");
+    }
+
+    #[test]
+    fn diagnostic_session_never_adopts_later_capture() {
+        // §13.2: sessão de diagnóstico não adota captura iniciada depois.
+        let h = harness();
+        let session = start(&h);
+        assert_eq!(session.kind, OverlaySessionKind::Diagnostic);
+        h.sources.set_capture_session(Some("cap-1".to_string()), 1);
+        h.manager.tick();
+        let status = h.manager.get_status();
+        assert_eq!(status.state, OverlayState::Visible, "diagnóstico não termina com a captura");
+        assert!(status.session.as_ref().and_then(|s| s.capture_session_id.clone()).is_none(), "diagnóstico não adota a captura");
+        let snapshot = h.manager.get_snapshot().expect("snapshot");
+        assert!(snapshot.capture_state.is_none(), "sem estado de captura no diagnóstico");
+    }
+
+    #[test]
+    fn bound_session_ends_when_capture_changes_generation() {
+        // §13.2: a captura vinculada trocou de geração → o vínculo não
+        // vale mais.
+        let h = harness();
+        h.sources.set_capture_session(Some("cap-1".to_string()), 1);
+        start(&h);
+        h.sources.set_capture_session(Some("cap-1".to_string()), 2);
+        h.manager.tick();
+        assert_eq!(h.manager.get_status().state, OverlayState::Stopped);
+        assert!(h.manager.get_status().session.is_none());
+    }
+
+    #[test]
+    fn config_applied_in_floating_window_carries_effective_config() {
+        // §18: o evento de configuração carrega a EFETIVA aplicada
+        // (não o padrão) e a revisão oficial avança.
+        let h = harness();
+        start(&h);
+        let revision_before = h.manager.get_status().revision;
+        let effective = h
+            .manager
+            .update_config(OverlayConfig { opacity: 0.5, ..OverlayConfig::default() })
+            .expect("config válida");
+        assert!((effective.opacity - 0.5).abs() < 1e-9);
+        let config_event = h
+            .sink
+            .emitted()
+            .iter()
+            .rev()
+            .find(|e| e.event == OverlayEventKind::ConfigurationChanged)
+            .expect("evento de configuração")
+            .clone();
+        assert!(config_event.revision > revision_before, "revisão oficial avançou");
+        let effective_opacity = config_event.detail["effective"]["opacity"]
+            .as_f64()
+            .expect("opacidade efetiva no evento");
+        assert!((effective_opacity - 0.5).abs() < 1e-9, "a flutuante recebe a efetiva, não o padrão");
+    }
+
+    #[test]
+    fn destroy_failure_preserves_handle_and_records_error() {
+        // §19: falha na destruição — a referência é preservada, o erro
+        // é registrado, o estado vai a Error (não a Stopped), e uma
+        // nova tentativa destrói.
+        let sources = Arc::new(MockOverlaySources::with_valid_source("w1"));
+        let window = Arc::new(MockOverlayWindowBackend::with_destroy_failure());
+        let sink = Arc::new(MockEventSink::new());
+        let manager = OverlayManager::with_backends(
+            Arc::clone(&sources) as Arc<dyn OverlaySources>,
+            Arc::clone(&window) as Arc<dyn OverlayWindowBackend>,
+            Arc::clone(&sink) as Arc<dyn OverlayEventSink>,
+        );
+        manager.start("w1", true, None).expect("início");
+        let stopped = manager.stop().expect("encerrar");
+        assert_eq!(stopped.state, OverlayState::Error, "falha na destruição vai a Error, não a Stopped");
+        assert!(stopped.session.is_some(), "sessão preservada para nova tentativa");
+        assert!(window.created(), "referência da janela preservada");
+        assert!(window.destroy_calls() >= 1);
+        assert!(manager.get_diagnostics().last_error.is_some(), "erro registrado");
+        // Nova tentativa após corrigir a falha: destrói e encerra.
+        if let Ok(mut state) = window.state.lock() {
+            state.fail_destroy = false;
+        }
+        let stopped = manager.stop().expect("encerrar de novo");
+        assert_eq!(stopped.state, OverlayState::Stopped);
+        assert!(stopped.session.is_none());
+        assert!(!window.created());
+    }
+
+    #[test]
+    fn shutdown_with_blocked_thread_is_bounded() {
+        // §19: encerramento com a thread de fundo bloqueada — o join
+        // tem timeout explícito (5 s): `StopTimeout`, handle mantido
+        // para nova tentativa; o segundo `shutdown()` conclui.
+        let sources = Arc::new(MockOverlaySources::with_valid_source("w1"));
+        let window = Arc::new(MockOverlayWindowBackend::new());
+        let sink = Arc::new(MockEventSink::new());
+        let manager = Arc::new(OverlayManager::with_backends(
+            Arc::clone(&sources) as Arc<dyn OverlaySources>,
+            Arc::clone(&window) as Arc<dyn OverlayWindowBackend>,
+            Arc::clone(&sink) as Arc<dyn OverlayEventSink>,
+        ));
+        manager.start("w1", true, None).expect("início");
+        manager.start_background_tasks();
+        // Bloqueia o bloqueio interno: o tick fica parado no lock.
+        let guard = manager.lock_inner().expect("lock");
+        let started = Instant::now();
+        manager.shutdown();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_secs(4), "o join esperou o timeout, levou {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(8), "shutdown limitado por timeout, levou {elapsed:?}");
+        assert_eq!(manager.shutdown_state(), OverlayShutdownState::StopTimeout);
+        assert_eq!(manager.shutdown_timeout_count(), 1);
+        drop(guard);
+        manager.shutdown();
+        assert_eq!(manager.shutdown_state(), OverlayShutdownState::Stopped);
+        assert_eq!(manager.get_status().state, OverlayState::Stopped);
+        assert!(!window.created());
     }
 }

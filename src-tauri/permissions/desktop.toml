@@ -1,4 +1,16 @@
 [[permission]]
+identifier = "allow-overlay-readonly"
+description = "Janela flutuante do overlay: somente leitura de status, configuração, snapshot, identidade da sessão e diagnóstico do overlay; assina apenas os eventos próprios overlay://*. Não permite iniciar captura, administrar backend, ativar visão, ler armazenamento genérico nem administrar outras janelas (Fase 09.1, §15)."
+commands.allow = [
+  "overlay_get_capabilities",
+  "overlay_get_status",
+  "overlay_get_config",
+  "overlay_get_snapshot",
+  "overlay_get_authorization_identity",
+  "overlay_get_diagnostics"
+]
+
+[[permission]]
 identifier = "allow-desktop-services"
 description = "Read own application diagnostics and access fixed application-owned JSON records only."
 commands.allow = [

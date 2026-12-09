@@ -45,6 +45,14 @@ pub trait OverlayWindowBackend: Send + Sync + std::fmt::Debug {
     fn set_size(&self, width: u32, height: u32) -> OverlayResult<()>;
     fn set_always_on_top(&self, always_on_top: bool) -> OverlayResult<()>;
     fn set_focusable(&self, focusable: bool) -> OverlayResult<()>;
+    /// Click-through (§12, Fase 09.1): `true` = os cliques atravessam
+    /// a janela (modo informativo); `false` = a janela recebe os
+    /// cliques nos próprios controles (modo interativo). Nunca
+    /// intercepta, encaminha ou simula entradas de outros aplicativos.
+    fn set_ignore_cursor_events(&self, ignore: bool) -> OverlayResult<()>;
+    /// Posição FÍSICA real da janela lida de volta do sistema (§11):
+    /// valida a posição aplicada. `None` sem janela ou sem leitura.
+    fn real_position_physical(&self) -> Option<(i32, i32)>;
     fn exists(&self) -> bool;
     fn is_visible(&self) -> bool;
     fn backend_name(&self) -> &'static str;
@@ -107,11 +115,22 @@ impl OverlayWindowBackend for TauriOverlayWindowBackend {
     }
 
     fn destroy(&self) -> OverlayResult<()> {
-        let mut guard = self.window.lock().map_err(|_| OverlayError::internal("Janela overlay indisponível."))?;
-        if let Some(window) = guard.take() {
-            window
-                .destroy()
-                .map_err(|e| OverlayError::window_failed(format!("Falha ao destruir a janela overlay: {e}")))?;
+        // §19 (Fase 09.1): o handle NUNCA é descartado antes de
+        // confirmar o sucesso. Em falha, a referência é preservada para
+        // acompanhamento/nova tentativa — o manager registra o erro e
+        // não trata a destruição como concluída.
+        let window = {
+            let guard = self.window.lock().map_err(|_| OverlayError::internal("Janela overlay indisponível."))?;
+            match guard.as_ref() {
+                Some(w) => w.clone(),
+                None => return Ok(()),
+            }
+        };
+        window
+            .destroy()
+            .map_err(|e| OverlayError::window_failed(format!("Falha ao destruir a janela overlay: {e}")))?;
+        if let Ok(mut guard) = self.window.lock() {
+            *guard = None;
         }
         Ok(())
     }
@@ -138,17 +157,25 @@ impl OverlayWindowBackend for TauriOverlayWindowBackend {
     }
 
     fn set_focusable(&self, focusable: bool) -> OverlayResult<()> {
-        // O foco é controlado na criação (`focused(false)`) e no modo:
-        // o modo informativo nunca captura foco; o interativo permite.
-        // Tauri 2 não expõe `set_focusable` estável em todas as
-        // plataformas — a garantia aqui é comportamental (a janela nasce
-        // sem foco e `show()` não a foca no modo informativo; o modo
-        // interativo foca explicitamente via `focus()`).
-        if focusable {
-            self.with_window(|w| w.set_focus())
-        } else {
-            Ok(())
-        }
+        // §12 (Fase 09.1): `set_focusable` REAL do Tauri 2
+        // (`Window::set_focusable`, desktop). O modo informativo nunca
+        // captura foco; o interativo permite. Antes, `false` retornava
+        // sucesso sem modificar a janela.
+        self.with_window(|w| w.set_focusable(focusable))
+    }
+
+    fn set_ignore_cursor_events(&self, ignore: bool) -> OverlayResult<()> {
+        // §12 (Fase 09.1): click-through real (`Window::
+        // set_ignore_cursor_events`, desktop) no modo informativo — os
+        // cliques atravessam a janela e chegam à origem. No interativo,
+        // a janela recebe os cliques nos próprios controles.
+        self.with_window(|w| w.set_ignore_cursor_events(ignore))
+    }
+
+    fn real_position_physical(&self) -> Option<(i32, i32)> {
+        let guard = self.window.lock().ok()?;
+        let window = guard.as_ref()?;
+        window.outer_position().ok().map(|p| (p.x, p.y))
     }
 
     fn exists(&self) -> bool {
@@ -175,10 +202,13 @@ pub struct MockWindowState {
     pub visible: bool,
     pub fail_create: bool,
     pub fail_show: bool,
+    pub fail_destroy: bool,
     pub positions: Vec<(i32, i32)>,
     pub sizes: Vec<(u32, u32)>,
     pub always_on_top: bool,
     pub focusable: bool,
+    /// Click-through ativo (§12): cliques atravessam a janela.
+    pub ignore_cursor_events: bool,
     pub destroy_calls: u32,
 }
 
@@ -201,6 +231,14 @@ impl MockOverlayWindowBackend {
         backend
     }
 
+    pub fn with_destroy_failure() -> Self {
+        let backend = Self::new();
+        if let Ok(mut state) = backend.state.lock() {
+            state.fail_destroy = true;
+        }
+        backend
+    }
+
     pub fn created(&self) -> bool {
         self.state.lock().map(|s| s.created).unwrap_or(false)
     }
@@ -215,6 +253,18 @@ impl MockOverlayWindowBackend {
 
     pub fn positions(&self) -> Vec<(i32, i32)> {
         self.state.lock().map(|s| s.positions.clone()).unwrap_or_default()
+    }
+
+    pub fn ignore_cursor_events(&self) -> bool {
+        self.state.lock().map(|s| s.ignore_cursor_events).unwrap_or(false)
+    }
+
+    pub fn focusable(&self) -> bool {
+        self.state.lock().map(|s| s.focusable).unwrap_or(false)
+    }
+
+    pub fn always_on_top(&self) -> bool {
+        self.state.lock().map(|s| s.always_on_top).unwrap_or(false)
     }
 }
 
@@ -235,9 +285,15 @@ impl OverlayWindowBackend for MockOverlayWindowBackend {
 
     fn destroy(&self) -> OverlayResult<()> {
         let mut state = self.state.lock().map_err(|_| OverlayError::internal("Mock de janela travado."))?;
+        state.destroy_calls += 1;
+        if state.fail_destroy {
+            // §19: falha na destruição — a referência é preservada
+            // (`created` continua verdadeiro) e o erro é registrado
+            // pelo manager; a próxima tentativa pode destruir.
+            return Err(OverlayError::window_failed("Falha simulada ao destruir a janela."));
+        }
         state.created = false;
         state.visible = false;
-        state.destroy_calls += 1;
         Ok(())
     }
 
@@ -281,6 +337,17 @@ impl OverlayWindowBackend for MockOverlayWindowBackend {
         let mut state = self.state.lock().map_err(|_| OverlayError::internal("Mock de janela travado."))?;
         state.focusable = focusable;
         Ok(())
+    }
+
+    fn set_ignore_cursor_events(&self, ignore: bool) -> OverlayResult<()> {
+        let mut state = self.state.lock().map_err(|_| OverlayError::internal("Mock de janela travado."))?;
+        state.ignore_cursor_events = ignore;
+        Ok(())
+    }
+
+    fn real_position_physical(&self) -> Option<(i32, i32)> {
+        // Mock a 100% DPI: a posição lógica registrada é a física.
+        self.state.lock().ok().and_then(|s| s.positions.last().copied())
     }
 
     fn exists(&self) -> bool {

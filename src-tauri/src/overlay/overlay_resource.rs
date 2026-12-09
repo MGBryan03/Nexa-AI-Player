@@ -25,6 +25,7 @@
 //! Fase 08 (§18), ~50 MB adicionais (meta < 60 MB, teto inicial 100 MB).
 //! A RAM solicitada antes da criação é essa estimativa, não uma medição.
 
+use super::overlay_errors::{OverlayError, OverlayResult};
 use super::overlay_types::OverlayConsumerRegistration;
 use crate::capture::ResourcePressure;
 use serde::{Deserialize, Serialize};
@@ -203,6 +204,35 @@ impl OverlayResourceController {
         self.reserved = true;
     }
 
+    /// Admissão REAL antes da criação (§9.1, Fase 09.1): a janela só é
+    /// criada quando o limite operacional vigente cobre a estimativa
+    /// (50 MiB). Concessão conhecida e insuficiente → recusada
+    /// (`ResourceExhausted`, §20); concessão desconhecida → vale o teto
+    /// de referência (100 MiB), mesmo padrão do Capture Manager — a
+    /// ausência de concessão nunca vira zero. A entrega da concessão
+    /// pelo canal de estado de recursos (`set_granted_budget`) é o elo
+    /// pendente da §9 (ver relatório): sem ela, o limite é sempre o
+    /// teto de referência.
+    pub fn try_reserve(&mut self) -> OverlayResult<()> {
+        if self.operational_ram_limit() < ESTIMATED_OVERLAY_RAM_BYTES {
+            return Err(OverlayError::new(
+                crate::overlay::overlay_errors::OverlayErrorKind::ResourceExhausted,
+                format!(
+                    "Orçamento insuficiente para o overlay: concedidos {} MiB, estimados {} MiB.",
+                    self.operational_ram_limit() / (1024 * 1024),
+                    ESTIMATED_OVERLAY_RAM_BYTES / (1024 * 1024),
+                ),
+            ));
+        }
+        self.reserve();
+        Ok(())
+    }
+
+    /// O limite operacional vigente cobre a estimativa de consumo?
+    pub fn budget_sufficient(&self) -> bool {
+        self.operational_ram_limit() >= ESTIMATED_OVERLAY_RAM_BYTES
+    }
+
     /// Concessão informada pelo canal de estado de recursos (§17): a RAM
     /// concedida passa a ser o limite operacional. `None` = concessão
     /// desconhecida (nunca zero — sem concessão conhecida, só o teto
@@ -294,5 +324,37 @@ mod tests {
         ctrl.release();
         assert!(!ctrl.reserved);
         assert_eq!(ctrl.state, OverlayConsumerState::Released);
+    }
+
+    #[test]
+    fn insufficient_known_grant_refuses_reservation() {
+        // §9.2 / §20: concedidos 40 MiB < estimados 50 MiB → recusa.
+        let mut ctrl = OverlayResourceController::new();
+        ctrl.set_granted_budget(Some(40 * 1024 * 1024), None);
+        let err = ctrl.try_reserve().expect_err("40 MiB não cobre 50 MiB");
+        assert_eq!(err.kind, crate::overlay::overlay_errors::OverlayErrorKind::ResourceExhausted);
+        assert!(!ctrl.reserved, "sem reserva sem orçamento");
+    }
+
+    #[test]
+    fn sufficient_known_grant_reserves_and_old_grant_is_discarded() {
+        // §20: a concessão antiga (insuficiente) é substituída pela
+        // nova — só a vigente vale para a tentativa.
+        let mut ctrl = OverlayResourceController::new();
+        ctrl.set_granted_budget(Some(40 * 1024 * 1024), None);
+        assert!(ctrl.try_reserve().is_err());
+        ctrl.set_granted_budget(Some(80 * 1024 * 1024), None);
+        assert!(ctrl.try_reserve().is_ok());
+        assert!(ctrl.reserved);
+        assert_eq!(ctrl.operational_ram_limit(), 80 * 1024 * 1024);
+    }
+
+    #[test]
+    fn unknown_grant_uses_reference_cap() {
+        // Sem concessão conhecida, o teto de referência (100 MiB) cobre
+        // a estimativa — a ausência nunca vira zero.
+        let mut ctrl = OverlayResourceController::new();
+        assert!(ctrl.budget_sufficient());
+        assert!(ctrl.try_reserve().is_ok());
     }
 }

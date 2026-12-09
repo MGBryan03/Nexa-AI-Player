@@ -25,7 +25,7 @@ import type {
   OverlayStatus,
 } from "@/types/overlay";
 
-export const OVERLAY_CONTRACT_VERSION = "0.9.0" as const;
+export const OVERLAY_CONTRACT_VERSION = "0.9.1" as const;
 
 export const OverlayContractVersionSchema = z.literal(OVERLAY_CONTRACT_VERSION);
 
@@ -48,7 +48,11 @@ export const OverlayModeSchema = z.enum(["Informative", "Interactive", "Compact"
 
 export const OverlayThemeSchema = z.enum(["dark", "light"]);
 
-export const OverlayAnimationsSchema = z.enum(["minimal", "full"]);
+// Fase 09.1: o Rust também emite "none" (efeitos reduzidos sob
+// DEGRADED — `overlay_config.rs`); "full" é valor solicitado do
+// frontend (o Rust não o valida na entrada: `config_from_ipc` não
+// lê `animations` — é campo efetivo do Rust).
+export const OverlayAnimationsSchema = z.enum(["minimal", "full", "none"]);
 
 export const OverlayAnchorSchema = z.enum([
   "top-left",
@@ -120,7 +124,9 @@ export const OverlayGeometrySchema = z.object({
   scale_factor: z.number().positive(),
   monitor_id: z.string().nullable(),
   monitor_name: z.string().nullable(),
-  work_area: OverlayRectSchema,
+  // Fase 09.1 (§10.2): `null` sem monitor confiável — nunca o
+  // 1920×1080 inventado.
+  work_area: OverlayRectSchema.nullable(),
   anchor: OverlayAnchorSchema,
   margin_px: z.number().int().nonnegative(),
   revision: z.number().int().nonnegative(),
@@ -140,6 +146,10 @@ export const OverlaySessionInfoSchema = z.object({
   window_id: z.string().min(1),
   window_title: z.string().nullable(),
   selection_generation: z.number().int().nonnegative(),
+  // Fase 09.1 (§13.2): tipo da sessão e identidade do processo dono
+  // da origem. Opcionais para compatibilidade com fixtures antigas.
+  kind: z.enum(["diagnostic", "capture_bound"]).optional(),
+  process_start_time: z.number().int().nonnegative().optional(),
   capture_session_id: z.string().nullable(),
   capture_session_generation: z.number().int().nonnegative().nullable(),
   geometry_revision: z.number().int().nonnegative(),
@@ -183,6 +193,13 @@ export const OverlayCaptureMetricsSchema = z.object({
   buffer_capacity: z.number().int().nonnegative().nullable(),
 });
 
+export const OverlayMetricFreshnessSchema = z.object({
+  source: z.string(),
+  available: z.boolean(),
+  stale: z.boolean(),
+  age_ms: z.number().int().nonnegative().nullable(),
+});
+
 /**
  * Contrato do snapshot (seção 13): `sequence` monotônica dentro da
  * sessão/generation e `generation` para invalidar snapshots de sessões
@@ -202,6 +219,16 @@ export const OverlaySnapshotSchema = z.object({
   data_age_ms: z.number().nonnegative(),
   telemetry_stale: z.boolean(),
   telemetry_available: z.boolean(),
+  // Fase 09.1 (§17): proveniência/idade/disponibilidade independentes
+  // por conjunto de métricas. Opcional para compatibilidade com
+  // fixtures antigas; o Rust sempre envia.
+  freshness: z
+    .object({
+      hardware: OverlayMetricFreshnessSchema,
+      capture: OverlayMetricFreshnessSchema,
+      resource: OverlayMetricFreshnessSchema,
+    })
+    .optional(),
   warnings: z.array(z.string()),
 });
 
@@ -242,6 +269,11 @@ export const OverlayDiagnosticsSchema = z.object({
   telemetry_stale: z.boolean(),
   snapshot_age_ms: z.number().nonnegative().nullable(),
   events_discarded: z.number().int().nonnegative(),
+  // Fase 09.1 (§11, §19): posição validada, estado do encerramento e
+  // timeouts de join. Opcionais para compatibilidade com fixtures antigas.
+  geometry_validated: z.boolean().optional(),
+  shutdown_state: z.string().optional(),
+  shutdown_timeouts: z.number().int().nonnegative().optional(),
   last_error: z.string().nullable(),
   monitors: z.array(OverlayMonitorInfoSchema),
   scale_factor: z.number().positive().nullable(),
@@ -254,6 +286,9 @@ export const OverlayAuthorizationIdentitySchema = z.object({
   generation: z.number().int().nonnegative(),
   window_id: z.string().min(1),
   selection_generation: z.number().int().nonnegative(),
+  // Fase 09.1 (§13.2): tipo da sessão. Opcional para compatibilidade
+  // com fixtures antigas.
+  kind: z.enum(["diagnostic", "capture_bound"]).optional(),
   capture_session_id: z.string().nullable(),
   capture_session_generation: z.number().int().nonnegative().nullable(),
   authorized: z.boolean(),

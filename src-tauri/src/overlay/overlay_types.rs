@@ -8,8 +8,13 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Versão do contrato do overlay (padronizada com a versão do app, 0.9.0).
-pub const OVERLAY_CONTRACT_VERSION: &str = "0.9.0";
+/// Versão do contrato do overlay (padronizada com a versão do app, 0.9.1).
+///
+/// Fase 09.1: o contrato muda — `DataFreshness` ganha proveniência por
+/// fonte, `OverlaySession` ganha o tipo de sessão (§13.2) e a identidade
+/// do processo, e `OverlaySnapshot.capture_state` passa a `Option`
+/// (sessão de diagnóstico não carrega estado de captura).
+pub const OVERLAY_CONTRACT_VERSION: &str = "0.9.1";
 
 /// Rótulo da única janela overlay (§7.1).
 pub const OVERLAY_WINDOW_LABEL: &str = "overlay";
@@ -286,6 +291,25 @@ impl OverlayConfig {
 /// Sessão do overlay (§10): identidade própria associada à origem
 /// autorizada. A sessão nunca é transferida silenciosamente para outra
 /// origem — qualquer troca exige nova associação explícita.
+///
+/// Fase 09.1 (§13.2): o tipo de sessão é explícito. `Diagnostic` não
+/// possui captura associada e NUNCA adota uma captura iniciada depois
+/// (sem associação implícita); `CaptureBound` exige a identidade da
+/// captura e a revalida continuamente — captura encerrada ou trocada
+/// encerra o overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlaySessionKind {
+    Diagnostic,
+    CaptureBound,
+}
+
+impl Default for OverlaySessionKind {
+    fn default() -> Self {
+        OverlaySessionKind::Diagnostic
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OverlaySession {
     pub session_id: String,
@@ -295,6 +319,12 @@ pub struct OverlaySession {
     pub window_title: Option<String>,
     /// Geração da seleção no momento da associação.
     pub selection_generation: u64,
+    /// Tipo de sessão (§13.2): diagnóstico ou vinculado à captura.
+    pub kind: OverlaySessionKind,
+    /// Horário de criação do processo dono da origem (FILETIME), parte
+    /// da identidade: PID reutilizado por outro processo não confirma a
+    /// mesma janela (§13.1).
+    pub process_start_time: u64,
     /// Captura correspondente (pode ser `None` quando não há captura
     /// ativa — o overlay mostra origem/recursos mesmo sem captura).
     pub capture_session_id: Option<String>,
@@ -319,6 +349,8 @@ pub struct OverlayAuthorizationIdentity {
     pub generation: u64,
     pub window_id: String,
     pub selection_generation: u64,
+    /// Tipo da sessão (§13.2).
+    pub kind: OverlaySessionKind,
     pub capture_session_id: Option<String>,
     pub capture_session_generation: Option<u64>,
     pub authorized: bool,
@@ -399,7 +431,51 @@ pub struct CaptureMetricsSnapshot {
     pub paused: bool,
 }
 
+/// Atualidade de UM conjunto de métricas (§17, Fase 09.1).
+///
+/// Cada fonte possui proveniência, idade e disponibilidade
+/// independentes: uma leitura local de RAM nunca comprova que o backend
+/// está conectado, nem que a GPU, a VRAM ou a captura estão atuais.
+/// `source`: "bridge-cache" (telemetria do backend Python), "native"
+/// (coleta nativa do Windows), "capture-manager", "resource-engine",
+/// "mock" (testes) ou "none" (sem dados). `age_ms`: `None` quando a
+/// idade não é conhecida (nunca inventada).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetricFreshness {
+    pub source: String,
+    pub available: bool,
+    pub stale: bool,
+    pub age_ms: Option<u64>,
+}
+
+impl MetricFreshness {
+    /// Dado atual, com idade conhecida quando houver.
+    pub fn fresh(source: &str, age_ms: Option<u64>) -> Self {
+        Self { source: source.to_string(), available: true, stale: false, age_ms }
+    }
+
+    /// Fonte sem dados: indisponível e defasada.
+    pub fn unavailable(source: &str) -> Self {
+        Self { source: source.to_string(), available: false, stale: true, age_ms: None }
+    }
+
+    /// Fonte não associada a esta sessão (ex.: captura numa sessão de
+    /// diagnóstico): sem dados, mas NÃO defasada — a ausência é
+    /// esperada, não uma falha.
+    pub fn not_applicable(source: &str) -> Self {
+        Self { source: source.to_string(), available: false, stale: false, age_ms: None }
+    }
+}
+
 /// Atualidade dos dados do snapshot (§13, §14.4).
+///
+/// Fase 09.1 (§17): além dos agregados legados (`telemetry_available`,
+/// `stale`), cada conjunto de métricas carrega sua própria
+/// proveniência/idade/disponibilidade em `hardware`, `capture` e
+/// `resource`. Os agregados passam a derivar SÓ do canal do backend
+/// (Resource Engine): `telemetry_available` é verdadeiro apenas quando
+/// o backend está conectado e a telemetria não está indisponível — uma
+/// leitura local de RAM não o comprova.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DataFreshness {
     pub telemetry_available: bool,
@@ -407,10 +483,24 @@ pub struct DataFreshness {
     /// `true` quando a telemetria está indisponível ou o quadro mais
     /// recente está defasado (§26).
     pub stale: bool,
+    /// Hardware (CPU/RAM/GPU/VRAM): proveniência "bridge-cache",
+    /// "native" ou "mock".
+    pub hardware: MetricFreshness,
+    /// Captura: só associada quando a sessão é `CaptureBound` e a
+    /// captura vigente é a vinculada; sessão de diagnóstico tem
+    /// `not_applicable`.
+    pub capture: MetricFreshness,
+    /// Resource Engine / backend Python: disponibilidade do canal, não
+    /// de leitura local.
+    pub resource: MetricFreshness,
 }
 
 /// Snapshot agregado (§13). Somente metadados e indicadores autorizados —
 /// sem pixels.
+///
+/// Fase 09.1 (§13.2): `capture_state` é `None` quando a sessão não está
+/// vinculada a uma captura (diagnóstico) ou a captura vinculada não é a
+/// vigente — nunca o estado de uma captura de outra origem.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OverlaySnapshot {
     pub session_id: String,
@@ -419,7 +509,7 @@ pub struct OverlaySnapshot {
     pub sequence: u64,
     pub timestamp: String,
     pub source_status: OverlaySourceStatus,
-    pub capture_state: String,
+    pub capture_state: Option<String>,
     pub resource_pressure: String,
     pub hardware: HardwareMetricsSnapshot,
     pub capture: CaptureMetricsSnapshot,
@@ -462,6 +552,17 @@ pub struct OverlayDiagnostics {
     pub scale_factor: f64,
     pub effective_update_hz: f64,
     pub consumer: OverlayConsumerRegistration,
+    /// Última posição aplicada foi validada contra a posição real da
+    /// janela (§11, Fase 09.1): `false` quando nenhuma validação ocorreu
+    /// ainda ou a última divergiu do solicitado.
+    pub geometry_validated: bool,
+    /// Estado do encerramento (§19, Fase 09.1): "running" | "stopping" |
+    /// "stopped" | "stop_timeout" | "stop_failed". "stop_timeout" mantém
+    /// o handle da thread de fundo para nova tentativa — nunca é
+    /// registrado como limpo.
+    pub shutdown_state: String,
+    /// Quantas vezes o join da thread de fundo atingiu o timeout.
+    pub shutdown_timeouts: u64,
     pub last_error: Option<String>,
     pub event_history: Vec<OverlayTransition>,
     pub recent_errors: Vec<String>,

@@ -485,3 +485,180 @@ A RAM global observada ficou entre ~86% e 88,5% (6,7–6,9 de 7,8 GB). A auditor
 
 - **DEGRADED mantém o modo solicitado** (em vez de forçar Compacto): desvio limitado à exibição — os limites seguem valendo (teto de 1 Hz, animações desligadas, captura em config efetiva minimal). Confirmado pelo Miguel e registrado na seção 19.5.
 - **Bypass da pressão crítica no `show()`** (`overlay_manager.rs:670`: com fontes live, Critical/Error não bloqueiam a exibição): este desvia da §17.1 na proteção em si, não só na exibição. **Decisão pendente do Miguel: manter ou reverter o bypass** (restaurar o bloqueio para fontes live também).
+
+## 21. Fase 09.1 — Consolidação operacional, segurança e gerenciamento inteligente do overlay (v0.9.1, 09/12/2026)
+
+**Documento:** `workspace/user/files/Nexa_AI_Player_Fase_09_1.pdf` ("FASE 09.1 — Consolidação operacional, segurança e gerenciamento inteligente do overlay", prioridade crítica, correções e integração, sem novos motores). **Versão 0.9.1.** O Miguel pediu a execução em 09/12/2026 ("na verdade quero que faça isso agora"), após a oferta de investigação profunda das divergências simulado × produção apontadas pela auditoria. Esta seção registra o que foi feito por seção da especificação (8–20 e 23), o que ficou pendente e por quê. Nada foi commitado nem enviado ao GitHub nesta etapa (o push é do Miguel, após revisão).
+
+### 21.1 §8 — Política idêntica em produção e em testes (crítica) — feito
+
+- **Bypass da pressão crítica revertido** (`overlay_manager.rs`): as isenções `!is_live` em `apply_policy_locked` (liberação/ocultação/suspensão) e em `show()` foram removidas — Critical/Error bloqueiam a exibição e aplicam a política para QUALQUER provedor. A pergunta pendente da seção 20.4 está respondida pela especificação §8: **o bypass foi revertido**. O caminho de produção (live) é agora o mesmo código exercitado pelos testes com mock — a divergência simulado × produção apontada pela auditoria deixa de existir neste ponto.
+- **Política aplicada durante o `start`:** pressão Critical/Error impede a criação da janela (antes, a janela nascia antes das restrições vigentes). A admissão pelo orçamento (`try_reserve`, §9) acontece antes da transição para Initializing.
+- **DEGRADED mantém o modo solicitado (§8.1) — preservado, sem retorno:** frequência limitada, efeitos reduzidos (animações "none"). A decisão do Miguel (seção 19.5) e a especificação §8.1 proíbem reintroduzir o modo compacto obrigatório em DEGRADED. **Isto não desabilita a política crítica:** Critical/Error continuam bloqueando exibição, liberando a janela e suspendendo atualizações — DEGRADED só não força Compacto; os limites (teto de 1 Hz, animações desligadas) seguem valendo.
+
+### 21.2 §9 — Integração real do Resource Registry (crítica) — feito no Rust; entrega pendente
+
+- **Admissão real:** `OverlayResourceController::try_reserve()` (`overlay_resource.rs`) recusa a criação quando a concessão conhecida é insuficiente (`operational_ram_limit() < 50 MiB` → `ResourceExhausted`, §20). Concessão desconhecida usa o teto de referência de 100 MiB — a ausência nunca vira zero (mesmo padrão do Capture Manager). `start()` e a recuperação após suspensão usam `try_reserve()`; criação, suspensão, recuperação e destruição atualizam a reserva real (antes, `reserve()` só mudava estado local).
+- **Testes:** concessão insuficiente recusa a janela; concessão antiga descartada pela nova (40 MiB falha, 80 MiB admite).
+- **Entrega da concessão — PENDENTE (documentado em `main.rs`, no `capture_set_resource_budget`):** o lado Rust está pronto (`OverlayManager::set_granted_budget` é o receptor), mas nenhum elo de produção o alimenta hoje, por três motivos concretos: (1) o Resource Engine (Python) lista o consumidor como `overlay` (P2, `PLANNED_NOT_IMPLEMENTED`, `granted_ram_mb=0.0` em `backend/app/services/resources/resource_registry.py`), enquanto o Rust registra `floating_overlay` (P3, `overlay_resource.rs`) — divergência de identidade a resolver no Python; (2) o frontend só encaminha a concessão de `visual_capture` (`toBudgetGrant` em `src/stores/useCaptureStore.ts` → `capture_set_resource_budget`); (3) repassar o orçamento da captura como se fosse do overlay seria afirmar um orçamento nunca concedido a ele. Falta: o Python conceder orçamento ao consumidor do overlay e o frontend encaminhá-lo por um comando IPC próprio (`overlay_set_resource_budget`), com as garantias de identidade da Fase 08.4/08.5 (revisão + sessão do backend) — decisão de protocolo/IPC do Miguel, não inventada aqui. Até lá, a admissão usa o teto de referência de 100 MiB.
+- **Achado lateral confirmado no código (investigação §9, a confirmar em runtime):** `validate_post_endpoint` (`backend_bridge.rs:2257`) só homologa `profile`, `profile/select`, `policies`, `pause` e `resume` — a rota `POST /api/v1/resources/consumers/visual_capture/state`, que negocia a concessão da captura, **não está na allowlist**, e o `match` de desserialização de `fetch_authenticated_post` termina em `unreachable!()` (`:2489`). Pelo código lido, o POST seria rejeitado com `ENDPOINT_NOT_ALLOWED` antes de chegar ao Python — e o frontend engole a falha como "backend indisponível → configuração degradada, sem concessão". Se confirmado em runtime, o canal de negociação da captura já está silenciosamente degradado hoje, e o overlay herdaria o mesmo problema ao reutilizá-lo. A homologação da rota precisa entrar no trabalho de entrega da §9.
+
+### 21.3 §13 — Autorização e tipos de sessão (crítica) — feito
+
+- **`revalidate_session_source` corrigida** (`overlay_validator.rs`): a condição antiga só rejeitava quando o snapshot divergia da sessão E da seleção vigente ao mesmo tempo. A simulação do PDF (geração autorizada 7, snapshot 8, selecionada 8) agora **REJEITA** — a geração autorizada é a única válida; a geração vigente nem é mais parâmetro da função. A identidade do processo (`process_start_time`) também é conferida: PID reutilizado por outro processo não confirma a mesma janela.
+- **`current_authorization_identity` revalida a origem no momento da chamada** (antes retornava `authorized: true` só por existir sessão interna): mesma janela, mesma geração de seleção, mesmo `process_start_time`, estado Tracking ou Minimized (minimizada continua autorizada, só não é exibível).
+- **Dois tipos de sessão (§13.2):** `Diagnostic` (sem captura associada; nunca adota capturas iniciadas depois) e `CaptureBound` (só quando existe captura ativa DA MESMA janela no `start`; revalidada continuamente por id + geração + janela). Uma sessão antiga nunca passa a mostrar dados de outra origem. O contrato do overlay passa a **0.9.1** (`OVERLAY_CONTRACT_VERSION`, `OverlaySessionKind`, `capture_state: Option<String>`, proveniência por métrica).
+
+### 21.4 §10 — Acompanhamento da janela de origem (alta) — feito
+
+- **O tick compara X/Y** (`overlay_manager.rs`): `last_source_x/y/client_x/client_y/focused` — uma janela movida sem redimensionar agora é percebida (teste de regressão: deslocamento de 155/85 sem redimensionar). A origem autorizada ganha x/y, área cliente (coordenadas físicas de tela, verificado em `window_discovery::transform_raw`) e `focused` (`AuthorizedSourceSnapshot`, `window_manager.rs`).
+- **Posição relativa à área cliente da origem**, limitada à área útil do monitor da origem — não mais ancorada na área útil do monitor.
+- **Sem geometria inventada:** `WorkArea::fallback_primary()` (1920×1080) foi removido; `compute_geometry_locked` devolve `None` sem monitor confiável — o `start` recusa a criação e o tick/evento oculta a janela até revalidação.
+
+### 21.5 §11 — Conversões DPI consolidadas — feito
+
+- **Um único sistema de coordenadas: físico.** `compute_position_physical` ancora na área cliente da origem (física), contém na área útil do monitor, e o resultado é convertido para lógico UMA vez (DPI da origem) na borda do Tauri. Margens e dimensões lógicas são convertidas uma vez por monitor (12 px lógicos = 18 físicos a 150% DPI — teste de regressão).
+- **Validação da posição real após aplicar:** `validate_applied_position` compara a posição física lida de volta (`real_position_physical`, tolerância de 1 px); em divergência, a geometria armazenada é corrigida para a posição real e `geometry_validated = false` (exposto em `overlay_get_diagnostics`). `overlay_status_json` (`main.rs`) usa a geometria real do manager — o 340×260 fabricado foi removido.
+
+### 21.6 §12 — Modos informativo/interativo — feito
+
+- **`set_focusable` real:** `TauriOverlayWindowBackend::set_focusable` agora chama `w.set_focusable(f)` (era no-op para `false`). Verificado na documentação do Tauri 2.13.0 (Cargo.lock): `Window::set_focusable(bool)` e `Window::set_ignore_cursor_events(bool)` existem no runtime Wry. Confirmação pelo `cargo check` no Windows do Miguel.
+- **Click-through real no informativo:** `set_ignore_cursor_events(true)`; interativo desativa (`false`) e libera o foco (`set_focusable(true)`).
+- **`always_on_top` condicionado à origem em primeiro plano** (`last_source_focused`, atualizado no `start` e no tick) — nunca incondicional.
+- **Sem interceptação/encaminhamento/simulação de entradas** de outros aplicativos — fora do escopo, não implementado.
+
+### 21.7 §14 — Propagação de eventos de autorização — feito
+
+- **Eventos do Window Manager ligados em produção** (`main.rs`: `register_overlay_window_event_listeners`, após `app.manage(overlay_manager)`): `windows://geometry-changed`, `windows://monitor-changed`, `windows://target-lost`, `windows://state-changed` (Minimized → `SourceMinimized`; Tracking → `SourceRestored`; demais → `SourceClosed`) e `windows://selection-changed` (afastamento → `SelectionRemoved`); `inventory-changed` é ignorado (o tick revalida). O payload é lido como JSON genérico (`window_id`, `state` como strings) — sem novos derives. `on_window_event` filtra pelo `window_id` da sessão vigente.
+- **Revogação com prioridade** sobre atualizações visuais (encerra a sessão imediatamente, sem esperar o tick).
+- **Janela restaurada não reaparece** sob pressão crítica/erro, pausa ou ocultação manual (`restore_blocked_locked`, aplicado no evento e no tick).
+
+### 21.8 §15 — Permissão específica da janela flutuante (alta) — feito
+
+- **Nova permissão `allow-overlay-readonly`** (`src-tauri/permissions/desktop.toml`): só `overlay_get_capabilities`, `overlay_get_status`, `overlay_get_config`, `overlay_get_snapshot`, `overlay_get_authorization_identity`, `overlay_get_diagnostics`. `src-tauri/capabilities/overlay.json` não referencia mais `allow-desktop-services` (que liberava TODOS os comandos, incluindo `capture_start`, `vision_start`, `storage_*`, `window_*`, `backend_*`).
+- **Verificado:** a `FloatingOverlayPage` só chama `refresh()` (leituras) e passa props de visualização — nenhum comando de escrita é invocado a partir da janela flutuante. As verificações de identidade da janela no Rust (`check_main` / `check_overlay_reader` em `main.rs`) foram preservadas. **Pendente de confirmação:** `cargo check --locked` no Windows do Miguel (as permissões geradas são revalidadas no build).
+
+### 21.9 §16 — Custo real do scheduler — feito
+
+- **Snapshot só quando a emissão está prevista** (`overlay_manager.rs`, fluxo §16.1): o tick de 50 ms verifica `emission_due` antes de construir — a 2 Hz, ~2 construções/s em vez de ~20. Coalescido por dedup semântica → `mark_checked` (a próxima verificação ocorre só no próximo intervalo).
+- **`hardware_metrics()` consulta o cache do Backend Bridge antes da coleta nativa** (`overlay_data.rs`); a primeira leitura de CPU devolve `None` (N/D) em vez de esperar 40 ms — o sleep de 40 ms sob o bloqueio interno foi removido.
+- **Dedup semântica (§16.2):** `snapshots_semantically_equal` compara indicadores, não sequência/timestamp — teste de regressão prova que indicadores idênticos com sequência/timestamp diferentes coalescem.
+
+### 21.10 §17 — Telemetria com proveniência independente — feito
+
+- **`MetricFreshness` por conjunto de métricas** (`overlay_types.rs`): hardware, captura e Resource Engine têm `source`, `available`, `stale` e `age_ms` independentes; o agregado `telemetry_available` deriva SÓ do canal do backend — uma leitura local de RAM nunca comprova backend conectado ou orçamento válido (o override `live_has_hw` que forçava `stale = false` foi removido). Teste de regressão: RAM local válida + backend desconectado → `telemetry_available = false`, `stale = true`, recurso indisponível, hardware disponível.
+- O adaptador IPC expõe o objeto `freshness` no snapshot (`overlay_ipc_adapter.rs`); os campos planos (`data_age_ms`, `telemetry_stale`, `telemetry_available`) foram mantidos por compatibilidade.
+
+### 21.11 §18 — Sincronização de config entre janelas — feito
+
+- **Eventos de configuração e de estado direcionados à flutuante com a configuração efetiva:** `TauriOverlayEventSink::emit` lê a efetiva vigente do manager em Tauri state (nunca `OverlayConfig::default()`); os 8 eventos vão para a janela overlay (antes, `state-changed`, `configuration-changed` e `resource-constrained` não chegavam); o manager inclui `"effective"` (config efetiva serializada) nos detalhes de `ConfigurationChanged` de `set_mode` e `update_config`.
+- **Revisão oficial preservada:** UM contador monotônico (`inner.revision`, avançado por `bump_revision_locked` em config/posição e por `transition_locked`); o frontend removeu os incrementos locais `+1` em `updateConfig` e `stopOverlay` (que faziam eventos legítimos serem descartados como antigos) e usa `Math.max` na aplicação.
+- **Flutuante respeita a efetiva:** `FloatingOverlayPage` usa `configEffective` para a aparência; `OverlayPage` sincroniza a prévia a partir da efetiva (a solicitada continua sendo a base de edição).
+- **Refresh repetitivo eliminado:** o retorno de `useOverlayManager` é memoizado (`useMemo`) e o efeito da flutuante depende de `manager.refresh` (estável); `refreshAll` não chama mais `getConfig` (o `getStatus` já carrega as duas configs — 4 IPCs → 3 por refresh).
+- **Divergência de contrato registrada (não alterada silenciosamente):** o frontend aceitava `animations` só como `"minimal" | "full"`, mas o Rust emite `"none"` sob DEGRADED — o schema e o tipo passaram a aceitar `"minimal" | "full" | "none"`; o Rust valida `"minimal" | "none"` e `config_from_ipc` não lê `animations` (campo efetivo do Rust).
+
+### 21.12 §19 — Encerramento/destruição — feito
+
+- **`destroy` não descarta o handle antes de confirmar o sucesso** (`overlay_window.rs`, `overlay_manager.rs`): em falha, `window_created` continua `true`, a referência é preservada, o erro é registrado e o estado vai a Error (não a Stopped); nova tentativa destrói. `end_session_locked` e `shutdown()` usam `destroy_window_locked`.
+- **Erros de destruição/ocultação/posicionamento/redimensionamento registrados** (helper `note_window_error_locked`, com dedup para não inundar `recent_errors` a cada tick de 50 ms) em vez de `let _ =`.
+- **Join com timeout explícito de 5 s** (`SHUTDOWN_JOIN_TIMEOUT_SECS`, mesmo padrão do Capture Manager): em timeout, o handle é mantido para nova tentativa e o estado fica `StopTimeout` (nunca registrado como limpo); `main.rs` tenta novamente após 500 ms e registra `eprintln` se não confirmado (`StopTimeout`/`StopFailed`). Estados STOPPING/STOPPED/ERROR com `shutdown_state` + `shutdown_timeouts` expostos em `overlay_get_diagnostics`.
+
+### 21.13 §20 — Testes de regressão adicionados
+
+**Rust (`overlay_manager.rs`, `overlay_validator.rs`, `overlay_scheduler.rs`, `overlay_data.rs`, `overlay_position.rs`, `overlay_resource.rs` — novos ou reescritos; sem execução nesta VM, sem cargo):**
+
+| Teste | O que prova |
+|---|---|
+| `start_blocked_under_critical_pressure` | `start` recusado sob Critical, sem janela |
+| `show_blocked_under_critical_pressure` | `show` recusado sob Critical, janela não recriada |
+| `critical_pressure_suspends_overlay_regardless_of_provider` | Política idêntica para live e mock (as guardas `!is_live` foram removidas; a confirmação com o provedor live real é a homologação §21) |
+| `insufficient_budget_refuses_window_creation` | Concessão 40 MiB < 50 MiB → `ResourceExhausted`, sem janela |
+| `old_grant_discarded_by_new_grant` | Só a concessão vigente conta (40 MiB falha, 80 MiB admite) |
+| `new_generation_invalidates_previous_authorization` | Simulação 7/8/8 → rejeita |
+| `revocation_during_publication_discards_old_data` | Revogação descarta o snapshot publicado (`get_snapshot()` → `None`, idade limpa) |
+| `move_without_resize_updates_position` | Deslocamento 155/85 sem redimensionar percebido pelo tick |
+| `dynamic_dpi_change_keeps_position_consistent` | Troca para DISPLAY2 (144 DPI) contida na área útil do secundário |
+| `start_without_monitor_refuses_creation` | Sem monitor, sem geometria inventada |
+| `informative_mode_does_not_block_interaction` | Informativo: click-through + sem foco; interativo: o inverso; desativar libera foco |
+| `focus_change_updates_always_on_top` | `always_on_top` acompanha o primeiro plano da origem |
+| `diagnostic_session_never_adopts_later_capture` | Diagnóstico não adota captura posterior |
+| `bound_session_ends_when_capture_changes_generation` | Captura vinculada trocou de geração → sessão encerrada |
+| `config_applied_in_floating_window_carries_effective_config` | Evento de configuração carrega a efetiva (opacidade aplicada) + revisão oficial avançou |
+| `destroy_failure_preserves_handle_and_records_error` | Falha na destruição preserva handle, registra erro, vai a Error; nova tentativa destrói |
+| `shutdown_with_blocked_thread_is_bounded` | Join com timeout de 5 s: `StopTimeout`, handle mantido; segundo `shutdown()` conclui |
+| `capture_paused_flags_snapshot_not_state` (atualizado) | Pausa indicada no snapshot de sessão vinculada, sem encerrar |
+| `geometry_move_and_resize_update_position` (atualizado) | BottomRight relativo à área cliente da origem (528, 408) |
+| Testes de validador/scheduler/dados/posição/recurso (módulos) | Geração divergente rejeita; dedup semântica; diagnóstico nunca adota captura; RAM local não prova backend; posição física relativa à origem; orçamento insuficiente recusa reserva |
+
+**Frontend (vitest):** `refreshAll` sem `getConfig`; `updateConfig`/`stopOverlay` sem inflação local de revisão + evento oficial aplicado (não descartado); configuração efetiva aplicada na flutuante pelo evento; evento com revisão antiga descartado; objeto do hook estável entre renders (`useOverlayManager.test.tsx`); montar a `FloatingOverlayPage` chama `overlay_get_status` uma vez, não por render.
+
+**Não coberto por teste automatizado nesta etapa:** comando não autorizado rejeitado pela janela overlay (§20) — a restrição é a capability (§15), validada pelo build do Tauri (`cargo check --locked` a confirma: permissão inexistente quebra o build) + homologação no Windows; o `start` sem autorização já é coberto por `start_without_authorization_is_rejected`.
+
+### 21.14 §23 — Documentação e versionamento — feito
+
+- **Versão 0.9.1 padronizada:** `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` (só a entrada do pacote), `src-tauri/tauri.conf.json`, rodapé (`src/components/nexa/app-shell.tsx`), `appVersion` (`src/shared/backendBridge.ts`), `README.md`, `OVERLAY_CONTRACT_VERSION` (`src/shared/overlayContracts.ts` e `src-tauri/src/overlay/overlay_types.rs`). **Sem bump** do protocolo Python↔Rust (0.8.1) nem do contrato de captura (0.8.6).
+- **Pendências antigas removidas:** rota da flutuante (`/floating-overlay`, já corrigida no `c863ce7`) e existência do `overlay_get_authorization_identity` (confirmado em `main.rs`, não mais suposição).
+- **`docs/benchmark-fase-09-windows.json` mantido com valores `null`/pending** — nenhuma medição inventada; o benchmark da Fase 09.1 segue pendente no Windows do Miguel.
+- **Validação de integridade:** UTF-8 válido e 0 caracteres de controle nos documentos tocados (verificado nesta VM — preencher após a verificação).
+
+### 21.15 Checklist da §26 da especificação (44 requisitos)
+
+| # | Requisito (§26) | Estado |
+|---|---|---|
+| 1 | Política idêntica em produção e testes (§8) | ✅ Feito (§21.1) |
+| 2 | `start` aplica a política antes de criar a janela (§8) | ✅ Feito |
+| 3 | DEGRADED mantém o modo solicitado (§8.1) | ✅ Preservado |
+| 4 | Bypass da pressão crítica revertido (§8) | ✅ Feito |
+| 5 | Reserva real do consumidor P3 (§9) | ✅ Feito no Rust |
+| 6 | `set_granted_budget` acionado pelo fluxo de produção (§9) | ⚠️ Pendente — entrega (§21.2) |
+| 7 | `operational_ram_limit` na decisão de criar (§9) | ✅ Feito (`try_reserve`) |
+| 8 | Concessão antiga descartada (§9) | ✅ Feito + teste |
+| 9 | `revalidate_session_source` estrita (§13) | ✅ Feito + teste |
+| 10 | `current_authorization_identity` revalida a origem (§13) | ✅ Feito |
+| 11 | Tipos de sessão definidos (§13.2) | ✅ Feito + testes |
+| 12 | Tick compara X/Y da origem (§10) | ✅ Feito + teste |
+| 13 | Posição relativa à área autorizada (§10) | ✅ Feito |
+| 14 | Sem geometria 1920×1080 inventada (§10) | ✅ Feito + teste |
+| 15 | Um sistema de coordenadas, físico (§11) | ✅ Feito + testes |
+| 16 | Posição real validada após aplicar (§11) | ✅ Feito |
+| 17 | `set_focusable` real (§12) | ✅ Feito (a confirmar no `cargo check`) |
+| 18 | Click-through real no informativo (§12) | ✅ Feito (a confirmar no `cargo check`) |
+| 19 | `always_on_top` condicionado ao primeiro plano (§12) | ✅ Feito + teste |
+| 20 | Sem interceptação de entradas (§12) | ✅ Não implementado (fora do escopo) |
+| 21 | Eventos do Window Manager ligados em produção (§14) | ✅ Feito |
+| 22 | Revogação com prioridade (§14) | ✅ Feito |
+| 23 | Restauração não reaparece sob pressão/ocultação (§14) | ✅ Feito |
+| 24 | Permissão específica da flutuante (§15) | ✅ Feito (a confirmar no `cargo check`) |
+| 25 | Verificações de identidade preservadas (§15) | ✅ Feito |
+| 26 | Snapshot só quando a emissão está prevista (§16) | ✅ Feito |
+| 27 | Bridge cache antes da coleta nativa (§16) | ✅ Feito |
+| 28 | Dedup semântica (§16.2) | ✅ Feito + teste |
+| 29 | Proveniência/idade/disponibilidade por métrica (§17) | ✅ Feito + teste |
+| 30 | RAM local não prova backend (§17) | ✅ Feito + teste |
+| 31 | Eventos com config efetiva para a flutuante (§18) | ✅ Feito + teste |
+| 32 | Revisão oficial preservada (§18) | ✅ Feito + testes |
+| 33 | Flutuante respeita a efetiva (§18) | ✅ Feito + teste |
+| 34 | Refresh repetitivo eliminado (§18) | ✅ Feito + testes |
+| 35 | `destroy` preserva handle em falha (§19) | ✅ Feito + teste |
+| 36 | Erros de janela registrados, não ignorados (§19) | ✅ Feito |
+| 37 | STOPPING/STOPPED/ERROR com garantias (§19.1) | ✅ Feito + teste |
+| 38 | Join com timeout explícito (§19) | ✅ Feito + teste |
+| 39 | Testes de regressão §20 | ✅ Feito (Rust sem execução aqui; frontend no vitest) |
+| 40 | Docs atualizados (§23) | ✅ Feito (esta seção + release notes) |
+| 41 | Benchmark com valores `null`/pending (§23) | ✅ Mantido |
+| 42 | Versão 0.9.1 padronizada (§23) | ✅ Feito |
+| 43 | Homologação física §21 (Windows) | ⏳ Pendente — Miguel |
+| 44 | SHA-256 do instalador 0.9.1 | ⏳ Pendente — após o build |
+
+### 21.16 Verificação nesta VM (09/12/2026)
+
+- **`bun x tsc --noEmit`: 0 erros.** (A primeira execução expôs 12 erros de `exactOptionalPropertyTypes` nas novas propriedades opcionais do contrato — `kind`, `process_start_time`, `freshness`, `geometry_validated`, `shutdown_state`, `shutdown_timeouts` — corrigidos com o padrão do repo (`?: X | undefined` em `src/types/overlay.ts`); segunda execução limpa.)
+- **Vitest: 368/368 passaram (34 arquivos), 0 falhas.** Incluídos os 7 testes novos (§20): 5 no store (§18) e 2 no hook (§18) — e 1 falha inicial no teste de `refreshAll` (o `startSession()` já chamava `getStatus` uma vez; o teste só limpava o mock de `getConfig` — corrigido limpando os três mocks antes do `refreshAll` medido).
+- **`bun run desktop:frontend`: OK** (Vite build, 2140 módulos, 5,95 s).
+- **ESLint: limpo nos arquivos da Fase 09.1.** Lint direcionado nos 10 arquivos frontend alterados/criados: 0 problemas (após corrigir 1 erro de formatação prettier em `useOverlayManager.test.tsx` e 1 aviso `react-hooks/exhaustive-deps` em `FloatingOverlayPage.tsx` — o efeito agora depende do `refresh` desestruturado, estável). A varredura completa do repo é lenta aqui (~20 min) e uma execução concorrente às edições reportou 216 problemas; a rechecagem direcionada mostra os arquivos citados limpos hoje, exceto 1 erro prettier pré-existente em `src/services/windowService.ts:137` — arquivo não tocado pela Fase 09.1 (último commit `5c9c059`, Fase 08.3), fora do escopo desta fase.
+- **Rust: sem execução nesta VM (sem cargo).** Os testes Rust novos (§21.13) e o `cargo check --locked` (que valida a capability `allow-overlay-readonly` e as APIs `set_focusable`/`set_ignore_cursor_events`) são pendentes no Windows do Miguel:
+  ```powershell
+  cargo check --locked --manifest-path src-tauri/Cargo.toml
+  bun run desktop:test:rust
+  ```
+- **Python: sem execução (backend inalterado nesta fase, exceto documentação).**

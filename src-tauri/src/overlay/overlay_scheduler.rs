@@ -48,6 +48,26 @@ impl Default for OverlayScheduler {
     }
 }
 
+/// Comparação SEMÂNTICA de snapshots (§16.2, Fase 09.1).
+///
+/// Dois snapshots com os mesmos indicadores são iguais, mesmo com
+/// `sequence` e `timestamp` diferentes — esses campos são metadados de
+/// ordenação e mudam a cada construção. Comparar o snapshot completo
+/// (incluindo sequência/timestamp) fazia indicadores idênticos parecerem
+/// diferentes e anulava a deduplicação.
+pub fn snapshots_semantically_equal(a: &OverlaySnapshot, b: &OverlaySnapshot) -> bool {
+    a.session_id == b.session_id
+        && a.generation == b.generation
+        && a.source_status == b.source_status
+        && a.capture_state == b.capture_state
+        && a.resource_pressure == b.resource_pressure
+        && a.hardware == b.hardware
+        && a.capture == b.capture
+        && a.freshness == b.freshness
+        && a.warnings == b.warnings
+        && a.effective_update_hz == b.effective_update_hz
+}
+
 impl OverlayScheduler {
     pub fn new() -> Self {
         Self { last_emitted: None, pending: None, last_emit_at: None, emitted: 0, coalesced: 0 }
@@ -61,20 +81,54 @@ impl OverlayScheduler {
         Duration::from_secs_f64(1.0 / hz)
     }
 
-    /// Oferece um snapshot: se for idêntico ao último emitido, é
-    /// coalescido (contado, não enfileirado); senão, substitui o
-    /// pendente — preserva-se sempre o mais recente (§16).
-    pub fn offer(&mut self, snapshot: OverlaySnapshot) {
-        if self.last_emitted.as_ref() == Some(&snapshot) {
-            self.coalesced += 1;
-            return;
+    /// A emissão está prevista agora (§16.1)? Sem snapshot pendente e
+    /// sem construir nada, o manager decide se vale a pena construir
+    /// um: só constrói quando a emissão está prevista (intervalo vencido
+    /// desde a última emissão/verificação). `visible` falso = sem
+    /// atualizações enquanto oculto (§16, §18).
+    pub fn emission_due(&self, now: Instant, max_hz: f64, visible: bool) -> bool {
+        if !visible || max_hz <= 0.0 {
+            return false;
         }
-        // Um pendente idêntico ao novo também é coalescência, não fila.
-        if self.pending.as_ref() == Some(&snapshot) {
-            self.coalesced += 1;
-            return;
+        match self.last_emit_at {
+            None => true,
+            Some(last) => now.duration_since(last) >= Self::interval_for_hz(max_hz),
+        }
+    }
+
+    /// Oferece um snapshot: se for semanticamente idêntico ao último
+    /// emitido, é coalescido (contado, não enfileirado); senão,
+    /// substitui o pendente — preserva-se sempre o mais recente (§16).
+    /// Devolve `true` quando o snapshot foi enfileirado (há algo novo)
+    /// e `false` quando foi coalescido.
+    pub fn offer(&mut self, snapshot: OverlaySnapshot) -> bool {
+        if let Some(last) = &self.last_emitted {
+            if snapshots_semantically_equal(last, &snapshot) {
+                self.coalesced += 1;
+                return false;
+            }
+        }
+        // Um pendente semanticamente idêntico ao novo também é
+        // coalescência, não fila.
+        if let Some(pending) = &self.pending {
+            if snapshots_semantically_equal(pending, &snapshot) {
+                self.coalesced += 1;
+                return false;
+            }
         }
         self.pending = Some(snapshot);
+        true
+    }
+
+    /// Registra uma verificação sem emissão (§16.1): um snapshot
+    /// construído quando a emissão estava prevista, mas coalescido por
+    /// ser semanticamente idêntico ao último emitido, prova que os dados
+    /// exibidos continuam atuais — a próxima verificação espera o
+    /// intervalo completo, em vez de reconstruir a cada tick de 50 ms.
+    /// Não conta como emissão (`emitted` não muda) nem altera o último
+    /// snapshot emitido.
+    pub fn mark_checked(&mut self, now: Instant) {
+        self.last_emit_at = Some(now);
     }
 
     /// Devolve o snapshot pendente quando o intervalo venceu. `visible`
@@ -132,20 +186,33 @@ mod tests {
     use crate::capture::capture_types::CaptureProfile;
 
     fn snapshot(seq: u64) -> OverlaySnapshot {
+        snapshot_with_cpu(seq, 10.0)
+    }
+
+    /// Snapshots com o mesmo `cpu_percent` são semanticamente idênticos
+    /// (só sequência/timestamp mudam); com `cpu_percent` diferente, são
+    /// indicadores diferentes.
+    fn snapshot_with_cpu(seq: u64, cpu_percent: f64) -> OverlaySnapshot {
         OverlaySnapshot {
             session_id: "ovl-1".to_string(),
             generation: 1,
             sequence: seq,
-            timestamp: "2026-12-09T00:00:00Z".to_string(),
+            timestamp: format!("2026-12-09T00:00:{seq:02}Z"),
             source_status: crate::overlay::overlay_types::OverlaySourceStatus::Available,
-            capture_state: "Capturing".to_string(),
+            capture_state: Some("Capturing".to_string()),
             resource_pressure: "NORMAL".to_string(),
-            hardware: Default::default(),
+            hardware: crate::overlay::overlay_types::HardwareMetricsSnapshot {
+                cpu_percent: Some(cpu_percent),
+                ..Default::default()
+            },
             capture: Default::default(),
             freshness: crate::overlay::overlay_types::DataFreshness {
                 telemetry_available: true,
                 capture_frame_age_ms: Some(10),
                 stale: false,
+                hardware: crate::overlay::overlay_types::MetricFreshness::fresh("mock", None),
+                capture: crate::overlay::overlay_types::MetricFreshness::fresh("mock", Some(10)),
+                resource: crate::overlay::overlay_types::MetricFreshness::fresh("mock", None),
             },
             warnings: vec![],
             effective_update_hz: 2.0,
@@ -176,11 +243,56 @@ mod tests {
     }
 
     #[test]
+    fn semantic_dedup_ignores_sequence_and_timestamp() {
+        // §16.2 / §20: mesmos indicadores, sequência e timestamp
+        // diferentes → UM snapshot só. Não basta o contador de
+        // coalescência: a prova é que nada é emitido de novo.
+        let mut sched = OverlayScheduler::new();
+        let now = Instant::now();
+        assert!(sched.offer(snapshot_with_cpu(1, 10.0)));
+        let first = sched.take_due(now, 10.0, true).expect("primeiro emite");
+        assert_eq!(first.sequence, 1);
+        // Indicadores idênticos, sequência 2 e timestamp diferente.
+        assert!(!sched.offer(snapshot_with_cpu(2, 10.0)), "semanticamente idêntico: coalescido");
+        assert_eq!(sched.coalesced, 1);
+        assert!(!sched.pending_is_some());
+        assert!(sched.take_due(now, 10.0, true).is_none(), "nada a reemitir");
+        // Indicador real mudou (CPU 10% → 25%): emite de novo.
+        assert!(sched.offer(snapshot_with_cpu(3, 25.0)));
+        let second = sched
+            .take_due(now + Duration::from_millis(150), 10.0, true)
+            .expect("indicador novo emite");
+        assert_eq!(second.sequence, 3);
+        assert_eq!(second.hardware.cpu_percent, Some(25.0));
+    }
+
+    #[test]
+    fn emission_due_gates_builds_at_the_rate_limit() {
+        // §16.1 / §20 (limite de 2 Hz): antes do intervalo, a emissão
+        // não está prevista — o manager não deve construir snapshot.
+        let mut sched = OverlayScheduler::new();
+        let start = Instant::now();
+        assert!(sched.emission_due(start, 2.0, true), "primeira emissão imediata");
+        sched.offer(snapshot_with_cpu(1, 10.0));
+        assert!(sched.take_due(start, 2.0, true).is_some());
+        assert!(!sched.emission_due(start + Duration::from_millis(100), 2.0, true));
+        assert!(!sched.emission_due(start + Duration::from_millis(499), 2.0, true));
+        assert!(sched.emission_due(start + Duration::from_millis(500), 2.0, true));
+        assert!(!sched.emission_due(start, 2.0, false), "oculto: sem emissão");
+        assert!(!sched.emission_due(start, 0.0, true), "0 Hz: sem emissão");
+        // Verificação sem emissão (coalescido) adia a próxima
+        // construção pelo intervalo — sem reconstruir a cada tick.
+        sched.mark_checked(start + Duration::from_millis(500));
+        assert!(!sched.emission_due(start + Duration::from_millis(600), 2.0, true));
+        assert!(sched.emission_due(start + Duration::from_millis(1000), 2.0, true));
+    }
+
+    #[test]
     fn queue_keeps_only_the_latest_snapshot() {
         let mut sched = OverlayScheduler::new();
-        sched.offer(snapshot(1));
-        sched.offer(snapshot(2));
-        sched.offer(snapshot(3));
+        sched.offer(snapshot_with_cpu(1, 10.0));
+        sched.offer(snapshot_with_cpu(2, 20.0));
+        sched.offer(snapshot_with_cpu(3, 30.0));
         let now = Instant::now();
         let out = sched.take_due(now, 10.0, true).expect("emite o mais recente");
         assert_eq!(out.sequence, 3);
@@ -199,9 +311,9 @@ mod tests {
     fn rate_limit_holds_until_interval_elapses() {
         let mut sched = OverlayScheduler::new();
         let start = Instant::now();
-        sched.offer(snapshot(1));
+        sched.offer(snapshot_with_cpu(1, 10.0));
         assert!(sched.take_due(start, 1.0, true).is_some());
-        sched.offer(snapshot(2));
+        sched.offer(snapshot_with_cpu(2, 20.0));
         // 1 Hz: antes de 1 s, nada.
         assert!(sched.take_due(start + Duration::from_millis(100), 1.0, true).is_none());
         assert!(sched.take_due(start + Duration::from_millis(1100), 1.0, true).is_some());

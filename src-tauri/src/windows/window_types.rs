@@ -279,10 +279,28 @@ pub struct AuthorizedSourceSnapshot {
     pub title: String,
     pub class_name: String,
     pub process_name: Option<String>,
+    /// Posição da janela em pixels FÍSICOS na tela global (Fase 09.1,
+    /// §10): a origem autorizada é acompanhada também em X/Y — uma
+    /// janela movida sem redimensionar mudava de lugar sem o overlay
+    /// perceber. Coordenadas negativas são válidas (monitor à
+    /// esquerda/acima).
+    pub x: i32,
+    pub y: i32,
+    /// Origem da ÁREA CLIENTE em pixels físicos na tela global (§10.2):
+    /// é a referência de posicionamento do overlay. `client_bounds` do
+    /// Window Manager já vem em coordenadas de tela (não relativo à
+    /// janela), verificado em `window_discovery::transform_raw`.
+    pub client_x: i32,
+    pub client_y: i32,
     pub width: u32,
     pub height: u32,
     pub client_width: u32,
     pub client_height: u32,
+    /// A origem está em primeiro plano (§12, Fase 09.1): o
+    /// `always_on_top` do overlay é condicionado a ela — quando a origem
+    /// deixa de estar em primeiro plano, o overlay não permanece sobre
+    /// outros aplicativos sem relação com a sessão.
+    pub focused: bool,
     pub state: WindowTrackingState,
     /// Revisão do inventário no momento do snapshot.
     pub revision: u64,

@@ -1,11 +1,1 @@
-{
-  "$schema": "../gen/schemas/desktop-schema.json",
-  "identifier": "overlay",
-  "description": "Floating overlay window only; read-only overlay status, config, snapshot and diagnostics.",
-  "windows": ["overlay"],
-  "permissions": [
-    "allow-desktop-services",
-    "core:event:allow-listen",
-    "core:event:allow-unlisten"
-  ]
-}
+{"$schema":"../gen/schemas/desktop-schema.json","description":"Floating overlay window only; read-only overlay status, config, snapshot, session identity and diagnostics; subscribes only to its own overlay:// events. Cannot start capture, manage the backend, enable vision, read generic storage or manage other windows (Fase 09.1, §15).","identifier":"overlay","permissions":["allow-overlay-readonly","core:event:allow-listen","core:event:allow-unlisten"],"windows":["overlay"]}

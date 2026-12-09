@@ -36,11 +36,14 @@ import {
  */
 export function FloatingOverlayPage() {
   const manager = useOverlayManager();
+  // Fase 09.1 (§18): `refresh` é o callback estável (memoizado no hook);
+  // desestruturá-lo aqui mantém o efeito com a dependência completa.
+  const { refresh } = manager;
   const isDesktop = isTauriRuntime();
 
   const session = useOverlayStore((s) => s.session);
   const overlayState = useOverlayStore((s) => s.overlayState);
-  const configRequested = useOverlayStore((s) => s.configRequested);
+  const configEffective = useOverlayStore((s) => s.configEffective);
   const latestSnapshot = useOverlayStore((s) => s.latestSnapshot);
   const interactionMode = useOverlayStore((s) => s.interactionMode);
   const diagnostics = useOverlayStore((s) => s.diagnostics);
@@ -50,9 +53,12 @@ export function FloatingOverlayPage() {
 
   // Carrega o estado vigente ao abrir a janela flutuante (o Rust é a
   // fonte de verdade; eventos posteriores chegam pela assinatura do hook).
+  // Fase 09.1 (§18): a dependência é o `refresh` estável (memoizado no
+  // hook) — o objeto `manager` como um todo era instável e disparava
+  // `refresh()` a cada render.
   useEffect(() => {
-    void manager.refresh();
-  }, [manager]);
+    void refresh();
+  }, [refresh]);
 
   if (!isDesktop) {
     return (
@@ -68,7 +74,9 @@ export function FloatingOverlayPage() {
   return (
     <OverlayContainer
       mode={coreModeToViewMode(interactionMode)}
-      appearance={coreConfigToAppearance(configRequested)}
+      // Fase 09.1 (§18): a flutuante respeita a configuração EFETIVA
+      // (aplicada pelo Rust) — não a solicitada.
+      appearance={coreConfigToAppearance(configEffective)}
       state={overlayState}
       capture={snapshotToCaptureView(latestSnapshot, session)}
       hardware={snapshotToHardwareView(latestSnapshot)}

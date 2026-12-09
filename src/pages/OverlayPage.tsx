@@ -87,11 +87,14 @@ export function OverlayPage() {
     initialAppearance(configRequested),
   );
 
-  // A aparência local acompanha a configuração vigente do store quando
-  // ela muda fora desta página (ex.: evento de configuração).
+  // A aparência local acompanha a configuração EFETIVA vigente do
+  // store quando ela muda fora desta página (ex.: evento de
+  // configuração). Fase 09.1 (§18): a prévia mostra o que o Rust
+  // realmente aplicou — a solicitada continua sendo só a base de
+  // edição em `applyAppearance`.
   useEffect(() => {
-    setAppearance(coreConfigToAppearance(configRequested));
-  }, [configRequested]);
+    setAppearance(coreConfigToAppearance(configEffective));
+  }, [configEffective]);
 
   const profiles = {
     requested: captureRequested.profile as CaptureProfile,

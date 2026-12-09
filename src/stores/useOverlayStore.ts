@@ -439,10 +439,12 @@ export const useOverlayStore = create<OverlayStoreState>((set, get) => ({
     const capturedGen = initGeneration;
     set({ loading: true, error: null });
     try {
-      const [capabilities, status, config] = await Promise.all([
+      // Fase 09.1 (§18): o `getStatus` já carrega as duas configs
+      // (solicitada e efetiva) — o `getConfig` separado era descartado
+      // e custava 1 IPC por refresh.
+      const [capabilities, status] = await Promise.all([
         overlayService.getCapabilities(),
         overlayService.getStatus(),
-        overlayService.getConfig(),
       ]);
       if (capturedGen !== initGeneration) return;
       // Snapshot sob demanda e opcional: sem sessão ativa o Rust pode
@@ -607,10 +609,12 @@ export const useOverlayStore = create<OverlayStoreState>((set, get) => ({
       if (opGen !== operationGeneration) return;
       // Encerramento libera os recursos: sessão, snapshot e geometria
       // são invalidados; listeners são removidos pela assinatura.
+      // Fase 09.1 (§18): a revisão NÃO é incrementada localmente — a
+      // revisão oficial do Rust é a única que avança.
       set({
         ...initialState(),
         overlayState: "STOPPED",
-        revision: get().revision + 1,
+        revision: get().revision,
         actionBusy: false,
       });
     } catch (err) {
@@ -739,11 +743,15 @@ export const useOverlayStore = create<OverlayStoreState>((set, get) => ({
     try {
       const effective = await overlayService.updateConfig(checked.data);
       if (opGen !== operationGeneration) return false;
+      // Fase 09.1 (§18): a revisão NÃO é incrementada localmente — a
+      // revisão oficial do Rust chega pelo evento
+      // `configuration-changed` (Math.max no handler); um +1 local
+      // faria o próximo evento legítimo ser descartado como antigo.
       set((prev) => ({
         actionBusy: false,
         configRequested: checked.data,
         configEffective: effective,
-        revision: prev.revision + 1,
+        revision: prev.revision,
       }));
       return true;
     } catch (err) {

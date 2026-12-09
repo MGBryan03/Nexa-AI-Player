@@ -18,6 +18,32 @@ use super::overlay_types::{OverlayAnchor, OverlayGeometry, OverlayPosition};
 use crate::windows::window_geometry::{dpi_scale_factor, logical_to_physical, physical_to_logical};
 use crate::windows::window_types::MonitorInfo;
 
+/// Retângulo em pixels FÍSICOS na tela global (§11, Fase 09.1).
+///
+/// O pipeline de posicionamento nativo trabalha num ÚNICO sistema de
+/// coordenadas — o físico — e só converte para lógico na borda do Tauri
+/// (que posiciona janelas em coordenadas lógicas). Margens e dimensões
+/// lógicas são convertidas UMA vez pelo DPI do monitor da origem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl PhysicalRect {
+    /// Área útil física de um monitor (work area, sem conversão).
+    pub fn work_area_of(monitor: &MonitorInfo) -> Self {
+        Self {
+            x: monitor.work_x,
+            y: monitor.work_y,
+            width: monitor.work_width as i32,
+            height: monitor.work_height as i32,
+        }
+    }
+}
+
 /// Área útil de um monitor em pixels lógicos (coordenadas globais).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkArea {
@@ -47,13 +73,6 @@ impl WorkArea {
             scale_factor: scale,
         }
     }
-
-    /// Área útil de emergência quando não há monitor conhecido: o
-    /// principal 1920×1080 a 100% (§12: monitor indisponível → revalidar
-    /// ou ocultar; a geometria nunca inventa um monitor).
-    pub fn fallback_primary() -> Self {
-        Self { x: 0, y: 0, width: 1920, height: 1080, monitor_id: None, dpi: 96, scale_factor: 1.0 }
-    }
 }
 
 /// Encontra o monitor que contém o ponto lógico (x, y), ou o monitor da
@@ -78,6 +97,58 @@ pub fn monitor_for_id<'a>(monitors: &'a [MonitorInfo], monitor_id: &str) -> Opti
     monitors.iter().find(|m| m.monitor_id == monitor_id)
 }
 
+/// Âncora 3×3 + personalizada dentro de um retângulo de referência
+/// (sem contenção): o ponto da grade dentro de `reference`.
+fn anchor_in_rect(
+    position: &OverlayPosition,
+    overlay_width: i32,
+    overlay_height: i32,
+    reference: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let (rx, ry, rw, rh) = reference;
+    let w = overlay_width;
+    let h = overlay_height;
+    let m = position.margin_px;
+    match position.anchor {
+        OverlayAnchor::TopLeft => (rx + m + position.offset_x, ry + m + position.offset_y),
+        OverlayAnchor::TopCenter => (
+            rx + (rw - w) / 2 + position.offset_x,
+            ry + m + position.offset_y,
+        ),
+        OverlayAnchor::TopRight => (
+            rx + rw - w - m + position.offset_x,
+            ry + m + position.offset_y,
+        ),
+        OverlayAnchor::MiddleLeft => (
+            rx + m + position.offset_x,
+            ry + (rh - h) / 2 + position.offset_y,
+        ),
+        OverlayAnchor::Center => (
+            rx + (rw - w) / 2 + position.offset_x,
+            ry + (rh - h) / 2 + position.offset_y,
+        ),
+        OverlayAnchor::MiddleRight => (
+            rx + rw - w - m + position.offset_x,
+            ry + (rh - h) / 2 + position.offset_y,
+        ),
+        OverlayAnchor::BottomLeft => (
+            rx + m + position.offset_x,
+            ry + rh - h - m + position.offset_y,
+        ),
+        OverlayAnchor::BottomCenter => (
+            rx + (rw - w) / 2 + position.offset_x,
+            ry + rh - h - m + position.offset_y,
+        ),
+        OverlayAnchor::BottomRight => (
+            rx + rw - w - m + position.offset_x,
+            ry + rh - h - m + position.offset_y,
+        ),
+        // Personalizada: o deslocamento é relativo à origem da
+        // referência.
+        OverlayAnchor::Custom => (rx + position.offset_x, ry + position.offset_y),
+    }
+}
+
 /// Calcula a posição lógica do overlay a partir da âncora, do
 /// deslocamento e da margem, dentro da área útil do monitor (§11.2).
 ///
@@ -91,47 +162,66 @@ pub fn compute_position(
 ) -> (i32, i32) {
     let w = overlay_width as i32;
     let h = overlay_height as i32;
-    let m = position.margin_px;
-    let (mut x, mut y) = match position.anchor {
-        OverlayAnchor::TopLeft => (work_area.x + m + position.offset_x, work_area.y + m + position.offset_y),
-        OverlayAnchor::TopCenter => (
-            work_area.x + (work_area.width - w) / 2 + position.offset_x,
-            work_area.y + m + position.offset_y,
-        ),
-        OverlayAnchor::TopRight => (
-            work_area.x + work_area.width - w - m + position.offset_x,
-            work_area.y + m + position.offset_y,
-        ),
-        OverlayAnchor::MiddleLeft => (
-            work_area.x + m + position.offset_x,
-            work_area.y + (work_area.height - h) / 2 + position.offset_y,
-        ),
-        OverlayAnchor::Center => (
-            work_area.x + (work_area.width - w) / 2 + position.offset_x,
-            work_area.y + (work_area.height - h) / 2 + position.offset_y,
-        ),
-        OverlayAnchor::MiddleRight => (
-            work_area.x + work_area.width - w - m + position.offset_x,
-            work_area.y + (work_area.height - h) / 2 + position.offset_y,
-        ),
-        OverlayAnchor::BottomLeft => (
-            work_area.x + m + position.offset_x,
-            work_area.y + work_area.height - h - m + position.offset_y,
-        ),
-        OverlayAnchor::BottomCenter => (
-            work_area.x + (work_area.width - w) / 2 + position.offset_x,
-            work_area.y + work_area.height - h - m + position.offset_y,
-        ),
-        OverlayAnchor::BottomRight => (
-            work_area.x + work_area.width - w - m + position.offset_x,
-            work_area.y + work_area.height - h - m + position.offset_y,
-        ),
-        // Personalizada: o deslocamento é relativo à origem da área útil.
-        OverlayAnchor::Custom => (work_area.x + position.offset_x, work_area.y + position.offset_y),
-    };
+    let (mut x, mut y) = anchor_in_rect(
+        position,
+        w,
+        h,
+        (work_area.x, work_area.y, work_area.width, work_area.height),
+    );
     x = clamp_to_work_area(x, w, work_area.x, work_area.width);
     y = clamp_to_work_area(y, h, work_area.y, work_area.height);
     (x, y)
+}
+
+/// Calcula a posição FÍSICA do overlay relativa à origem autorizada
+/// (§10.2, §11, Fase 09.1).
+///
+/// A grade 3×3 + personalizada é calculada dentro da ÁREA CLIENTE da
+/// origem (`origin`, em pixels físicos) e depois contida na ÁREA ÚTIL
+/// do monitor (`limit`, em pixels físicos). Margem e deslocamentos são
+/// lógicos na configuração e convertidos UMA vez aqui, pelo DPI do
+/// monitor da origem; as dimensões já chegam em pixels físicos. O
+/// chamador converte o resultado para lógico (uma única conversão) na
+/// borda do Tauri.
+pub fn compute_position_physical(
+    position: &OverlayPosition,
+    overlay_width_phys: u32,
+    overlay_height_phys: u32,
+    origin: &PhysicalRect,
+    limit: &PhysicalRect,
+    dpi: u32,
+) -> (i32, i32) {
+    let physical = OverlayPosition {
+        anchor: position.anchor,
+        offset_x: logical_to_physical(position.offset_x, dpi),
+        offset_y: logical_to_physical(position.offset_y, dpi),
+        margin_px: logical_to_physical(position.margin_px, dpi),
+    };
+    let w = overlay_width_phys as i32;
+    let h = overlay_height_phys as i32;
+    let (mut x, mut y) = anchor_in_rect(
+        &physical,
+        w,
+        h,
+        (origin.x, origin.y, origin.width, origin.height),
+    );
+    x = clamp_to_work_area(x, w, limit.x, limit.width);
+    y = clamp_to_work_area(y, h, limit.y, limit.height);
+    (x, y)
+}
+
+/// Valida a posição real da janela após a aplicação (§11, Fase 09.1):
+/// a posição física lida de volta do sistema tem de coincidir com a
+/// solicitada dentro da tolerância (arredondamento de DPI). `false` =
+/// o sistema moveu a janela (ex.: contenção do SO) — o chamador corrige
+/// a geometria armazenada para a posição real, em vez de presumir a
+/// solicitada.
+pub fn validate_applied_position(
+    requested: (i32, i32),
+    real: (i32, i32),
+    tolerance_px: i32,
+) -> bool {
+    (requested.0 - real.0).abs() <= tolerance_px && (requested.1 - real.1).abs() <= tolerance_px
 }
 
 /// Contém uma coordenada na área útil (§12: janela fora da área útil
@@ -274,5 +364,49 @@ mod tests {
         let pos = OverlayPosition { anchor: OverlayAnchor::Custom, offset_x: 100, offset_y: 50, margin_px: 12 };
         let (x, y) = compute_position(&pos, 360, 260, &area);
         assert_eq!((x, y), (area.x + 100, area.y + 50));
+    }
+
+    #[test]
+    fn physical_position_is_relative_to_origin_client_area() {
+        // §10.2: a grade é calculada dentro da ÁREA CLIENTE da origem
+        // (100, 80, 800×600, 96 DPI) e contida na área útil do monitor.
+        let origin = PhysicalRect { x: 100, y: 80, width: 800, height: 600 };
+        let limit = PhysicalRect { x: 0, y: 0, width: 1920, height: 1040 };
+        let pos = OverlayPosition::default();
+        let (x, y) = compute_position_physical(&pos, 360, 260, &origin, &limit, 96);
+        assert_eq!((x, y), (112, 92), "TopLeft com margem 12 dentro da origem");
+        let br = OverlayPosition { anchor: OverlayAnchor::BottomRight, offset_x: 0, offset_y: 0, margin_px: 12 };
+        let (x, y) = compute_position_physical(&br, 360, 260, &origin, &limit, 96);
+        assert_eq!((x, y), (528, 408), "BottomRight dentro da origem, não do monitor");
+    }
+
+    #[test]
+    fn physical_position_is_clamped_to_monitor_work_area() {
+        // Origem perto da borda direita: o overlay não sai da área útil.
+        let origin = PhysicalRect { x: 1800, y: 900, width: 800, height: 600 };
+        let limit = PhysicalRect { x: 0, y: 0, width: 1920, height: 1040 };
+        let br = OverlayPosition { anchor: OverlayAnchor::BottomRight, offset_x: 0, offset_y: 0, margin_px: 12 };
+        let (x, y) = compute_position_physical(&br, 360, 260, &origin, &limit, 96);
+        assert_eq!(x, 1920 - 360, "contido na área útil");
+        assert_eq!(y, 1040 - 260, "contido na área útil");
+    }
+
+    #[test]
+    fn physical_position_converts_margin_once_per_monitor_dpi() {
+        // §11: margem lógica 12 px a 150% DPI vira 18 px físicos; o
+        // tamanho lógico 360×260 vira 540×390 físicos.
+        let origin = PhysicalRect { x: 100, y: 80, width: 800, height: 600 };
+        let limit = PhysicalRect { x: -1280, y: 0, width: 1280, height: 680 };
+        let pos = OverlayPosition::default();
+        let (x, y) = compute_position_physical(&pos, 540, 390, &origin, &limit, 144);
+        assert_eq!((x, y), (118, 98), "margem 12 lógicos = 18 físicos a 150%");
+    }
+
+    #[test]
+    fn applied_position_validation_uses_tolerance() {
+        assert!(validate_applied_position((100, 50), (100, 50), 1));
+        assert!(validate_applied_position((100, 50), (101, 51), 1));
+        assert!(!validate_applied_position((100, 50), (102, 50), 1));
+        assert!(!validate_applied_position((100, 50), (100, 60), 1));
     }
 }

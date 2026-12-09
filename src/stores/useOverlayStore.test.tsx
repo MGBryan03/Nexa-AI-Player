@@ -789,4 +789,98 @@ describe("useOverlayStore", () => {
     expect(useOverlayStore.getState().session?.session_id).toBe("ovl-1");
     expect(useOverlayStore.getState().overlayState).toBe("VISIBLE");
   });
+
+  // --- Regressão Fase 09.1 (§18, §20) ---
+
+  it("refreshAll não chama getConfig: o status já carrega as duas configs", async () => {
+    await startSession();
+    mocks.getConfig.mockClear();
+    mocks.getStatus.mockClear();
+    mocks.getCapabilities.mockClear();
+    await useOverlayStore.getState().refreshAll();
+    expect(mocks.getConfig).not.toHaveBeenCalled();
+    expect(mocks.getStatus).toHaveBeenCalledTimes(1);
+    expect(mocks.getCapabilities).toHaveBeenCalledTimes(1);
+    const state = useOverlayStore.getState();
+    expect(state.configRequested).toEqual(defaultOverlayConfig());
+    expect(state.configEffective).toEqual(defaultOverlayConfig());
+  });
+
+  it("updateConfig não infla a revisão local: evento oficial posterior é aplicado", async () => {
+    await startSession();
+    // Revisão vigente antes da atualização: 1 (do status).
+    expect(useOverlayStore.getState().revision).toBe(1);
+    const next = { ...defaultOverlayConfig(), opacity: 50 };
+    expect(await useOverlayStore.getState().updateConfig(next)).toBe(true);
+    // Sem inflação local: a revisão continua 1 — a oficial do Rust
+    // chega pelo evento `configuration-changed`.
+    expect(useOverlayStore.getState().revision).toBe(1);
+    // Evento com a revisão oficial (1, igual à vigente): aplicado —
+    // com o bug antigo (revisão local 2), seria descartado como antigo.
+    useOverlayStore.getState().applyOverlayEvent({
+      event: "configuration-changed",
+      session_id: "ovl-1",
+      generation: 1,
+      revision: 1,
+      config: next,
+      at: "2026-12-09T10:01:00Z",
+    });
+    expect(useOverlayStore.getState().configEffective.opacity).toBe(50);
+    expect(useOverlayStore.getState().revision).toBe(1);
+  });
+
+  it("stopOverlay não infla a revisão local", async () => {
+    await startSession();
+    expect(useOverlayStore.getState().revision).toBe(1);
+    await useOverlayStore.getState().stopOverlay();
+    expect(useOverlayStore.getState().overlayState).toBe("STOPPED");
+    expect(useOverlayStore.getState().revision).toBe(1);
+  });
+
+  it("configuração efetiva é aplicada na flutuante pelo evento (não a solicitada)", async () => {
+    await startSession();
+    // O Rust restringe a solicitada (ex.: opacidade 90 → efetiva 50
+    // sob pressão): o evento traz a EFETIVA — a flutuante a aplica.
+    const effective = { ...defaultOverlayConfig(), opacity: 50 };
+    useOverlayStore.getState().applyOverlayEvent({
+      event: "configuration-changed",
+      session_id: "ovl-1",
+      generation: 1,
+      revision: 2,
+      config: effective,
+      at: "2026-12-09T10:01:00Z",
+    });
+    const state = useOverlayStore.getState();
+    expect(state.configEffective.opacity).toBe(50);
+    // A solicitada continua sendo a base de edição (não é sobrescrita
+    // pelo evento de configuração).
+    expect(state.configRequested.opacity).toBe(90);
+  });
+
+  it("evento com revisão antiga é descartado após updateConfig", async () => {
+    await startSession();
+    const next = { ...defaultOverlayConfig(), opacity: 50 };
+    await useOverlayStore.getState().updateConfig(next);
+    // Evento oficial mais novo avança a revisão para 2...
+    useOverlayStore.getState().applyOverlayEvent({
+      event: "configuration-changed",
+      session_id: "ovl-1",
+      generation: 1,
+      revision: 2,
+      config: next,
+      at: "2026-12-09T10:01:00Z",
+    });
+    expect(useOverlayStore.getState().revision).toBe(2);
+    // ...e um evento com revisão 1 (antigo) é descartado.
+    useOverlayStore.getState().applyOverlayEvent({
+      event: "configuration-changed",
+      session_id: "ovl-1",
+      generation: 1,
+      revision: 1,
+      config: { ...defaultOverlayConfig(), opacity: 90 },
+      at: "2026-12-09T10:00:00Z",
+    });
+    expect(useOverlayStore.getState().configEffective.opacity).toBe(50);
+    expect(useOverlayStore.getState().discardedEvents).toBe(1);
+  });
 });

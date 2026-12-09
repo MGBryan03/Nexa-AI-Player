@@ -61,7 +61,7 @@ pub fn config_to_ipc(cfg: &OverlayConfig) -> Value {
             "resources": cfg.resource_panel,
             "diagnostics": cfg.diagnostics_panel,
         },
-        "animations": "minimal",
+        "animations": cfg.animations,
         "auto_start": cfg.auto_start,
     })
 }
@@ -159,6 +159,8 @@ pub fn session_to_ipc(s: &OverlaySession) -> Value {
         "window_id": s.window_id,
         "window_title": s.window_title,
         "selection_generation": s.selection_generation,
+        "kind": s.kind,
+        "process_start_time": s.process_start_time,
         "capture_session_id": s.capture_session_id,
         "capture_session_generation": s.capture_session_generation,
         "geometry_revision": s.geometry_revision,
@@ -190,10 +192,10 @@ pub fn geometry_to_ipc(g: &OverlayGeometry, cfg: &OverlayConfig, wm: &WindowMana
                 }),
             )
         }
-        None => (
-            None,
-            json!({ "x": 0, "y": 0, "width": 1920, "height": 1080 }),
-        ),
+        // Sem monitor confiável: `null`, nunca o 1920×1080 inventado
+        // (§10.2, Fase 09.1). O frontend trata `work_area` como
+        // opcional/nulo.
+        None => (None, Value::Null),
     };
     json!({
         "x": g.x,
@@ -253,14 +255,24 @@ pub fn snapshot_to_ipc(snap: &OverlaySnapshot) -> Value {
         OverlaySourceStatus::Lost => "CLOSED",
         _ => "UNAVAILABLE",
     };
-    let cap_state: Value = if snap.capture_state.is_empty() || snap.capture_state == "NONE" {
-        Value::Null
-    } else {
-        Value::String(snap.capture_state.clone())
+    let cap_state: Value = match &snap.capture_state {
+        Some(state) if state != "NONE" => Value::String(state.clone()),
+        _ => Value::Null,
     };
     let ram_pct = match (snap.hardware.ram_used_mb, snap.hardware.ram_total_mb) {
         (Some(u), Some(t)) if t > 0.0 => Some(((u / t) * 100.0).clamp(0.0, 100.0)),
         _ => None,
+    };
+    // Proveniência/idade/disponibilidade independentes por conjunto de
+    // métricas (§17, Fase 09.1): o frontend mostra cada conjunto com a
+    // sua própria atualidade, em vez de um único `stale` global.
+    let freshness = |f: &super::overlay_types::MetricFreshness| {
+        json!({
+            "source": f.source,
+            "available": f.available,
+            "stale": f.stale,
+            "age_ms": f.age_ms,
+        })
     };
     json!({
         "overlay_session_id": snap.session_id,
@@ -296,6 +308,11 @@ pub fn snapshot_to_ipc(snap: &OverlaySnapshot) -> Value {
         "data_age_ms": snap.freshness.capture_frame_age_ms.unwrap_or(0),
         "telemetry_stale": snap.freshness.stale,
         "telemetry_available": snap.freshness.telemetry_available,
+        "freshness": {
+            "hardware": freshness(&snap.freshness.hardware),
+            "capture": freshness(&snap.freshness.capture),
+            "resource": freshness(&snap.freshness.resource),
+        },
         "warnings": snap.warnings,
     })
 }
@@ -333,6 +350,9 @@ pub fn diagnostics_to_ipc(diag: &OverlayDiagnostics, wm: &WindowManager) -> Valu
         "telemetry_stale": diag.telemetry_unavailable,
         "snapshot_age_ms": diag.snapshot_age_ms,
         "events_discarded": diag.events_discarded,
+        "geometry_validated": diag.geometry_validated,
+        "shutdown_state": diag.shutdown_state,
+        "shutdown_timeouts": diag.shutdown_timeouts,
         "last_error": diag.last_error,
         "monitors": monitors,
         "scale_factor": if diag.scale_factor > 0.0 { Some(diag.scale_factor) } else { None },
