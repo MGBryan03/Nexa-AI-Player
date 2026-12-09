@@ -985,8 +985,9 @@ impl OverlayManager {
                 inner.resource.resume();
             }
         }
-        // DEGRADED força o modo compacto na efetiva (já recalculado) e
-        // redimensiona a janela.
+        // Se a política vigente pedir interface compacta, redimensiona a
+        // janela para o tamanho compacto. Atualmente nenhuma pressão pede
+        // compacto (DEGRADED mantém o modo solicitado desde c863ce7).
         if policy.compact && inner.window_created {
             let size = size_for_mode(OverlayMode::Compact);
             let _ = self.window_backend.set_size(size.width, size.height);

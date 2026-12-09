@@ -77,8 +77,8 @@ Ver `docs/relatorio-fase-09.md` (seções 10 e 14) e `docs/benchmark-fase-09-win
 ## Pendências conhecidas (não bloqueiam o uso)
 
 * **Correção da rota da janela flutuante no Rust** (`overlay_window.rs:89`: `/overlay` → `/floating-overlay`) — 1 linha, antes do build de homologação.
-* **Build Tauri Windows/NSIS da v0.9.0 + SHA-256 do instalador** — pendentes da integração; nenhum número inventado.
-* **Testes Rust (`cargo test`, `cargo check --locked`) e testes de integração** — pendentes no Windows do Miguel (sem `cargo` nesta VM).
+* **Build Tauri Windows/NSIS da v0.9.0** — feito em 09/12/2026 pelo Miguel: instalador `Nexa AI Player_0.9.0_x64-setup.exe`, 3,91 MiB. **SHA-256 do instalador** — ainda pendente; nenhum número inventado.
+* **Testes Rust (`cargo test`, `cargo check --locked`)** — executados em 09/12/2026 pelo Miguel: 370 passaram, 1 falhou (teste DEGRADED desatualizado, corrigido neste commit), 1 ignorado; `cargo check --locked` OK. Reexecução do `cargo test` pendente para confirmar 371/372. Testes de integração seguem pendentes.
 * **Homologação física da Fase 09** — cenários da seção 27 do PDF (Low e Balanced com/sem overlay, overlay oculto, estabilidade de 30 min, após encerramento, 10 ciclos), consumo real do WebView, impacto sobre FPS, múltiplos monitores e DPI — só no Windows do Miguel.
 * **Comando `overlay_get_authorization_identity`** — nome a confirmar no Rust (suposição do agente do core, não listado no PDF §19).
 * **SHA-256 do instalador 0.8.5 a recalcular** sobre o instalador real (herdado da Fase 08.6).
@@ -89,6 +89,10 @@ Ver `docs/relatorio-fase-09.md` (seções 10 e 14) e `docs/benchmark-fase-09-win
 
 O Miguel revisou a v0.9.0 e subiu o commit `c863ce7` ("overlay, mas ainda não mostra informações reais"): leitura real de hardware no Windows, adaptador de contrato IPC, painel de telemetria ao vivo e correções de API Tauri 2. A revisão encontrou a causa: o snapshot era rejeitado na validação do frontend porque `capture_state` e `resource_pressure` iam no formato Debug do Rust ("Capturing"/"Normal") em vez de SCREAMING_SNAKE_CASE ("CAPTURING"/"NORMAL") — a store descartava o snapshot em silêncio e os painéis ficavam sem dados reais. Correção aplicada: nomes no formato do contrato na origem (`overlay_data.rs`, com teste de regressão), eventos `snapshot-updated` roteados também para a janela principal, polling de 1 s removido, `tsc` restaurado (schema sem duplicatas, import de `CaptureProfile`, tons do `Status`). Verificado nesta VM: vitest 361/361, `tsc` 0 erros, eslint limpo, build do frontend OK. `cargo test`, `cargo check --locked`, build Tauri e homologação física seguem pendentes no Windows do Miguel.
 
+## Correção do teste DEGRADED — 09/12/2026
+
+O `cargo test` no Windows do Miguel falhou em 1 teste: `degraded_pressure_forces_compact_effective_mode` esperava que DEGRADED forçasse o modo Compacto, mas o commit `c863ce7` dele mudou isso de propósito para manter o modo solicitado e exibir todos os painéis. Correção: teste atualizado para afirmar o comportamento novo (`degraded_pressure_keeps_requested_mode`) e a política de recursos alinhada (`compact: false` sob DEGRADED, teto de 1 Hz mantido) — antes, o manager ainda redimensionava a janela para 320×120 a cada estado de recurso Degraded, o que cortaria os painéis informativos. Desvio da §17.1 registrado no relatório (seção 19.5). Rust não compilado nesta VM; confirmação pelo `cargo test` no Windows do Miguel.
+
 ## Homologação Física — v0.9.0 (Windows)
 
-**Pendente.** Nenhum cenário executado nesta etapa. Procedimento e estrutura de registro em `docs/benchmark-fase-09-windows.json`; resultados serão preenchidos após a execução no Windows do Miguel.
+**Parcial (09/12/2026).** Overlay confirmado com dados reais no `tauri dev`: CPU 23–26%, RAM 6,7–6,9/7,8 GB, VRAM 0,2/4,0 GB, GPU GTX 1650, captura 6,9 FPS, telemetria Disponível, CAPTURING. `cargo test` 370 passaram / 1 falhou / 1 ignorado; `cargo check --locked` OK; instalador NSIS 3,91 MiB (SHA-256 pendente). Cenários formais da §27 (5 min por cenário, estabilidade 30 min, 10 ciclos, CPU/RAM da árvore de processos) ainda não executados. Procedimento e estrutura de registro em `docs/benchmark-fase-09-windows.json`.

@@ -101,12 +101,12 @@ pub fn policy_for_pressure(
         },
         ResourcePressure::Degraded => OverlayResourcePolicy {
             max_update_hz: Some(1.0),
-            compact: true,
+            compact: false,
             hide_window: false,
             release_window: false,
             suspend_updates: false,
             conservative,
-            reason: "DEGRADED: interface compacta.".to_string(),
+            reason: "DEGRADED: modo mantido, atualização limitada a 1 Hz.".to_string(),
         },
         ResourcePressure::Critical => OverlayResourcePolicy {
             max_update_hz: Some(0.0),
@@ -262,9 +262,11 @@ mod tests {
     }
 
     #[test]
-    fn degraded_pressure_forces_compact() {
+    fn degraded_pressure_keeps_mode_and_caps_refresh() {
+        // Mesmo desvio da config: DEGRADED não força compacto; só limita
+        // a atualização a 1 Hz.
         let policy = policy_for_pressure(ResourcePressure::Degraded, false, true);
-        assert!(policy.compact);
+        assert!(!policy.compact);
         assert_eq!(policy.max_update_hz, Some(1.0));
     }
 

@@ -403,3 +403,24 @@ Revisão do commit do Miguel `c863ce7` ("overlay, mas ainda não mostra informa�
 | `bun run desktop:frontend` | **OK** (4,33 s) |
 
 Rust não compilado aqui (sem `cargo`): `cargo test` (incluindo o novo teste de regressão + 73 testes do overlay + 4 da política conservadora), `cargo check --locked` e o build Tauri seguem pendentes no Windows do Miguel. Versão mantida em **0.9.0** (correção antes da homologação, sem novo release).
+
+### 19.5 Correção do teste DEGRADED + homologação parcial no Windows (09/12/2026)
+
+**Homologação parcial executada pelo Miguel no Windows** (pasta `Downloads\Nexa-AI-Player-main`, log em `vitest_run.txt` enviado por ele — na verdade log de build/teste/dev, não de vitest):
+
+| Item | Resultado |
+|---|---|
+| `cargo test` | **370 passaram, 1 falhou, 1 ignorado (372 no total)** |
+| `cargo check --locked` | **OK** (só warnings) |
+| `bun run tauri build` | **OK** — instalador NSIS `Nexa AI Player_0.9.0_x64-setup.exe`, **3,91 MiB**; SHA-256 ainda não enviado |
+| Overlay com dados reais (`tauri dev`, debug) | **Confirmado** — CPU 23–26% (Intel64 Family 6 Model 141 Stepping 1, GenuineIntel), GPU NVIDIA GeForce GTX 1650, RAM 6,7–6,9/7,8 GB (87–89%), VRAM 0,2/4,0 GB (4%), captura 6,9 FPS, Processing 6,9, Preview 4,7, Frame Age 38,0 ms, Buffer 3/3, Telemetry Disponível, Capture CAPTURING, Vision DISABLED, Resource Pressure Degradada, sessão ovl-1796..., State Visível |
+
+O único teste falho foi `overlay::overlay_config::tests::degraded_pressure_forces_compact_effective_mode` (`overlay_config.rs:136`: esperava `Compact`, veio `Informative`) — consequência direta da mudança intencional do Miguel no `c863ce7` (DEGRADED não força mais o modo Compacto). **A correção (este commit):**
+
+- Teste da config renomeado para `degraded_pressure_keeps_requested_mode`: sob DEGRADED o modo solicitado é mantido (Informative e Compacto), a solicitada não muda e as animações vão para `"none"`.
+- **Inconsistência encontrada na revisão:** a política de recursos (`overlay_resource.rs`) ainda marcava `compact: true` sob DEGRADED e o manager (`overlay_manager.rs`) redimensionava a janela para o tamanho compacto (320×120) a cada `apply_resource_state` — o que cortaria os painéis do modo Informativo e contrariava a intenção do `c863ce7` ("exibir todos os painéis em tempo real"). Alinhado: política DEGRADED agora tem `compact: false` (teto de 1 Hz mantido) e o teste `degraded_pressure_forces_compact` virou `degraded_pressure_keeps_mode_and_caps_refresh`. Comentários desatualizados corrigidos em `overlay_config.rs`, `overlay_manager.rs` e `overlay_layout.rs`.
+- **Desvio da §17.1 registrado:** sob DEGRADED o modo solicitado é mantido (em vez de forçar Compacto); a redução de pressão continua valendo no resto (teto de 1 Hz, animações desligadas, captura em config efetiva minimal). Confirmado pelo Miguel ("Sim, corrige o teste") e pelo comportamento ao vivo no print dele.
+- O FPS de captura em 6,9 no print é consequência da pressão Degradada (config efetiva minimal: 10 FPS, 320×320, 2 buffers), não de defeito no perfil Balanced selecionado. GPU Usage N/D permanece esperado (o leitor Win32 não devolve % da GPU).
+- Build com 9 warnings (imports sem uso, `unsafe` desnecessário em `overlay_data.rs:188`, `mut` desnecessário, variável não usada, método morto em `vision_manager.rs`) — limpeza futura, não bloqueia.
+- **Verificação deste commit:** Rust não compilado aqui (sem `cargo`); `cargo test` no Windows do Miguel é a confirmação (esperado: 371 passaram, 1 ignorado). `vitest`/`tsc` não afetados (só Rust + docs).
+- **Ainda pendente:** SHA-256 do instalador 0.9.0 e os cenários formais da §27 (5 min por cenário, estabilidade 30 min, 10 ciclos, CPU/RAM da árvore de processos).

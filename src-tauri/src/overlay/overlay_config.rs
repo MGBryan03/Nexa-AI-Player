@@ -60,9 +60,10 @@ impl OverlayConfigStore {
         // Opacidade efetiva nunca abaixo do mínimo de legibilidade.
         effective.opacity = self.requested.opacity.max(MIN_EFFECTIVE_OPACITY).min(1.0);
         match pressure {
-            // DEGRADED: interface compacta (§17.1).
+            // DEGRADED: desvio intencional da §17.1 (c863ce7): mantém o
+            // modo solicitado para exibir todos os painéis em tempo real;
+            // só as animações são desligadas. Homologado em 09/12/2026.
             ResourcePressure::Degraded => {
-                // Mantém o modo solicitado pelo usuário para exibir todos os painéis em tempo real
                 effective.animations = "none".to_string();
             }
             // CONSTRAINED / RECOVERING: efeitos reduzidos.
@@ -130,11 +131,21 @@ mod tests {
     }
 
     #[test]
-    fn degraded_pressure_forces_compact_effective_mode() {
+    fn degraded_pressure_keeps_requested_mode() {
+        // Desvio intencional da §17.1 (c863ce7, homologado em 09/12/2026):
+        // sob DEGRADED o modo solicitado é mantido para exibir todos os
+        // painéis em tempo real; só as animações são desligadas.
         let mut store = OverlayConfigStore::default();
         store.recompute_effective(ResourcePressure::Degraded, false);
-        assert_eq!(store.effective.mode, OverlayMode::Compact);
+        assert_eq!(store.effective.mode, OverlayMode::Informative, "modo solicitado mantido");
         assert_eq!(store.requested.mode, OverlayMode::Informative, "a solicitada não muda");
+        assert_eq!(store.effective.animations, "none");
+
+        // Modo Compacto solicitado também é mantido: não há troca forçada.
+        let compact = OverlayConfig { mode: OverlayMode::Compact, ..OverlayConfig::default() };
+        let mut store = OverlayConfigStore::new(compact);
+        store.recompute_effective(ResourcePressure::Degraded, false);
+        assert_eq!(store.effective.mode, OverlayMode::Compact);
         assert_eq!(store.effective.animations, "none");
     }
 

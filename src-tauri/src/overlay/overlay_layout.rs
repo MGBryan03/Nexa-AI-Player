@@ -55,8 +55,9 @@ pub struct OverlayLayout {
 /// Calcula o layout a partir do modo e da configuração (§14, §15, §17.1).
 ///
 /// No modo Compacto só o essencial aparece (estado da sessão, perfil
-/// efetivo, FPS e alertas — aqui, o painel de captura resumido). No modo
-/// DEGRADED o manager força o modo Compacto antes de chamar isto.
+/// efetivo, FPS e alertas — aqui, o painel de captura resumido). Sob
+/// pressão DEGRADED o modo solicitado é mantido (desvio intencional da
+/// §17.1, c863ce7): o layout usa o modo efetivo calculado pela config.
 pub fn layout_for(config: &OverlayConfig) -> OverlayLayout {
     let size = size_for_mode(config.mode);
     let header_h: u32 = 28;
