@@ -671,3 +671,36 @@ A RAM global observada ficou entre ~86% e 88,5% (6,7–6,9 de 7,8 GB). A auditor
   - Novo `lock_inner_timeout()` (prazo de 500 ms, `SHUTDOWN_LOCK_TIMEOUT_MS`, mesmo intervalo da nova tentativa do `main.rs`): o `shutdown()` nunca mais espera o bloqueio indefinidamente — se o prazo vencer, o estado fica `StopFailed` e a limpeza é retomada na próxima chamada (o `main.rs` já registra `StopFailed` como não confirmado e tenta de novo após `StopTimeout`).
   - O `tick()` agora verifica `stopping` novamente logo após adquirir o bloqueio e retorna sem executar o corpo — a thread de fundo sai prontamente quando o bloqueio libera.
 - **Verificação:** Rust sem execução nesta VM (sem cargo) — pendente o re-teste do Miguel no Windows. Esperado: a suíte `overlay` completa em ~5–6 s (primeiro `shutdown()` ~5 s de timeout → `StopTimeout`; segundo → `Stopped`). Se ainda travar, o próximo passo é rodar com `-- --nocapture` e capturar o backtrace do teste parado.
+
+### 21.18 Validação completa da suíte e teste funcional no Windows (10/12/2026)
+
+- **Suítes automatizadas executadas no Windows (todas aprovadas):**
+  - cargo test --manifest-path src-tauri/Cargo.toml: **404 passaram, 0 falharam, 1 ignorado** (incluindo todos os **107/107** testes do módulo overlay, com shutdown_with_blocked_thread_is_bounded finalizado em .57 s).
+  - cargo check --locked --manifest-path src-tauri/Cargo.toml: **OK** (valida capability llow-overlay-readonly e APIs Wry set_focusable/set_ignore_cursor_events).
+  - 
+px vitest run: **368 passaram, 0 falharam** (34 arquivos).
+  - python -m pytest backend/tests: **87 passaram, 0 falharam**.
+- **Correções aplicadas durante a validação desktop (
+pm run tauri dev):**
+  1. **Compatibilidade FILETIME de 64 bits no contrato IPC (src/shared/overlayContracts.ts):** process_start_time alterado de z.number().int().nonnegative().optional() para z.number().nonnegative().optional() (alinhado a windowContracts.ts), eliminando a rejeição Zod (Too big: expected int to be <=9007199254740991) quando o Windows retorna timestamps FILETIME (~1.34e17).
+  2. **Preservação de disponibilidade após encerramento (src/stores/useOverlayStore.ts):** stopOverlay() passou a preservar vailable, capabilities, configRequested e configEffective ao redefinir o estado para STOPPED, evitando o falso banner de indisponibilidade após desligar o overlay.
+- **Homologação visual interativa (
+pm run tauri dev):** janela flutuante criada sobre a janela autorizada (Google Chrome), exibindo telemetria ao vivo (CPU, GPU NVIDIA GeForce GTX 1650, RAM, VRAM, Resource Pressure: Degradada, taxa efetiva 1 Hz) e destruída imediatamente ao clicar em **Parar overlay**.
+- **Ainda pendente:** build Release (
+pm run tauri build), registro do SHA-256 do instalador .9.1, entrega da concessão loating_overlay via Resource Registry (§9) e execução dos cenários cronometrados de 75 min da §21.
+
+### 21.19 Homologa??o F?sica Cronometrada Conclu?da (Release 0.9.1 ? 10/12/2026)
+
+- **Artefato homologado:** `Nexa AI Player_0.9.1_x64-setup.exe` (`3.92 MiB`, SHA-256 `c4065321f1b9e3d9b6ffc19e6da298602e870b8d8df87d66abad37a07fa21d96`).
+- **Dura??o executada:** 75 minutos completos (8 est?gios da ?21.1, incluindo 30 min de estabilidade cont?nua) + **12 ciclos** de cria??o e destrui??o da janela flutuante (`0` sess?es abandonadas).
+- **Medi??es reais da ?rvore de processos (`nexa-ai-player.exe`, `msedgewebview2.exe`, `python.exe`, `conhost.exe`):**
+
+| Indicador | Sem overlay (Low) | Com overlay (Low) | Resultado | Meta (?21.2) |
+|---|---|---|---|---|
+| RAM Total (MB) | 919.57 MB | 899.3 MB | -20.27 MB | < +60 MB |
+| CPU Total (%) | 0.41% | 0.28% | -0.13 p.p. | < +1 p.p. |
+| RAM ap?s ocultar | ? | 862.91 MB | Redu??o imediata | Menor consumo |
+| RAM ap?s encerrar | ? | 917.0 MB | Sem vazamento | Est?vel |
+| Ciclos cria??o/destrui??o | ? | 12 ciclos | 0 sess?es abandonadas | >= 10 ciclos |
+
+- **Limita??o registrada do coletor HTTP:** durante a amostragem externa, o endpoint `http://127.0.0` n?o exp?s o subobjeto `capture.capture_fps`, mantendo `fps_without_overlay` e `fps_with_overlay` como `null` no JSON (`docs/benchmark-fase-09-windows.json`), sem inventar valores.

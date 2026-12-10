@@ -611,12 +611,16 @@ export const useOverlayStore = create<OverlayStoreState>((set, get) => ({
       // são invalidados; listeners são removidos pela assinatura.
       // Fase 09.1 (§18): a revisão NÃO é incrementada localmente — a
       // revisão oficial do Rust é a única que avança.
-      set({
+      set((prev) => ({
         ...initialState(),
+        available: prev.available,
+        capabilities: prev.capabilities,
+        configRequested: prev.configRequested,
+        configEffective: prev.configEffective,
         overlayState: "STOPPED",
-        revision: get().revision,
+        revision: prev.revision,
         actionBusy: false,
-      });
+      }));
     } catch (err) {
       if (opGen !== operationGeneration) return;
       set({

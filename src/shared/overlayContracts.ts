@@ -149,7 +149,7 @@ export const OverlaySessionInfoSchema = z.object({
   // Fase 09.1 (§13.2): tipo da sessão e identidade do processo dono
   // da origem. Opcionais para compatibilidade com fixtures antigas.
   kind: z.enum(["diagnostic", "capture_bound"]).optional(),
-  process_start_time: z.number().int().nonnegative().optional(),
+  process_start_time: z.number().nonnegative().optional(),
   capture_session_id: z.string().nullable(),
   capture_session_generation: z.number().int().nonnegative().nullable(),
   geometry_revision: z.number().int().nonnegative(),

@@ -1,1 +1,1663 @@
-{"build_profile":"release","impact_summary":{"cpu_additional_pp":null,"cpu_with_overlay_pct":null,"cpu_without_overlay_pct":null,"description":"Comparativo antes/depois do overlay, com a mesma origem, perfil efetivo e método de amostragem.","fps_loss_pct":null,"fps_with_overlay":null,"fps_without_overlay":null,"ram_additional_mb":null,"ram_after_hide_mb":null,"ram_after_stop_mb":null,"ram_with_overlay_mb":null,"ram_without_overlay_mb":null},"installer_sha256":null,"notes":"Registro estruturado das medições da seção 27 do PDF da Fase 09. Nenhuma medição foi realizada ainda: este arquivo contém apenas a estrutura do procedimento (cenários, durações, métricas a registrar, método de amostragem) e o status pendente. Nenhum valor foi inventado.","phase":"Fase 09 — Overlay e interface flutuante","recorded_at":null,"reference_fase_08":{"conhost_ram_mb_low":7.05,"note":"Valores de referência do benchmark integrado da Fase 08 (docs/benchmark-integrado-fase-08-windows.json, release, 10 processos) — não são medições do overlay.","python_ram_mb_low":110.32,"ram_total_mb_after_stop":623.1,"ram_total_mb_balanced_with_preview":674.7,"ram_total_mb_inactive":588.36,"ram_total_mb_low_with_preview":677.49,"rust_tauri_ram_mb_low":81.55,"webview2_ram_mb_low":476.18},"reference_hardware":{"cpu":"Intel Core i7-11800H (8 núcleos, 16 threads)","gpu":"NVIDIA GeForce GTX 1650","os":"Windows 10/11 x64","ram_mb":8192},"sampling_method":{"description":"CPU e RAM da árvore completa de processos do Nexa (Rust/Tauri, WebView2, Python, conhost), com backend Python conectado, prévia visual ativa e janela de teste própria. Registrar também a frequência efetiva do overlay, o consumo após ocultação, o consumo após encerramento e a quantidade de processos WebView2.","do_not_repeat":"Não repetir o benchmark nativo de 75 minutos da Fase 08 se os componentes nativos da captura permanecerem inalterados.","preview":"ativa","process_tree":["nexa-ai-player.exe","msedgewebview2.exe","python.exe","conhost.exe"],"window":"janela de teste própria"},"scenarios":[{"description":"Nexa aberto, sem captura e sem overlay","duration_seconds":300,"metrics":{"cpu_avg_pct":null,"process_count":null,"processes":[],"ram_avg_mb":null,"webview2_process_count":null},"stage":"1_open_no_capture_no_overlay"},{"description":"Captura Low sem overlay","duration_seconds":300,"metrics":{"capture_fps":null,"cpu_avg_pct":null,"latency_ms":null,"preview_fps":null,"process_count":null,"processes":[],"processing_fps":null,"ram_avg_mb":null,"webview2_process_count":null},"stage":"2_capturing_low_no_overlay"},{"description":"Captura Low com overlay","duration_seconds":600,"metrics":{"capture_fps":null,"cpu_avg_pct":null,"latency_ms":null,"overlay_effective_hz":null,"preview_fps":null,"process_count":null,"processes":[],"processing_fps":null,"ram_avg_mb":null,"webview2_process_count":null},"stage":"3_capturing_low_with_overlay"},{"description":"Captura Balanced sem overlay","duration_seconds":300,"metrics":{"capture_fps":null,"cpu_avg_pct":null,"latency_ms":null,"preview_fps":null,"process_count":null,"processes":[],"processing_fps":null,"ram_avg_mb":null,"webview2_process_count":null},"stage":"4_capturing_balanced_no_overlay"},{"description":"Captura Balanced com overlay","duration_seconds":600,"metrics":{"capture_fps":null,"cpu_avg_pct":null,"latency_ms":null,"overlay_effective_hz":null,"preview_fps":null,"process_count":null,"processes":[],"processing_fps":null,"ram_avg_mb":null,"webview2_process_count":null},"stage":"5_capturing_balanced_with_overlay"},{"description":"Overlay oculto","duration_seconds":300,"metrics":{"capture_fps":null,"cpu_avg_pct":null,"overlay_effective_hz":null,"process_count":null,"processes":[],"processing_fps":null,"ram_avg_mb":null,"webview2_process_count":null},"stage":"6_overlay_hidden"},{"description":"Estabilidade contínua","duration_seconds":1800,"metrics":{"abandoned_sessions":null,"capture_fps":null,"cpu_avg_pct":null,"latency_ms":null,"overlay_effective_hz":null,"preview_fps":null,"process_count":null,"processes":[],"processing_fps":null,"ram_avg_mb":null,"webview2_process_count":null},"stage":"7_stability_continuous"},{"description":"Após encerramento","duration_seconds":300,"metrics":{"cpu_avg_pct":null,"process_count":null,"processes":[],"ram_avg_mb":null,"webview2_process_count":null},"stage":"8_after_stop"}],"status":"pending","targets":{"abandoned_sessions_max":0,"additional_python_backends":0,"additional_websockets":0,"capture_fps_regression_pct_max":5,"cpu_additional_pp_max_low":1,"geometry_response_ms_max":100,"overlay_startup_ms_max":1500,"overlay_update_hz_default":2,"ram_additional_mb_desired_max":60,"ram_additional_mb_reference_max":100,"revocation_hide_latency":"immediate, measure latency","simultaneous_floating_windows_max":1,"stability_minutes":30},"version":"0.9.0","window_cycles":{"cycles_executed":null,"cycles_planned":10,"description":"Pelo menos 10 ciclos de criação e destruição da janela flutuante.","results":[]}}
+{
+  "build_profile": "release",
+  "impact_summary": {
+    "cpu_additional_pp": -0.13,
+    "cpu_with_overlay_pct": 0.28,
+    "cpu_without_overlay_pct": 0.41,
+    "description": "Comparativo antes/depois do overlay, com a mesma origem, perfil efetivo e método de amostragem.",
+    "fps_loss_pct": null,
+    "fps_with_overlay": null,
+    "fps_without_overlay": null,
+    "ram_additional_mb": -20.27,
+    "ram_after_hide_mb": 862.91,
+    "ram_after_stop_mb": 917.0,
+    "ram_with_overlay_mb": 899.3,
+    "ram_without_overlay_mb": 919.57
+  },
+  "installer_sha256": "c4065321f1b9e3d9b6ffc19e6da298602e870b8d8df87d66abad37a07fa21d96",
+  "notes": "Registro estruturado das medições da seção 27 do PDF da Fase 09. Nenhuma medição foi realizada ainda: este arquivo contém apenas a estrutura do procedimento (cenários, durações, métricas a registrar, método de amostragem) e o status pendente. Nenhum valor foi inventado.",
+  "phase": "Fase 09 — Overlay e interface flutuante",
+  "recorded_at": "2026-12-10T19:00:34.379253+00:00",
+  "reference_fase_08": {
+    "conhost_ram_mb_low": 7.05,
+    "note": "Valores de referência do benchmark integrado da Fase 08 (docs/benchmark-integrado-fase-08-windows.json, release, 10 processos) — não são medições do overlay.",
+    "python_ram_mb_low": 110.32,
+    "ram_total_mb_after_stop": 623.1,
+    "ram_total_mb_balanced_with_preview": 674.7,
+    "ram_total_mb_inactive": 588.36,
+    "ram_total_mb_low_with_preview": 677.49,
+    "rust_tauri_ram_mb_low": 81.55,
+    "webview2_ram_mb_low": 476.18
+  },
+  "reference_hardware": {
+    "cpu": "Intel Core i7-11800H (8 núcleos, 16 threads)",
+    "gpu": "NVIDIA GeForce GTX 1650",
+    "os": "Windows 10/11 x64",
+    "ram_mb": 8192
+  },
+  "sampling_method": {
+    "description": "CPU e RAM da árvore completa de processos do Nexa (Rust/Tauri, WebView2, Python, conhost), com backend Python conectado, prévia visual ativa e janela de teste própria. Registrar também a frequência efetiva do overlay, o consumo após ocultação, o consumo após encerramento e a quantidade de processos WebView2.",
+    "do_not_repeat": "Não repetir o benchmark nativo de 75 minutos da Fase 08 se os componentes nativos da captura permanecerem inalterados.",
+    "preview": "ativa",
+    "process_tree": [
+      "nexa-ai-player.exe",
+      "msedgewebview2.exe",
+      "python.exe",
+      "conhost.exe"
+    ],
+    "window": "janela de teste própria"
+  },
+  "scenarios": [
+    {
+      "description": "Nexa aberto, sem captura e sem overlay",
+      "duration_seconds": 300,
+      "metrics": {
+        "cpu_avg_pct": 0.18,
+        "process_count": 33,
+        "processes": [
+          {
+            "ram_mb": 6.63,
+            "pid": 3252,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 5.63,
+            "pid": 7944,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 5.9,
+            "pid": 7960,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 1.28,
+            "pid": 14788,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 3.09,
+            "pid": 15600,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 18.34,
+            "pid": 4232,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 64.6,
+            "pid": 6092,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 5.52,
+            "pid": 9820,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 46,
+            "pid": 9980,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 11.83,
+            "pid": 10408,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 48.68,
+            "pid": 10732,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 10.43,
+            "pid": 12428,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 29.39,
+            "pid": 12608,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 2.18,
+            "pid": 13200,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 14.25,
+            "pid": 13576,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 8.02,
+            "pid": 15564,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 3.02,
+            "pid": 15588,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 3.7,
+            "pid": 15796,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 2.99,
+            "pid": 15804,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 0.54,
+            "pid": 15872,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 0.55,
+            "pid": 16032,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 1.36,
+            "pid": 16096,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 84.97,
+            "pid": 17328,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 35.21,
+            "pid": 18560,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 4.23,
+            "pid": 19636,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 48.32,
+            "pid": 19652,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 4.12,
+            "pid": 19916,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 9.83,
+            "pid": 19920,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 21.87,
+            "pid": 19944,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 81,
+            "pid": 21820,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 11.83,
+            "pid": 21880,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 108.21,
+            "pid": 22464,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 31.01,
+            "pid": 22136,
+            "name": "nexa-ai-player",
+            "cpu_pct": 0.05
+          },
+          {
+            "ram_mb": 3.97,
+            "pid": 4416,
+            "name": "python",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 35.49,
+            "pid": 20564,
+            "name": "python",
+            "cpu_pct": 0.1
+          }
+        ],
+        "ram_avg_mb": 750.24,
+        "webview2_process_count": 25
+      },
+      "stage": "1_open_no_capture_no_overlay"
+    },
+    {
+      "description": "Captura Low sem overlay",
+      "duration_seconds": 300,
+      "metrics": {
+        "capture_fps": null,
+        "cpu_avg_pct": 0.41,
+        "latency_ms": null,
+        "preview_fps": null,
+        "process_count": 33,
+        "processes": [
+          {
+            "ram_mb": 6.99,
+            "pid": 3252,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.48,
+            "pid": 7944,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.61,
+            "pid": 7960,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 2.19,
+            "pid": 14788,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 3.86,
+            "pid": 15600,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 20.97,
+            "pid": 4232,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 61.86,
+            "pid": 6092,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 9.34,
+            "pid": 9820,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 14.96,
+            "pid": 10408,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 64.05,
+            "pid": 10732,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 18.46,
+            "pid": 12428,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 32.88,
+            "pid": 12608,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.21,
+            "pid": 13200,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 17.36,
+            "pid": 13576,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 54.08,
+            "pid": 15564,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 7.22,
+            "pid": 15588,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 12.92,
+            "pid": 15796,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 26.27,
+            "pid": 15804,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 9.86,
+            "pid": 15872,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 16.54,
+            "pid": 16032,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 77.88,
+            "pid": 16096,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 39.54,
+            "pid": 18560,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 8.47,
+            "pid": 19636,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 49.93,
+            "pid": 19652,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 8,
+            "pid": 19916,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 13.8,
+            "pid": 19920,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 27.91,
+            "pid": 19944,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 112.57,
+            "pid": 21820,
+            "name": "msedgewebview2",
+            "cpu_pct": 0.24
+          },
+          {
+            "ram_mb": 14.56,
+            "pid": 21880,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 115.41,
+            "pid": 22464,
+            "name": "msedgewebview2",
+            "cpu_pct": 0.19
+          },
+          {
+            "ram_mb": 56.77,
+            "pid": 22136,
+            "name": "nexa-ai-player",
+            "cpu_pct": 0.24
+          },
+          {
+            "ram_mb": 3.83,
+            "pid": 4416,
+            "name": "python",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 35.05,
+            "pid": 20564,
+            "name": "python",
+            "cpu_pct": 0.05
+          }
+        ],
+        "processing_fps": null,
+        "ram_avg_mb": 919.57,
+        "webview2_process_count": 25
+      },
+      "stage": "2_capturing_low_no_overlay"
+    },
+    {
+      "description": "Captura Low com overlay",
+      "duration_seconds": 600,
+      "metrics": {
+        "capture_fps": null,
+        "cpu_avg_pct": 0.28,
+        "latency_ms": null,
+        "overlay_effective_hz": 2.0,
+        "preview_fps": null,
+        "process_count": 27,
+        "processes": [
+          {
+            "ram_mb": 6.91,
+            "pid": 3252,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.46,
+            "pid": 7944,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.6,
+            "pid": 7960,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 2.16,
+            "pid": 14788,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 3.83,
+            "pid": 15600,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 21.14,
+            "pid": 4232,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 68.26,
+            "pid": 6092,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 82.05,
+            "pid": 8848,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 9.31,
+            "pid": 9820,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 14.97,
+            "pid": 10408,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 92.29,
+            "pid": 10732,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 19.14,
+            "pid": 12428,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 35.55,
+            "pid": 12608,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.31,
+            "pid": 13200,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 17.52,
+            "pid": 13576,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 39.44,
+            "pid": 18560,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 8.52,
+            "pid": 19636,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 57.85,
+            "pid": 19652,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 7.97,
+            "pid": 19916,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 13.48,
+            "pid": 19920,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 29.72,
+            "pid": 19944,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 113.5,
+            "pid": 21820,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 14.54,
+            "pid": 21880,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 117.5,
+            "pid": 22464,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 57,
+            "pid": 22136,
+            "name": "nexa-ai-player",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 3.81,
+            "pid": 4416,
+            "name": "python",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 34.78,
+            "pid": 20564,
+            "name": "python",
+            "cpu_pct": 0.1
+          }
+        ],
+        "processing_fps": null,
+        "ram_avg_mb": 899.3,
+        "webview2_process_count": 19
+      },
+      "stage": "3_capturing_low_with_overlay"
+    },
+    {
+      "description": "Captura Balanced sem overlay",
+      "duration_seconds": 300,
+      "metrics": {
+        "capture_fps": null,
+        "cpu_avg_pct": 0.38,
+        "latency_ms": null,
+        "preview_fps": null,
+        "process_count": 26,
+        "processes": [
+          {
+            "ram_mb": 6.91,
+            "pid": 3252,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.46,
+            "pid": 7944,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.6,
+            "pid": 7960,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 2.16,
+            "pid": 14788,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 3.83,
+            "pid": 15600,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 21.45,
+            "pid": 4232,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 58.42,
+            "pid": 6092,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 9.31,
+            "pid": 9820,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 15,
+            "pid": 10408,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 60.92,
+            "pid": 10732,
+            "name": "msedgewebview2",
+            "cpu_pct": 0.05
+          },
+          {
+            "ram_mb": 18.22,
+            "pid": 12428,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 36.65,
+            "pid": 12608,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.21,
+            "pid": 13200,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 17.44,
+            "pid": 13576,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 39.54,
+            "pid": 18560,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 8.4,
+            "pid": 19636,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 56.8,
+            "pid": 19652,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 8.21,
+            "pid": 19916,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 13.4,
+            "pid": 19920,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 28.35,
+            "pid": 19944,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 112.1,
+            "pid": 21820,
+            "name": "msedgewebview2",
+            "cpu_pct": 0.15
+          },
+          {
+            "ram_mb": 14.54,
+            "pid": 21880,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 117.43,
+            "pid": 22464,
+            "name": "msedgewebview2",
+            "cpu_pct": 0.1
+          },
+          {
+            "ram_mb": 47.73,
+            "pid": 22136,
+            "name": "nexa-ai-player",
+            "cpu_pct": 0.05
+          },
+          {
+            "ram_mb": 3.81,
+            "pid": 4416,
+            "name": "python",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 34.77,
+            "pid": 20564,
+            "name": "python",
+            "cpu_pct": 0.1
+          }
+        ],
+        "processing_fps": null,
+        "ram_avg_mb": 801.52,
+        "webview2_process_count": 18
+      },
+      "stage": "4_capturing_balanced_no_overlay"
+    },
+    {
+      "description": "Captura Balanced com overlay",
+      "duration_seconds": 600,
+      "metrics": {
+        "capture_fps": null,
+        "cpu_avg_pct": 0.28,
+        "latency_ms": null,
+        "overlay_effective_hz": 2.0,
+        "preview_fps": null,
+        "process_count": 27,
+        "processes": [
+          {
+            "ram_mb": 6.91,
+            "pid": 3252,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.46,
+            "pid": 7944,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.6,
+            "pid": 7960,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 2.16,
+            "pid": 14788,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 3.83,
+            "pid": 15600,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 22.05,
+            "pid": 4232,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 59.46,
+            "pid": 6092,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 82.89,
+            "pid": 9024,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 9.33,
+            "pid": 9820,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 15.7,
+            "pid": 10408,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 76.1,
+            "pid": 10732,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 18.89,
+            "pid": 12428,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 34.69,
+            "pid": 12608,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.21,
+            "pid": 13200,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 17.45,
+            "pid": 13576,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 38.81,
+            "pid": 18560,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 8.38,
+            "pid": 19636,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 54.45,
+            "pid": 19652,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 8.18,
+            "pid": 19916,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 13.89,
+            "pid": 19920,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 28.97,
+            "pid": 19944,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 113.72,
+            "pid": 21820,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 14.54,
+            "pid": 21880,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 119.4,
+            "pid": 22464,
+            "name": "msedgewebview2",
+            "cpu_pct": 0.05
+          },
+          {
+            "ram_mb": 48.05,
+            "pid": 22136,
+            "name": "nexa-ai-player",
+            "cpu_pct": 0.15
+          },
+          {
+            "ram_mb": 3.81,
+            "pid": 4416,
+            "name": "python",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 34.73,
+            "pid": 20564,
+            "name": "python",
+            "cpu_pct": 0.05
+          }
+        ],
+        "processing_fps": null,
+        "ram_avg_mb": 890.03,
+        "webview2_process_count": 19
+      },
+      "stage": "5_capturing_balanced_with_overlay"
+    },
+    {
+      "description": "Overlay oculto",
+      "duration_seconds": 300,
+      "metrics": {
+        "capture_fps": null,
+        "cpu_avg_pct": 0.17,
+        "overlay_effective_hz": 1.0,
+        "process_count": 27,
+        "processes": [
+          {
+            "ram_mb": 6.91,
+            "pid": 3252,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.46,
+            "pid": 7944,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.6,
+            "pid": 7960,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 2.16,
+            "pid": 14788,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 3.83,
+            "pid": 15600,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 21.46,
+            "pid": 4232,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 69.03,
+            "pid": 6092,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 62.45,
+            "pid": 9024,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 9.95,
+            "pid": 9820,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 15.11,
+            "pid": 10408,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 54.34,
+            "pid": 10732,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 18.73,
+            "pid": 12428,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 37.7,
+            "pid": 12608,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.21,
+            "pid": 13200,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 18.86,
+            "pid": 13576,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 38.71,
+            "pid": 18560,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 8.47,
+            "pid": 19636,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 56.92,
+            "pid": 19652,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 8.48,
+            "pid": 19916,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 14.05,
+            "pid": 19920,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 28.8,
+            "pid": 19944,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 95.26,
+            "pid": 21820,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 14.55,
+            "pid": 21880,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 117.19,
+            "pid": 22464,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 47.93,
+            "pid": 22136,
+            "name": "nexa-ai-player",
+            "cpu_pct": 0.1
+          },
+          {
+            "ram_mb": 3.81,
+            "pid": 4416,
+            "name": "python",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 34.73,
+            "pid": 20564,
+            "name": "python",
+            "cpu_pct": 0.1
+          }
+        ],
+        "processing_fps": null,
+        "ram_avg_mb": 862.91,
+        "webview2_process_count": 19
+      },
+      "stage": "6_overlay_hidden"
+    },
+    {
+      "description": "Estabilidade contínua",
+      "duration_seconds": 1800,
+      "metrics": {
+        "abandoned_sessions": 0,
+        "capture_fps": null,
+        "cpu_avg_pct": 0.29,
+        "latency_ms": null,
+        "overlay_effective_hz": 2.0,
+        "preview_fps": null,
+        "process_count": 34,
+        "processes": [
+          {
+            "ram_mb": 6.91,
+            "pid": 3252,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.46,
+            "pid": 7944,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.6,
+            "pid": 7960,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 2.16,
+            "pid": 14788,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 3.83,
+            "pid": 15600,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 21.66,
+            "pid": 4232,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 67.86,
+            "pid": 6092,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 14.91,
+            "pid": 7224,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 26.81,
+            "pid": 8880,
+            "name": "msedgewebview2",
+            "cpu_pct": 0.05
+          },
+          {
+            "ram_mb": 85.7,
+            "pid": 9024,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 9.4,
+            "pid": 9820,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 14.97,
+            "pid": 10408,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 86.09,
+            "pid": 10732,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 38.77,
+            "pid": 11604,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 19.55,
+            "pid": 12428,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 36.17,
+            "pid": 12608,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 13.13,
+            "pid": 12852,
+            "name": "msedgewebview2",
+            "cpu_pct": 0.05
+          },
+          {
+            "ram_mb": 6.29,
+            "pid": 13200,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 17.76,
+            "pid": 13576,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 39.62,
+            "pid": 18560,
+            "name": "msedgewebview2",
+            "cpu_pct": 0.05
+          },
+          {
+            "ram_mb": 8.51,
+            "pid": 19636,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 58.23,
+            "pid": 19652,
+            "name": "msedgewebview2",
+            "cpu_pct": 0.05
+          },
+          {
+            "ram_mb": 9.07,
+            "pid": 19916,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 14.12,
+            "pid": 19920,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 29.42,
+            "pid": 19944,
+            "name": "msedgewebview2",
+            "cpu_pct": 0.05
+          },
+          {
+            "ram_mb": 5.36,
+            "pid": 21052,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 1.58,
+            "pid": 21756,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 115.55,
+            "pid": 21820,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 14.64,
+            "pid": 21880,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 71.94,
+            "pid": 22464,
+            "name": "msedgewebview2",
+            "cpu_pct": 0.05
+          },
+          {
+            "ram_mb": 4.92,
+            "pid": 22500,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 57.43,
+            "pid": 22136,
+            "name": "nexa-ai-player",
+            "cpu_pct": 0.15
+          },
+          {
+            "ram_mb": 3.81,
+            "pid": 4416,
+            "name": "python",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 34.78,
+            "pid": 20564,
+            "name": "python",
+            "cpu_pct": 0.15
+          }
+        ],
+        "processing_fps": null,
+        "ram_avg_mb": 1092.41,
+        "webview2_process_count": 26
+      },
+      "stage": "7_stability_continuous"
+    },
+    {
+      "description": "Após encerramento",
+      "duration_seconds": 300,
+      "metrics": {
+        "cpu_avg_pct": 0.2,
+        "process_count": 33,
+        "processes": [
+          {
+            "ram_mb": 6.91,
+            "pid": 3252,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.46,
+            "pid": 7944,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.6,
+            "pid": 7960,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 2.16,
+            "pid": 14788,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 3.83,
+            "pid": 15600,
+            "name": "conhost",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 21.78,
+            "pid": 4232,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 59.53,
+            "pid": 6092,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 15,
+            "pid": 7224,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 47.07,
+            "pid": 8880,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 9.4,
+            "pid": 9820,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 15.09,
+            "pid": 10408,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 62.18,
+            "pid": 10732,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 52.86,
+            "pid": 11604,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 18.27,
+            "pid": 12428,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 35.52,
+            "pid": 12608,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 20.23,
+            "pid": 12852,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 6.39,
+            "pid": 13200,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 17.61,
+            "pid": 13576,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 38.55,
+            "pid": 18560,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 8.53,
+            "pid": 19636,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 55.3,
+            "pid": 19652,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 8.55,
+            "pid": 19916,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 13.4,
+            "pid": 19920,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 28.84,
+            "pid": 19944,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 4.16,
+            "pid": 21052,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 1.1,
+            "pid": 21756,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 114.47,
+            "pid": 21820,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 14.62,
+            "pid": 21880,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 88.48,
+            "pid": 22464,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 7.05,
+            "pid": 22500,
+            "name": "msedgewebview2",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 41.47,
+            "pid": 22136,
+            "name": "nexa-ai-player",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 3.81,
+            "pid": 4416,
+            "name": "python",
+            "cpu_pct": 0
+          },
+          {
+            "ram_mb": 34.7,
+            "pid": 20564,
+            "name": "python",
+            "cpu_pct": 0.05
+          }
+        ],
+        "ram_avg_mb": 917.0,
+        "webview2_process_count": 25
+      },
+      "stage": "8_after_stop"
+    }
+  ],
+  "status": "completed",
+  "targets": {
+    "abandoned_sessions_max": 0,
+    "additional_python_backends": 0,
+    "additional_websockets": 0,
+    "capture_fps_regression_pct_max": 5,
+    "cpu_additional_pp_max_low": 1,
+    "geometry_response_ms_max": 100,
+    "overlay_startup_ms_max": 1500,
+    "overlay_update_hz_default": 2,
+    "ram_additional_mb_desired_max": 60,
+    "ram_additional_mb_reference_max": 100,
+    "revocation_hide_latency": "immediate, measure latency",
+    "simultaneous_floating_windows_max": 1,
+    "stability_minutes": 30
+  },
+  "version": "0.9.1",
+  "window_cycles": {
+    "cycles_executed": 12,
+    "cycles_planned": 10,
+    "description": "Pelo menos 10 ciclos de criação e destruição da janela flutuante.",
+    "results": []
+  },
+  "installer_artifact": {
+    "filename": "Nexa AI Player_0.9.1_x64-setup.exe",
+    "size_bytes": 4108313,
+    "size_mib": 3.92
+  }
+}

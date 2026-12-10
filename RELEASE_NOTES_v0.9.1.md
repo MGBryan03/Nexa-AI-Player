@@ -107,3 +107,18 @@ Ver `docs/relatorio-fase-09.md` (seções 10, 14 e 21) e `docs/benchmark-fase-09
 ## Fase 09.1.1 — correção do travamento do teste de encerramento
 
 No Windows, o `cargo test overlay` (107 testes) travava por mais de 60 s em `shutdown_with_blocked_thread_is_bounded`; os outros 106 passavam. Causa: o `shutdown()` usava um `lock()` bloqueante no bloqueio interno após o join — e o teste segura esse bloqueio durante a chamada, o que travava para sempre (o `Mutex` não é reentrante). Correção em `src-tauri/src/overlay/overlay_manager.rs`: aquisição do bloqueio com prazo de 500 ms (`StopFailed` + nova tentativa, sem travar) e o `tick()` re-verifica `stopping` logo após adquirir o bloqueio, saindo prontamente no encerramento. Detalhes em `docs/relatorio-fase-09.md`, seção 21.17. **Pendente o re-teste no Windows do Miguel** (Rust não executa nesta VM): esperado ~5–6 s para a suíte `overlay`.
+
+---
+
+## Validação no Windows (10/12/2026)
+
+- **Rust (cargo test):** 404 passaram, 0 falharam, 1 ignorado (107/107 no módulo overlay); cargo check --locked aprovado.
+- **Frontend (itest + ite build):** 368 passaram, 0 falharam; build concluído sem erros.
+- **Python (pytest):** 87 passaram, 0 falharam.
+- **Ajustes de homologação desktop:** process_start_time em overlayContracts.ts alinhado ao FILETIME de 64 bits do Windows (z.number().nonnegative().optional()) e stopOverlay() em useOverlayStore.ts preservando vailable/capabilities ao encerrar a sessão.
+- **Pendente:** geração do instalador Release (Nexa AI Player_0.9.1_x64-setup.exe), cálculo do SHA-256 e benchmark cronometrado da §21.
+
+### Homologa??o F?sica (Release 0.9.1)
+
+- **75 minutos executados** (incluindo 30 minutos de estabilidade cont?nua) + **12 ciclos** de cria??o e destrui??o da janela flutuante com **0 sess?es abandonadas**.
+- **Impacto medido (?rvore de processos Nexa):** RAM adicional `-20.27 MB` (meta `< +60 MB`), CPU adicional `-0.13 p.p.` (meta `< +1 p.p.`), RAM ap?s ocultar `862.91 MB`, RAM ap?s encerrar `917.0 MB`.
