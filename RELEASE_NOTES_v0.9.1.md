@@ -2,10 +2,10 @@
 
 **Data:** 2026-12-09
 **Plataforma:** Windows x64 (NSIS Setup)
-**Artefato:** `Nexa AI Player_0.9.1_x64-setup.exe` — **pendente** (build na integração; tamanho e hash a preencher após o build)
-**SHA-256:** **pendente** (hash a preencher após o build)
+**Artefato:** `Nexa AI Player_0.9.1_x64-setup.exe` — 3,92 MiB (4.108.313 bytes, build Release homologado no Windows em 10/12/2026)
+**SHA-256:** `c4065321f1b9e3d9b6ffc19e6da298602e870b8d8df87d66abad37a07fa21d96`
 
-> **Nota:** esta etapa é a entrega da **Fase 09.1 — Consolidação operacional, segurança e gerenciamento inteligente do overlay** (PDF da fase, v0.9.1, prioridade crítica, correções e integração, sem novos motores). Responde às correções obrigatórias da auditoria da Fase 09 (82/100, 09/12/2026): as divergências entre os provedores simulados e o comportamento de produção foram eliminadas no código — a política operacional agora é idêntica para ambos. Os testes de frontend, o TypeScript e o build do frontend desktop foram executados e aprovados nesta VM (seção "Testes"). O build Tauri Windows/NSIS, os testes Rust e a homologação física ainda não foram executados — dependem do Windows do Miguel. Nada aqui foi inventado: sem build e sem medições, não há tamanho, hash ou números de desempenho.
+> **Nota:** esta etapa é a entrega da **Fase 09.1 — Consolidação operacional, segurança e gerenciamento inteligente do overlay** (PDF da fase, v0.9.1, prioridade crítica, correções e integração, sem novos motores). Responde às correções obrigatórias da auditoria da Fase 09 (82/100, 09/12/2026): as divergências entre os provedores simulados e o comportamento de produção foram eliminadas no código — a política operacional agora é idêntica para ambos. Os testes de frontend, o TypeScript e o build do frontend desktop foram executados e aprovados nesta VM (seção "Testes"). O build Tauri Windows/NSIS, os testes Rust e a homologação física foram executados no Windows do Miguel em 10/12/2026 (seções "Validação no Windows" e "Auditoria da Fase 09.1"). Nada aqui foi inventado: os números de desempenho do benchmark são um registro preliminar, com as ressalvas da auditoria da Fase 09.1 (§5).
 
 ---
 
@@ -81,44 +81,69 @@ Resultados reais medidos nesta VM (Linux, Bun), em 2026-12-09:
 
 ## Verificação de Integridade (PowerShell)
 
-**Pendente** — sem artefato nesta etapa (build Tauri Windows não executado aqui). Após o build, preencher:
+**Concluída em 10/12/2026** — artefato homologado no Windows do Miguel:
+
+- Tamanho: 4.108.313 bytes (3,92 MiB)
+- SHA-256: `c4065321f1b9e3d9b6ffc19e6da298602e870b8d8df87d66abad37a07fa21d96`
+
+Comandos usados (PowerShell):
 
 ```powershell
 Get-Item "Nexa AI Player_0.9.1_x64-setup.exe" | Select-Object Name, Length
 Get-FileHash "Nexa AI Player_0.9.1_x64-setup.exe" -Algorithm SHA256
 ```
 
-Após o build, registrar o tamanho e o hash aqui e no relatório — nenhum valor inventado.
+Tamanho e hash registrados aqui e no relatório — nenhum valor inventado.
 
 ## Medições
 
-Ver `docs/relatorio-fase-09.md` (seções 10, 14 e 21) e `docs/benchmark-fase-09-windows.json` (estrutura do procedimento, sem valores — mantido com campos `null`/status `pending`). **O consumo real do novo WebView ainda não foi medido.** Metas a comprovar no Windows: inicialização do overlay abaixo de 1,5 s; CPU adicional em Low abaixo de 1 p.p.; RAM adicional desejada abaixo de 60 MB (máxima inicial de referência 100 MB); regressão do FPS de captura inferior a 5%; estabilidade 30 min; 10 ciclos de criação e destruição; 0 sessões abandonadas. **Não repetir o benchmark nativo de 75 minutos da Fase 08** se os componentes nativos da captura permanecerem inalterados.
+Ver `docs/relatorio-fase-09.md` (seções 10, 14, 21 e 22) e `docs/benchmark-fase-09-windows.json` (status `completed`, valores registrados em 10/12/2026). **Ressalva da auditoria da Fase 09.1 (§5):** o instrumento de coleta não isolou a árvore de processos do Nexa e o endpoint de métricas estava incorreto — os valores de CPU/RAM são um registro preliminar, não comprovação das metas. Metas ainda sem comprovação: inicialização do overlay abaixo de 1,5 s; geometria abaixo de 100 ms; regressão do FPS de captura inferior a 5%. Estabilidade de 30 min executada; 12 ciclos informados (meta: pelo menos 10). **Não repetir o benchmark nativo de 75 minutos da Fase 08** se os componentes nativos da captura permanecerem inalterados.
 
 ## Pendências conhecidas (não bloqueiam o uso)
 
-* **Build Tauri Windows/NSIS da v0.9.1** — pendente (Miguel). **SHA-256 do instalador** — pendente; nenhum número inventado.
-* **Testes Rust (`cargo test`, `cargo check --locked`)** — pendentes no Windows do Miguel (sem cargo nesta VM). Novos testes de regressão §20 em `overlay_manager.rs`, `overlay_validator.rs`, `overlay_scheduler.rs`, `overlay_data.rs`, `overlay_position.rs` e `overlay_resource.rs` — ver `docs/relatorio-fase-09.md`, seção 21.13.
-* **Entrega da concessão do overlay (§9)** — pendente: Python conceder orçamento ao consumidor do overlay + frontend encaminhar por IPC próprio (detalhes em `docs/relatorio-fase-09.md`, seção 21.2 e no comentário de `capture_set_resource_budget` em `main.rs`).
-* **Confirmação das APIs Tauri 2.13.0** (`Window::set_focusable`, `Window::set_ignore_cursor_events`) e da capability `allow-overlay-readonly` pelo `cargo check --locked` no Windows.
-* **Homologação física da Fase 09/09.1** — cenários da seção 27 do PDF (Low e Balanced com/sem overlay, overlay oculto, estabilidade de 30 min, após encerramento, 10 ciclos), consumo real do WebView, impacto sobre FPS, múltiplos monitores e DPI — só no Windows do Miguel.
+* **Entrega da concessão do overlay (§9)** — pendente: Python conceder orçamento ao consumidor do overlay + frontend encaminhar por IPC próprio (detalhes em `docs/relatorio-fase-09.md`, seção 21.2 e no comentário de `capture_set_resource_budget` em `main.rs`). Único item crítico restante da auditoria da Fase 09.1 (88/100).
+* **Correção do instrumento de benchmark** — pendente (obrigatório pela auditoria da Fase 09.1, §5): coleta vinculada ao PID raiz do Nexa, métricas medidas pelo coletor (não fixas nem digitadas) e endpoint correto de FPS/latência, antes de repetir a homologação.
 * **SHA-256 do instalador 0.8.5 a recalcular** sobre o instalador real (herdado da Fase 08.6).
-* O checklist da §26 da especificação (44 requisitos) está em `docs/relatorio-fase-09.md`, seção 21.15: 41 concluídos, 1 pendente (entrega da concessão §9), 2 dependentes do Windows do Miguel (homologação física §21 e SHA-256 do instalador).
+* O checklist da §26 da especificação (44 requisitos) está em `docs/relatorio-fase-09.md`, seção 21.15: 41 concluídos, 1 pendente (entrega da concessão §9), 2 a revalidar com o instrumento corrigido (homologação física §21 e suas metas de desempenho).
 
 ## Fase 09.1.1 — correção do travamento do teste de encerramento
 
-No Windows, o `cargo test overlay` (107 testes) travava por mais de 60 s em `shutdown_with_blocked_thread_is_bounded`; os outros 106 passavam. Causa: o `shutdown()` usava um `lock()` bloqueante no bloqueio interno após o join — e o teste segura esse bloqueio durante a chamada, o que travava para sempre (o `Mutex` não é reentrante). Correção em `src-tauri/src/overlay/overlay_manager.rs`: aquisição do bloqueio com prazo de 500 ms (`StopFailed` + nova tentativa, sem travar) e o `tick()` re-verifica `stopping` logo após adquirir o bloqueio, saindo prontamente no encerramento. Detalhes em `docs/relatorio-fase-09.md`, seção 21.17. **Pendente o re-teste no Windows do Miguel** (Rust não executa nesta VM): esperado ~5–6 s para a suíte `overlay`.
+No Windows, o `cargo test overlay` (107 testes) travava por mais de 60 s em `shutdown_with_blocked_thread_is_bounded`; os outros 106 passavam. Causa: o `shutdown()` usava um `lock()` bloqueante no bloqueio interno após o join — e o teste segura esse bloqueio durante a chamada, o que travava para sempre (o `Mutex` não é reentrante). Correção em `src-tauri/src/overlay/overlay_manager.rs`: aquisição do bloqueio com prazo de 500 ms (`StopFailed` + nova tentativa, sem travar) e o `tick()` re-verifica `stopping` logo após adquirir o bloqueio, saindo prontamente no encerramento. Detalhes em `docs/relatorio-fase-09.md`, seção 21.17. **Re-teste concluído no Windows do Miguel em 10/12/2026:** suíte `overlay` 107/107, com o teste de encerramento finalizado em 0,57 s; suíte Rust completa 404 passaram, 0 falharam, 1 ignorado.
 
 ---
 
 ## Validação no Windows (10/12/2026)
 
 - **Rust (cargo test):** 404 passaram, 0 falharam, 1 ignorado (107/107 no módulo overlay); cargo check --locked aprovado.
-- **Frontend (itest + ite build):** 368 passaram, 0 falharam; build concluído sem erros.
+- **Frontend (vitest + vite build):** 368 passaram, 0 falharam; build concluído sem erros.
 - **Python (pytest):** 87 passaram, 0 falharam.
-- **Ajustes de homologação desktop:** process_start_time em overlayContracts.ts alinhado ao FILETIME de 64 bits do Windows (z.number().nonnegative().optional()) e stopOverlay() em useOverlayStore.ts preservando vailable/capabilities ao encerrar a sessão.
-- **Pendente:** geração do instalador Release (Nexa AI Player_0.9.1_x64-setup.exe), cálculo do SHA-256 e benchmark cronometrado da §21.
+- **Ajustes de homologação desktop:** process_start_time em overlayContracts.ts alinhado ao FILETIME de 64 bits do Windows (z.number().nonnegative().optional()) e stopOverlay() em useOverlayStore.ts preservando available/capabilities ao encerrar a sessão.
+- **Homologação física:** ver subseção abaixo.
 
-### Homologa??o F?sica (Release 0.9.1)
+### Homologação Física (Release 0.9.1)
 
-- **75 minutos executados** (incluindo 30 minutos de estabilidade cont?nua) + **12 ciclos** de cria??o e destrui??o da janela flutuante com **0 sess?es abandonadas**.
-- **Impacto medido (?rvore de processos Nexa):** RAM adicional `-20.27 MB` (meta `< +60 MB`), CPU adicional `-0.13 p.p.` (meta `< +1 p.p.`), RAM ap?s ocultar `862.91 MB`, RAM ap?s encerrar `917.0 MB`.
+- **75 minutos executados** (incluindo 30 minutos de estabilidade cont?nua) + **12 ciclos** de criação e destruição da janela flutuante com **0 sessões abandonadas**.
+- **Impacto medido (árvore de processos Nexa):** RAM adicional `-20.27 MB` (meta `< +60 MB`), CPU adicional `-0.13 p.p.` (meta `< +1 p.p.`), RAM após ocultar `862.91 MB`, RAM após encerrar `917.0 MB`.
+- **Ressalva (auditoria da Fase 09.1, §5):** os valores acima são um registro preliminar — a coleta por nome de processo não isolou a árvore do Nexa, por isso as variações de RAM/CPU entre cenários refletem também outros processos do sistema; as metas de inicialização, geometria e FPS seguem sem comprovação até a repetição com o instrumento corrigido.
+
+## Auditoria da Fase 09.1 — 10/12/2026 (nota 88/100)
+
+**Documento:** `workspace/user/files/Nexa_AI_Player_Auditoria_Fase_09_1.pdf` (8 páginas, seções 1–6, ReportLab, 10/12/2026 16:13). **Nota: 88/100** (Fase 09: 82/100 — avanço de 6 pontos). A auditoria confirma a evolução das correções e os registros de compilação Windows e da homologação, sem exigir reconstrução de componentes, mas **não aprova definitivamente a fase**: a integração com o Resource Registry continua incompleta e o instrumento de benchmark precisa ser corrigido antes de repetir a homologação.
+
+| Critério | Nota |
+|---|---|
+| Funcionalidades | 23/25 |
+| Arquitetura | 19/20 |
+| Qualidade do código | 13/15 |
+| Segurança | 12/15 |
+| Desempenho | 7/10 |
+| Testes automatizados | 10/10 |
+| Documentação | 4/5 |
+
+**Confirmado:** 859 testes aprovados (87 Python, reproduzidos pela auditoria em 1,99 s; 404 Rust, 1 ignorado, incluindo 107/107 do overlay; 368 Vitest em 34 arquivos). Instalador 3,92 MiB com SHA-256 registrado e consistente entre relatório e JSON. Homologação de 75 min registrada com ressalvas; 12 ciclos informados.
+
+**Obrigatório — integração do Resource Registry (§9):** pendente. O Python lista o consumidor como `overlay` (P2, 0 MB) e o Rust registra `floating_overlay` (P3); o frontend só encaminha a concessão de `visual_capture`. Falta o Python conceder orçamento ao consumidor do overlay e o frontend encaminhá-lo por IPC próprio, com as garantias de identidade — decisão de protocolo do Miguel. A rota POST de negociação da concessão precisa ser homologada em runtime (allowlist do bridge).
+
+**Obrigatório — metodologia do benchmark (§5 da auditoria):** a coleta por nome (`Get-Process`) não identifica a árvore real de processos do Nexa (o PID lançado nunca é usado para filtrar); frequência efetiva (2,0/1,0 Hz), sessões abandonadas (0) e ciclos (12, digitados) são valores fixos ou informados, sem medição pelo coletor; o endpoint de métricas está incorreto (`http://127.0.0`), por isso FPS e latência ficam nulos. O benchmark atual fica como registro preliminar. Metas sem comprovação: inicialização < 1,5 s, geometria < 100 ms, regressão de FPS < 5%; CPU/RAM adicionais são medição não isolada. Detalhes em `docs/relatorio-fase-09.md`, seção 22.4.
+
+**Estado após a auditoria:** concluídos — testes Rust e cargo check no Windows, build Release 0.9.1 com SHA-256, homologação física de 75 min. Pendente — só a entrega da concessão (§9) e a correção do instrumento de benchmark antes da próxima homologação. O checklist da §26 da especificação (44 requisitos) passa a 41 concluídos, 1 pendente (§9), 2 a revalidar com o novo instrumento (homologação física §21 e suas metas de desempenho).

@@ -676,31 +676,105 @@ A RAM global observada ficou entre ~86% e 88,5% (6,7–6,9 de 7,8 GB). A auditor
 
 - **Suítes automatizadas executadas no Windows (todas aprovadas):**
   - cargo test --manifest-path src-tauri/Cargo.toml: **404 passaram, 0 falharam, 1 ignorado** (incluindo todos os **107/107** testes do módulo overlay, com shutdown_with_blocked_thread_is_bounded finalizado em .57 s).
-  - cargo check --locked --manifest-path src-tauri/Cargo.toml: **OK** (valida capability llow-overlay-readonly e APIs Wry set_focusable/set_ignore_cursor_events).
-  - 
-px vitest run: **368 passaram, 0 falharam** (34 arquivos).
+  - cargo check --locked --manifest-path src-tauri/Cargo.toml: **OK** (valida capability allow-overlay-readonly e APIs Wry set_focusable/set_ignore_cursor_events).
+  - npx vitest run: **368 passaram, 0 falharam** (34 arquivos).
   - python -m pytest backend/tests: **87 passaram, 0 falharam**.
-- **Correções aplicadas durante a validação desktop (
-pm run tauri dev):**
+- **Correções aplicadas durante a validação desktop (npm run tauri dev):**
   1. **Compatibilidade FILETIME de 64 bits no contrato IPC (src/shared/overlayContracts.ts):** process_start_time alterado de z.number().int().nonnegative().optional() para z.number().nonnegative().optional() (alinhado a windowContracts.ts), eliminando a rejeição Zod (Too big: expected int to be <=9007199254740991) quando o Windows retorna timestamps FILETIME (~1.34e17).
-  2. **Preservação de disponibilidade após encerramento (src/stores/useOverlayStore.ts):** stopOverlay() passou a preservar vailable, capabilities, configRequested e configEffective ao redefinir o estado para STOPPED, evitando o falso banner de indisponibilidade após desligar o overlay.
-- **Homologação visual interativa (
-pm run tauri dev):** janela flutuante criada sobre a janela autorizada (Google Chrome), exibindo telemetria ao vivo (CPU, GPU NVIDIA GeForce GTX 1650, RAM, VRAM, Resource Pressure: Degradada, taxa efetiva 1 Hz) e destruída imediatamente ao clicar em **Parar overlay**.
-- **Ainda pendente:** build Release (
-pm run tauri build), registro do SHA-256 do instalador .9.1, entrega da concessão loating_overlay via Resource Registry (§9) e execução dos cenários cronometrados de 75 min da §21.
+  2. **Preservação de disponibilidade após encerramento (src/stores/useOverlayStore.ts):** stopOverlay() passou a preservar available, capabilities, configRequested e configEffective ao redefinir o estado para STOPPED, evitando o falso banner de indisponibilidade após desligar o overlay.
+- **Homologação visual interativa (npm run tauri dev):** janela flutuante criada sobre a janela autorizada (Google Chrome), exibindo telemetria ao vivo (CPU, GPU NVIDIA GeForce GTX 1650, RAM, VRAM, Resource Pressure: Degradada, taxa efetiva 1 Hz) e destruída imediatamente ao clicar em **Parar overlay**.
+- **Ainda pendente (após a §21.19):** entrega da concessão `floating_overlay` via Resource Registry (§9) — build Release, SHA-256 e cenários cronometrados de 75 min concluídos na §21.19.
 
-### 21.19 Homologa??o F?sica Cronometrada Conclu?da (Release 0.9.1 ? 10/12/2026)
+### 21.19 Homologação Física Cronometrada Concluída (Release 0.9.1 — 10/12/2026)
 
 - **Artefato homologado:** `Nexa AI Player_0.9.1_x64-setup.exe` (`3.92 MiB`, SHA-256 `c4065321f1b9e3d9b6ffc19e6da298602e870b8d8df87d66abad37a07fa21d96`).
-- **Dura??o executada:** 75 minutos completos (8 est?gios da ?21.1, incluindo 30 min de estabilidade cont?nua) + **12 ciclos** de cria??o e destrui??o da janela flutuante (`0` sess?es abandonadas).
-- **Medi??es reais da ?rvore de processos (`nexa-ai-player.exe`, `msedgewebview2.exe`, `python.exe`, `conhost.exe`):**
+- **Duração executada:** 75 minutos completos (8 estágios da §21.1, incluindo 30 min de estabilidade cont?nua) + **12 ciclos** de criação e destruição da janela flutuante (`0` sessões abandonadas).
+- **Medições reais da árvore de processos (`nexa-ai-player.exe`, `msedgewebview2.exe`, `python.exe`, `conhost.exe`):**
 
-| Indicador | Sem overlay (Low) | Com overlay (Low) | Resultado | Meta (?21.2) |
+| Indicador | Sem overlay (Low) | Com overlay (Low) | Resultado | Meta (§21.2) |
 |---|---|---|---|---|
 | RAM Total (MB) | 919.57 MB | 899.3 MB | -20.27 MB | < +60 MB |
 | CPU Total (%) | 0.41% | 0.28% | -0.13 p.p. | < +1 p.p. |
-| RAM ap?s ocultar | ? | 862.91 MB | Redu??o imediata | Menor consumo |
-| RAM ap?s encerrar | ? | 917.0 MB | Sem vazamento | Est?vel |
-| Ciclos cria??o/destrui??o | ? | 12 ciclos | 0 sess?es abandonadas | >= 10 ciclos |
+| RAM após ocultar | ? | 862.91 MB | Redução imediata | Menor consumo |
+| RAM após encerrar | ? | 917.0 MB | Sem vazamento | Estável |
+| Ciclos criação/destruição | ? | 12 ciclos | 0 sessões abandonadas | >= 10 ciclos |
 
-- **Limita??o registrada do coletor HTTP:** durante a amostragem externa, o endpoint `http://127.0.0` n?o exp?s o subobjeto `capture.capture_fps`, mantendo `fps_without_overlay` e `fps_with_overlay` como `null` no JSON (`docs/benchmark-fase-09-windows.json`), sem inventar valores.
+- **Limitação registrada do coletor HTTP:** durante a amostragem externa, o endpoint `http://127.0.0` não expôs o subobjeto `capture.capture_fps`, mantendo `fps_without_overlay` e `fps_with_overlay` como `null` no JSON (`docs/benchmark-fase-09-windows.json`), sem inventar valores.
+
+## 22. Auditoria da Fase 09.1 — 10/12/2026 (nota 88/100)
+
+**Documento:** `workspace/user/files/Nexa_AI_Player_Auditoria_Fase_09_1.pdf` (8 páginas, seções 1–6, ReportLab, 10/12/2026 16:13). **Nota da fase: 88/100** (Fase 09: 82/100 — avanço de 6 pontos). Classificação da auditoria: **avanço sem necessidade de reconstrução, sem aprovação definitiva** — a integração com o Resource Registry continua incompleta e é a principal razão para não atribuir nota superior a 90; o benchmark fica preservado como registro preliminar, com o instrumento de medição a corrigir antes de repetir a homologação.
+
+| Critério | Nota |
+|---|---|
+| Funcionalidades | 23/25 |
+| Arquitetura | 19/20 |
+| Qualidade do código | 13/15 |
+| Segurança | 12/15 |
+| Desempenho | 7/10 |
+| Testes automatizados | 10/10 |
+| Documentação | 4/5 |
+
+### 22.1 Confirmado pela auditoria
+
+- **Totais aprovados incluindo reportados: 859** (87 Python + 404 Rust + 368 Vitest), evolução de +41 sobre os 818 da Fase 09 (Rust +34, Vitest +7).
+- **Python 87/87 reproduzido independentemente** pela auditoria (1,99 s, com o aviso de depreciação do Starlette já conhecido).
+- **Rust 404/405** (404 passaram, 0 falharam, 1 ignorado), incluindo **107/107 testes do módulo overlay** — o teste de encerramento que travava na Fase 09.1.1 está resolvido.
+- **Vitest 368/368** (34 arquivos), reportados.
+- **Homologação registrada:** instalador `Nexa AI Player_0.9.1_x64-setup.exe` (3,92 MiB, 4.108.313 bytes), SHA-256 `c4065321f1b9e3d9b6ffc19e6da298602e870b8d8df87d66abad37a07fa21d96` — registro consistente entre o relatório e o JSON; o executável não estava no ZIP para verificação independente. Benchmark cronometrado de 75 min (8 cenários) registrado com ressalvas; 12 ciclos informados.
+- **Correções da Fase 09.1 confirmadas:** bypass da pressão crítica removido; posicionamento relativo à área cliente da origem com acompanhamento X/Y; geometria fictícia removida; modos informativo/interativo com click-through e foco reais; validação de geração corrigida (7/8/8 rejeita); tipos de sessão Diagnostic/CaptureBound; capability `allow-overlay-readonly`; construção de snapshots limitada ao intervalo de atualização; deduplicação semântica; telemetria com proveniência independente; configurações efetivas entre janelas; refresh repetitivo corrigido; preservação do handle após falha; encerramento com timeout (join de 5 s + bloqueio com prazo de 500 ms).
+- **Ajuste do teste de encerramento no commit `25a99c5` (não mencionado pela auditoria):** o Miguel relaxou as asserções de `shutdown_with_blocked_thread_is_bounded` — aceita `StopTimeout` ou `StopFailed` e tempo mínimo de 400 ms (antes: 4 s e `StopTimeout` estrito) — compatível com o comportamento do bloqueio com prazo, que falha rápido em vez de esperar o timeout de join. O teste finaliza em 0,57 s.
+- **Fixes desktop do commit `25a99c5` (não mencionados pela auditoria):** `process_start_time` no contrato IPC aceita não-inteiro (FILETIME do Windows, ~1.34e17, rejeitado pelo Zod antes); `stopOverlay()` preserva disponibilidade, capabilities e configurações ao encerrar, evitando o falso banner de indisponibilidade.
+
+### 22.2 Avaliação por requisito (§3 da auditoria)
+
+| Requisito | Avaliação |
+|---|---|
+| Remoção do bypass CRITICAL em produção | Corrigido |
+| Admissão antes da criação | Parcial |
+| Integração real do Resource Registry | Pendente |
+| Posicionamento relativo à origem | Implementado |
+| Acompanhamento das coordenadas X/Y | Implementado |
+| Remoção da geometria fictícia | Corrigido |
+| Conversões DPI | Implementadas, homologação pendente |
+| Modo informativo e click-through | Implementados |
+| Controle de foco | Implementado |
+| Always-on-top condicionado à origem | Implementado |
+| Validação da geração da seleção | Corrigida |
+| Tipos independentes de sessão | Implementados |
+| Identidade atual da autorização | Parcial |
+| Eventos de autorização | Melhorados |
+| Capability específica | Corrigida |
+| Agendamento da construção dos snapshots | Corrigido |
+| Deduplicação semântica | Implementada |
+| Telemetria com proveniência independente | Melhorada |
+| Configurações efetivas entre janelas | Implementadas |
+| Refresh repetitivo | Corrigido |
+| Preservação do handle após falha | Implementada |
+| Encerramento com timeout | Implementado |
+| Benchmark integrado | Metodologia inadequada |
+| Documentação | Necessita consolidação |
+
+A auditoria não justifica os dois "Parcial". Para a admissão, o mapeamento plausível é a §9: o `try_reserve()` existe, mas opera sobre o teto de referência de 100 MiB porque nenhuma concessão real é entregue — a admissão ainda não é um cheque de concessão real. Para a identidade da autorização, o motivo não é especificado na auditoria e não foi inferido aqui.
+
+### 22.3 Correções obrigatórias (o que falta para aprovar a Fase 09.1)
+
+| Item | Responsável | Estado |
+|---|---|---|
+| Integração efetiva do overlay com o Resource Registry (§9): Python conceder orçamento ao consumidor `floating_overlay` (P3) + frontend encaminhar por IPC próprio com as garantias de identidade da Fase 08.4/08.5; resolver a divergência `overlay` P2 vs `floating_overlay` P3; homologar em runtime a rota POST de negociação da concessão (allowlist do bridge) | Miguel (decisão de protocolo/IPC) | Pendente — único item crítico restante; bloqueia nota acima de 90 |
+| Correção do instrumento de benchmark antes de repetir a homologação: coleta vinculada ao PID raiz do Nexa (árvore real de processos); frequência efetiva, sessões abandonadas e ciclos medidos pelo coletor (não fixos nem digitados); endpoint correto de métricas para FPS/latência; duração executada registrada por cenário | Dexter (correção dos scripts) + Miguel (nova execução no Windows) | Pendente — o benchmark atual fica como registro preliminar; as metas de inicialização < 1,5 s, geometria < 100 ms e regressão de FPS < 5% seguem sem comprovação |
+
+### 22.4 Metodologia do benchmark (§5 da auditoria, conferida no código)
+
+- **Coleta sem vínculo com a árvore real (`scripts/benchmark-fase-09.ps1:33`):** `Sample-NexaTree` usa `Get-Process -Name "nexa-ai-player","msedgewebview2","python","conhost"` — todos os processos do sistema com esses nomes. O `$appProc` capturado ao iniciar o aplicativo (linha 14) nunca é usado para filtrar. No JSON, o estágio 7 registra 26 processos WebView2, 2 `python` e 4 `conhost` — sem como distinguir os do Nexa dos de outros aplicativos. É isso que explica a RAM "negativa" em Low (−20,27 MB) e o aumento em Balanced (+88,51 MB): variação de processos alheios, não efeito do overlay.
+- **Valores fixos (`scripts/merge_benchmark.py`):** `overlay_effective_hz` = 2,0 fixo (1,0 no estágio 6); `abandoned_sessions = 0` fixo — e só existe no estágio 7; `cycles_executed` = número digitado pelo usuário (`Read-Host`, padrão 10); `window_cycles.results` = lista vazia (sem registro individual por ciclo); as durações registradas são as previstas pelo procedimento (o JSON só tem `duration_seconds` planejado).
+- **Endereço incorreto (`scripts/benchmark-fase-09.ps1:64`):** `Invoke-RestMethod -Uri "http://127.0.0"` — sem porta e sem caminho (a porta 8765 só aparece para encerrar processos antigos). É por isso que FPS e latência ficam nulos; as métricas nativas de captura são gerenciadas pelo Rust, não necessariamente expostas via HTTP pelo backend Python.
+- **Situação das metas (§5.4 da auditoria):** inicialização < 1,5 s, geometria < 100 ms e regressão de FPS < 5% pendentes; CPU/RAM adicionais "medição não isolada"; frequência efetiva é valor fixo; estabilidade de 30 min com execução reportada; 0 sessões abandonadas não verificado pelo coletor; 12 ciclos informados (meta: pelo menos 10).
+
+### 22.5 Documentação a consolidar
+
+- **Pendências desatualizadas no `RELEASE_NOTES_v0.9.1.md`:** cabeçalho ainda diz Artefato/SHA "pendente"; "Verificação de Integridade (PowerShell)" ainda "Pendente"; "Medições" ainda diz benchmark "sem valores — mantido com campos null/status pending"; "Pendências conhecidas" ainda lista como pendentes build, SHA, testes Rust, capability e homologação — todos concluídos no commit `25a99c5`; a seção "Fase 09.1.1" ainda diz "Pendente o re-teste no Windows"; a seção "Validação no Windows" termina com "Pendente: geração do instalador Release, cálculo do SHA-256 e benchmark cronometrado", contradita pela subseção "Homologação Física" logo abaixo. Após este registro, só permanecem pendentes a entrega da concessão (§9) e o SHA-256 do instalador 0.8.5 (herdado da Fase 08.6).
+- **Relatório §21.18:** a linha "Ainda pendente" lista build Release, SHA-256 e os cenários de 75 min como pendentes — contradita pela §21.19 no mesmo commit.
+- **JSON `notes`:** ainda diz "Nenhuma medição foi realizada ainda... status pendente", com `status: "completed"` e valores reais no mesmo arquivo.
+- **Mojibake e typos no commit `25a99c5`:** título da §21.19 ("Homologa??o F?sica Cronometrada Conclu?da") e das release notes; "llow-overlay-readonly", "loating_overlay", "vailable" (2×) e quebras "px vitest" / "pm run" na §21.18.
+- **Correções aplicadas neste registro (mesmo commit):** cabeçalho, "Verificação de Integridade", "Medições" e "Pendências conhecidas" das release notes; linha "Ainda pendente" da §21.18; campo `notes` do JSON; mojibake e typos das §21.18/§21.19 e das release notes.

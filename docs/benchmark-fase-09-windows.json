@@ -15,7 +15,7 @@
     "ram_without_overlay_mb": 919.57
   },
   "installer_sha256": "c4065321f1b9e3d9b6ffc19e6da298602e870b8d8df87d66abad37a07fa21d96",
-  "notes": "Registro estruturado das medições da seção 27 do PDF da Fase 09. Nenhuma medição foi realizada ainda: este arquivo contém apenas a estrutura do procedimento (cenários, durações, métricas a registrar, método de amostragem) e o status pendente. Nenhum valor foi inventado.",
+  "notes": "Registro das medições da seção 27 do PDF da Fase 09, executadas em 10/12/2026 no Windows (Release 0.9.1, status completed). Ressalva (auditoria da Fase 09.1, §5): a coleta por nome de processo não isolou a árvore do Nexa e o endpoint de métricas estava incorreto, por isso FPS e latência ficaram nulos e os valores de CPU/RAM são um registro preliminar, não comprovação das metas. Nenhum valor foi inventado.",
   "phase": "Fase 09 — Overlay e interface flutuante",
   "recorded_at": "2026-12-10T19:00:34.379253+00:00",
   "reference_fase_08": {
