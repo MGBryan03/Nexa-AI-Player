@@ -29,7 +29,10 @@ use super::overlay_layout::size_for_mode;
 use super::overlay_position::{
     compute_position_physical, monitor_for_id, validate_applied_position, PhysicalRect, WorkArea,
 };
-use super::overlay_resource::{policy_for_pressure, OverlayResourceController, OverlayResourcePolicy};
+use super::overlay_resource::{
+    policy_for_pressure, OverlayGrantBudget, OverlayGrantOutcome, OverlayGrantState,
+    OverlayResourceController, OverlayResourcePolicy,
+};
 use super::overlay_scheduler::OverlayScheduler;
 use super::overlay_state::can_transition;
 use super::overlay_types::{
@@ -120,6 +123,17 @@ fn now_str() -> String {
     format_rfc3339(SystemTime::now())
 }
 
+/// Identidade completa de uma concessão (Fase 09.2, §8.2 — mesmo
+/// padrão da captura, Fase 08.6, item 7): quem concedeu
+/// (`backend_session_id`) + para quem (sessão com geração, ou
+/// tentativa de admissão).
+fn has_full_grant_identity(budget: &OverlayGrantBudget) -> bool {
+    budget.identity.backend_session_id.is_some()
+        && (budget.identity.admission_id.is_some()
+            || (budget.identity.session_id.is_some()
+                && budget.identity.session_generation.is_some()))
+}
+
 /// Estado interno do manager (protegido por um único `Mutex`).
 #[derive(Debug)]
 struct OverlayInner {
@@ -167,6 +181,14 @@ struct OverlayInner {
     discarded_events: u64,
     restarts: u64,
     sessions_started: u64,
+    /// Contadores do agendador/consulta (Fase 09.2, §11): snapshots
+    /// construídos, consultas servidas pelo cache autorizado, snapshots
+    /// rejeitados (identidade/autorização inválida) e verificações de
+    /// autorização realizadas.
+    snapshots_built: u64,
+    cache_hits: u64,
+    rejected_snapshots: u64,
+    authorization_checks: u64,
 }
 
 // Alias local para não importar o enum no cabeçalho do struct duas vezes.
@@ -210,6 +232,10 @@ impl OverlayInner {
             discarded_events: 0,
             restarts: 0,
             sessions_started: 0,
+            snapshots_built: 0,
+            cache_hits: 0,
+            rejected_snapshots: 0,
+            authorization_checks: 0,
         }
     }
 }
@@ -230,6 +256,10 @@ pub struct OverlayManager {
     shutdown_state: Mutex<OverlayShutdownState>,
     /// Quantas vezes o join da thread de fundo atingiu o timeout.
     shutdown_timeouts: AtomicU64,
+    /// Exigir identidade completa nas concessões (Fase 09.2, §8.2):
+    /// ligado em produção (`main.rs`); desligado por padrão (testes
+    /// usam contratos simplificados — mesmo padrão da captura).
+    require_full_grant_identity: AtomicBool,
 }
 
 impl OverlayManager {
@@ -252,6 +282,7 @@ impl OverlayManager {
             background_thread: Mutex::new(None),
             shutdown_state: Mutex::new(OverlayShutdownState::Running),
             shutdown_timeouts: AtomicU64::new(0),
+            require_full_grant_identity: AtomicBool::new(false),
         }
     }
 
@@ -272,6 +303,7 @@ impl OverlayManager {
             background_thread: Mutex::new(None),
             shutdown_state: Mutex::new(OverlayShutdownState::Running),
             shutdown_timeouts: AtomicU64::new(0),
+            require_full_grant_identity: AtomicBool::new(false),
         }
     }
 
@@ -291,6 +323,13 @@ impl OverlayManager {
         if let Ok(mut slot) = self.prefs_path.lock() {
             *slot = Some(path);
         }
+    }
+
+    /// Exige identidade completa nas concessões (Fase 09.2, §8.2):
+    /// ligado em produção (`main.rs`); desligado por padrão (testes
+    /// usam contratos simplificados — mesmo padrão da captura).
+    pub fn set_require_full_grant_identity(&self, required: bool) {
+        self.require_full_grant_identity.store(required, Ordering::SeqCst);
     }
 
     /// Carrega as preferências persistidas (só visuais) no store.
@@ -505,17 +544,43 @@ impl OverlayManager {
     /// exceção: ele diz que a seleção SE AFASTOU da nossa janela, por
     /// isso não precisa nomear a nossa origem.
     pub fn on_window_event(&self, event: OverlaySourceEvent, window_id: &str) {
-        if event != OverlaySourceEvent::SelectionRemoved {
-            let ours = self
-                .lock_inner()
-                .ok()
-                .and_then(|inner| inner.session.as_ref().map(|s| s.window_id.clone()));
-            match ours {
-                Some(id) if id == window_id => {}
-                _ => return,
-            }
+        // Captura a identidade da sessão vigente em UM ÚNICO bloqueio
+        // (Fase 09.2, §10.3): filtrar por Window ID num bloqueio e
+        // re-ler a sessão noutro permite associar um evento atrasado de
+        // uma sessão anterior que reutiliza o mesmo Window ID. A
+        // identidade capturada aqui é a que `on_source_event_for_session`
+        // valida contra a sessão vigente — se a sessão mudou entre os
+        // dois bloqueios, o evento é descartado (nunca associado à
+        // sessão nova por acidente).
+        let identity = self.lock_inner().ok().and_then(|inner| {
+            inner
+                .session
+                .as_ref()
+                .map(|s| (s.session_id.clone(), s.generation, s.window_id.clone()))
+        });
+        let Some((session_id, generation, ours)) = identity else {
+            return;
+        };
+        if event != OverlaySourceEvent::SelectionRemoved && ours != window_id {
+            return;
         }
-        self.on_source_event(event);
+        self.on_source_event_for_session(event, Some(&session_id), Some(generation));
+    }
+
+    /// Evento de captura recebido do Capture Manager (Fase 09.2,
+    /// §10.4): pausa/retomada/encerramento da captura associada chegam
+    /// por evento — o tick continua como reconciliação periódica, não
+    /// como único caminho. A identidade da sessão vigente é capturada
+    /// sob UM bloqueio e o evento é associado a ela; evento atrasado
+    /// de sessão anterior é descartado.
+    pub fn on_capture_event(&self, event: OverlaySourceEvent) {
+        let identity = self.lock_inner().ok().and_then(|inner| {
+            inner.session.as_ref().map(|s| (s.session_id.clone(), s.generation))
+        });
+        let Some((session_id, generation)) = identity else {
+            return;
+        };
+        self.on_source_event_for_session(event, Some(&session_id), Some(generation));
     }
 
     /// Aplica uma transição validada, registra no histórico e coleta o
@@ -621,11 +686,25 @@ impl OverlayManager {
     /// `Minimized` — minimizada continua autorizada, só não é exibível;
     /// `Hidden`/`Lost`/`Unavailable`/`Error` revogam). Captura associada
     /// só é exposta quando a sessão é `CaptureBound`.
+    ///
+    /// Fase 09.2 (§10.1): para sessões `CaptureBound`, a captura
+    /// associada também é REVALIDADA — tem de ser a vigente (mesmo id
+    /// e geração, da mesma janela, em estado operacional); captura
+    /// encerrada, de outra sessão ou de outra janela revoga a
+    /// autorização imediatamente (a sessão é encerrada pelo tick ou
+    /// pelo evento, mas a consulta já responde "não autorizado").
     pub fn current_authorization_identity(&self) -> Option<OverlayAuthorizationIdentity> {
-        let inner = self.lock_inner().ok()?;
+        let mut inner = self.lock_inner().ok()?;
+        inner.authorization_checks += 1;
+        self.authorization_identity_locked(&inner)
+    }
+
+    /// Identidade de autorização vigente, com a sessão já travada
+    /// (Fase 09.2, §10.1): revalida a origem E a captura associada.
+    fn authorization_identity_locked(&self, inner: &OverlayInner) -> Option<OverlayAuthorizationIdentity> {
         let session = inner.session.clone()?;
         let source = self.sources.selected_source();
-        let authorized = match &source {
+        let origin_ok = match &source {
             Some(snapshot) => {
                 snapshot.window_id == session.window_id
                     && snapshot.selection_generation == session.selection_generation
@@ -638,6 +717,28 @@ impl OverlayManager {
             }
             None => false,
         };
+        let capture_ok = if session.kind == OverlaySessionKind::CaptureBound {
+            let capture_status = self.sources.capture_status();
+            match capture_status.session.as_ref() {
+                Some(bound) => {
+                    bound.session_id == session.capture_session_id.clone().unwrap_or_default()
+                        && Some(bound.generation) == session.capture_session_generation
+                        && bound.window_id == session.window_id
+                        && matches!(
+                            capture_status.state,
+                            CaptureState::Capturing
+                                | CaptureState::Paused
+                                | CaptureState::Suspended
+                                | CaptureState::Reconfiguring
+                                | CaptureState::Initializing
+                                | CaptureState::Validating
+                        )
+                }
+                None => false,
+            }
+        } else {
+            true
+        };
         Some(OverlayAuthorizationIdentity {
             overlay_session_id: session.session_id.clone(),
             generation: session.generation,
@@ -646,7 +747,7 @@ impl OverlayManager {
             kind: session.kind,
             capture_session_id: session.capture_session_id.clone(),
             capture_session_generation: session.capture_session_generation,
-            authorized,
+            authorized: origin_ok && capture_ok,
         })
     }
 
@@ -855,7 +956,114 @@ impl OverlayManager {
         events.push(Self::event_locked(inner, OverlayEventKind::SessionEnded, json!({"reason": reason})));
     }
 
-    /// Inicia uma sessão autorizada (§10, §19: `overlay_start`).
+    /// Solicita uma tentativa de admissão (Fase 09.2, §8.2 — mesmo
+    /// padrão da captura, Fase 08.5, item 7). Só existe UMA tentativa
+    /// pendente por vez: uma nova tentativa SUBSTITUI a anterior (que
+    /// fica invalidada) e a substituição é registrada como erro de
+    /// diagnóstico. A concessão pré-sessão é armazenada na tentativa
+    /// por `set_granted_budget` e transferida no `start_with_admission`.
+    pub fn request_admission(&self, window_id: &str, authorized: bool) -> OverlayResult<String> {
+        if !authorized {
+            return Err(OverlayError::invalid_argument(
+                "a admissão exige autorização explícita do usuário.",
+            ));
+        }
+        if window_id.trim().is_empty() {
+            return Err(OverlayError::invalid_argument("window_id não pode ser vazio."));
+        }
+        let mut inner = self.lock_inner()?;
+        if let Some(previous) = inner.resource.pending_admission_id() {
+            Self::record_error_locked(
+                &mut inner,
+                format!("tentativa de admissão anterior ({previous}) substituída pela nova tentativa."),
+            );
+        }
+        Ok(inner.resource.request_admission(window_id))
+    }
+
+    /// Cancela uma tentativa de admissão pendente (Fase 09.2, §8.2): a
+    /// reserva negociada para a tentativa é INVALIDADA — a concessão
+    /// vinculada não pode mais ser transferida para nenhuma sessão.
+    /// Tentativa desconhecida ou já consumida/invalidada → erro.
+    pub fn cancel_admission(&self, admission_id: &str) -> OverlayResult<()> {
+        let mut inner = self.lock_inner()?;
+        if !inner.resource.cancel_admission(admission_id) {
+            return Err(OverlayError::invalid_argument(format!(
+                "tentativa de admissão {admission_id} desconhecida ou já invalidada."
+            )));
+        }
+        Self::record_error_locked(
+            &mut inner,
+            format!("tentativa de admissão {admission_id} cancelada: reserva pré-sessão invalidada."),
+        );
+        Ok(())
+    }
+
+    /// Admission ID da tentativa pendente, quando existe (Fase 09.2,
+    /// §8.2 — diagnóstico e testes).
+    pub fn pending_admission_id(&self) -> Option<String> {
+        self.lock_inner()
+            .ok()
+            .and_then(|inner| inner.resource.pending_admission_id())
+    }
+
+    /// Inicia uma sessão autorizada (§10, §19: `overlay_start`) — caminho
+    /// de produção: exige a tentativa registrada por
+    /// `request_admission`, da mesma janela, ainda pendente. Tentativa
+    /// desconhecida, cancelada, consumida ou de outra janela é erro,
+    /// nunca consumo silencioso. A tentativa é consumida aqui (sucesso
+    /// ou falha do início): uma tentativa é UMA tentativa, nunca
+    /// reutilizada. A concessão pré-sessão armazenada na tentativa é
+    /// transferida para a sessão; sem concessão conhecida que cubra a
+    /// estimativa, a criação é recusada (§9.1).
+    pub fn start_with_admission(
+        &self,
+        admission_id: &str,
+        window_id: &str,
+        authorized: bool,
+        config: Option<OverlayConfig>,
+    ) -> OverlayResult<OverlaySession> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(OverlayError::invalid_state("Aplicação em encerramento."));
+        }
+        let mut inner = self.lock_inner()?;
+        let attempt = match inner.resource.take_pending_admission(admission_id) {
+            Some(attempt) => attempt,
+            None => {
+                return Err(OverlayError::invalid_argument(format!(
+                    "tentativa de admissão {admission_id} desconhecida ou já consumida/invalidada."
+                )));
+            }
+        };
+        if attempt.window_id != window_id {
+            Self::record_error_locked(
+                &mut inner,
+                format!(
+                    "tentativa de admissão {admission_id} é da janela {} — recusada para {window_id}.",
+                    attempt.window_id
+                ),
+            );
+            return Err(OverlayError::invalid_argument(
+                "tentativa de admissão de outra janela.",
+            ));
+        }
+        if let Some(budget) = attempt.budget {
+            if inner.resource.apply_grant(budget) == OverlayGrantOutcome::Discarded {
+                Self::record_error_locked(
+                    &mut inner,
+                    "concessão pré-sessão descartada na transferência (revisão obsoleta).".to_string(),
+                );
+            }
+        }
+        self.start_inner(inner, window_id, authorized, config)
+    }
+
+    /// Inicia uma sessão autorizada (§10, §19: `overlay_start`) SEM
+    /// vínculo de admissão — exclusivo de testes/benchmark (mesmo
+    /// padrão do `start_without_admission_for_tests` da captura): a
+    /// concessão vigente tem de ter sido aplicada antes por
+    /// `set_granted_budget` (contrato simplificado, sem identidade).
+    /// O caminho de produção é `start_with_admission`.
     pub fn start(
         &self,
         window_id: &str,
@@ -865,7 +1073,24 @@ impl OverlayManager {
         if self.stopping.load(Ordering::SeqCst) {
             return Err(OverlayError::invalid_state("Aplicação em encerramento."));
         }
-        let mut inner = self.lock_inner()?;
+        let inner = self.lock_inner()?;
+        self.start_inner(inner, window_id, authorized, config)
+    }
+
+    /// Núcleo do início de sessão, compartilhado por `start` (sem
+    /// vínculo de admissão — exclusivo de testes/benchmark) e
+    /// `start_with_admission` (tentativa explícita — caminho de
+    /// produção). O bloqueio interno é mantido por TODO o início
+    /// (criação e confirmação da sessão) — `cancel_admission` precisa
+    /// do mesmo bloqueio e nunca se interpõe entre a retirada da
+    /// tentativa e a confirmação.
+    fn start_inner(
+        &self,
+        mut inner: MutexGuard<'_, OverlayInner>,
+        window_id: &str,
+        authorized: bool,
+        config: Option<OverlayConfig>,
+    ) -> OverlayResult<OverlaySession> {
         // Dois starts simultâneos → uma única sessão (§24): mesma origem
         // devolve a sessão vigente; origem diferente é rejeitada (sem
         // transferência silenciosa, §10.1).
@@ -1075,6 +1300,15 @@ impl OverlayManager {
         }
         // Recria a janela se ela foi liberada sob pressão crítica (§17.1).
         if !inner.window_created {
+            // Re-admissão (§9.2, Fase 09.2): nenhuma criação de janela
+            // pula a admissão — sem concessão conhecida que cubra a
+            // estimativa, a janela não é recriada (o overlay permanece
+            // suspenso até nova concessão suficiente).
+            if let Err(err) = inner.resource.try_reserve() {
+                let message = err.message.clone();
+                Self::record_error_locked(&mut inner, message);
+                return Err(err);
+            }
             let geometry = inner.geometry.clone();
             let spec = Self::window_spec_locked(&inner, &geometry);
             if let Err(err) = self.window_backend.create(&spec) {
@@ -1286,7 +1520,35 @@ impl OverlayManager {
             Err(_) => return None,
         };
         let session = inner.session.clone()?;
+        // Consulta ao cache autorizado (§10.2, Fase 09.2): valida a
+        // identidade/autorização vigente, consulta o último snapshot
+        // autorizado e verifica a atualidade — dentro do intervalo do
+        // agendador e da mesma sessão, devolve o cache (sem
+        // reconstruir); fora dele, constrói um novo. Identidade ou
+        // autorização inválida → indisponível (`None`), nunca um
+        // snapshot de outra sessão. Produção e consulta são separadas:
+        // esta função NUNCA emite nem agenda — só consulta.
+        inner.authorization_checks += 1;
+        let identity = self.authorization_identity_locked(&inner);
+        let authorized = identity.as_ref().is_some_and(|id| {
+            id.authorized
+                && id.overlay_session_id == session.session_id
+                && id.generation == session.generation
+        });
+        if !authorized {
+            inner.rejected_snapshots += 1;
+            return None;
+        }
         let hz = self.effective_hz_locked(&inner);
+        if let (Some(cached), Some(at)) = (&inner.last_snapshot, inner.last_snapshot_at) {
+            let fresh = at.elapsed() < OverlayScheduler::interval_for_hz(hz)
+                && cached.session_id == session.session_id
+                && cached.generation == session.generation;
+            if fresh {
+                inner.cache_hits += 1;
+                return Some(cached.clone());
+            }
+        }
         let snapshot = OverlayDataAggregator::build_snapshot(
             self.sources.as_ref(),
             &session,
@@ -1294,6 +1556,7 @@ impl OverlayManager {
             now_str(),
             hz,
         );
+        inner.snapshots_built += 1;
         inner.snapshot_sequence += 1;
         inner.last_snapshot = Some(snapshot.clone());
         inner.last_snapshot_at = Some(Instant::now());
@@ -1310,6 +1573,13 @@ impl OverlayManager {
                 snapshot_age_ms: None,
                 snapshots_emitted: 0,
                 snapshots_coalesced: 0,
+                snapshots_built: 0,
+                cache_hits: 0,
+                native_hardware_reads: 0,
+                rejected_snapshots: 0,
+                authorization_checks: 0,
+                configured_update_hz: 0.0,
+                observed_update_hz: 0.0,
                 events_discarded: 0,
                 restarts: 0,
                 window_created: false,
@@ -1335,6 +1605,13 @@ impl OverlayManager {
             snapshot_age_ms: inner.last_snapshot_at.map(|t| t.elapsed().as_millis() as u64),
             snapshots_emitted: inner.scheduler.emitted,
             snapshots_coalesced: inner.scheduler.coalesced,
+            snapshots_built: inner.snapshots_built,
+            cache_hits: inner.cache_hits,
+            native_hardware_reads: self.sources.native_hardware_reads(),
+            rejected_snapshots: inner.rejected_snapshots,
+            authorization_checks: inner.authorization_checks,
+            configured_update_hz: hz,
+            observed_update_hz: inner.scheduler.observed_hz(Instant::now()),
             events_discarded: inner.discarded_events,
             restarts: inner.restarts,
             window_created: inner.window_created,
@@ -1385,12 +1662,19 @@ impl OverlayManager {
         let policy: OverlayResourcePolicy =
             policy_for_pressure(inner.pressure, inner.telemetry_unavailable, inner.backend_connected);
         let visible_state = matches!(inner.state, OverlayState::Visible | OverlayState::Interactive | OverlayState::Repositioning);
-        if policy.release_window && visible_state {
-            // CRITICAL: ocultar e liberar a janela (§17.1). A sessão
-            // continua — a janela é recriada na recuperação (tick/show).
+        if policy.release_window {
+            // CRITICAL: liberar a janela independentemente da
+            // visibilidade (§9.4, Fase 09.2) — uma janela OCULTA também
+            // consome recursos e precisa ser liberada; a liberação
+            // depende de recursos + pressão, não de visibilidade. A
+            // sessão continua — a janela é recriada na recuperação
+            // (tick/show), e a ocultação manual é preservada (a
+            // recuperação não reexibe sozinha — ver o ramo abaixo).
             // Falha na destruição: a janela é preservada e o estado NÃO
             // vira Suspended — não se pode afirmar liberação sem ela.
-            if self.destroy_window_locked(inner, "liberação sob pressão crítica").is_err() {
+            if inner.window_created
+                && self.destroy_window_locked(inner, "liberação sob pressão crítica").is_err()
+            {
                 return;
             }
             let _ = Self::transition_locked(inner, OverlayState::Suspended, "pressão crítica: janela liberada", events);
@@ -1473,11 +1757,138 @@ impl OverlayManager {
     }
 
     /// Concessão de recursos informada pelo canal de estado de recursos
-    /// (§17): a RAM concedida vira limite operacional.
-    pub fn set_granted_budget(&self, ram_bytes: Option<u64>, vram_bytes: Option<u64>) -> OverlayResult<()> {
+    /// (§17, §8.2, Fase 09.2): valida a identidade completa e aplica.
+    ///
+    /// Produção (`require_full_grant_identity` ligado em `main.rs`):
+    /// a identidade completa é obrigatória — concessão sem
+    /// `backend_session_id` + (sessão com geração, ou tentativa de
+    /// admissão) é REJEITADA e nada é armazenado. Concessão que nomeia
+    /// outra sessão que não a ativa, ou de backend anterior ao vigente,
+    /// é DESCARTADA. Revisão menor que a vigente (mesma instância) é
+    /// descartada. Concessão pré-sessão (`admission_id` sem sessão) é
+    /// armazenada na tentativa, nunca aplicada direto à sessão ativa.
+    ///
+    /// Testes (flag desligada): contratos simplificados (sem identidade)
+    /// continuam valendo — a concessão é aplicada direto ao controlador
+    /// (para o próximo `start`) ou à sessão ativa.
+    ///
+    /// Encolhimento da concessão (§9.3): quando a concessão aplicada
+    /// fica abaixo da estimativa e há janela ativa, a janela é liberada
+    /// IMEDIATAMENTE (a re-avaliação não espera o próximo tick nem a
+    /// próxima pressão) — a reserva é liberada e a sessão continua
+    /// suspensa até nova concessão suficiente.
+    pub fn set_granted_budget(&self, budget: OverlayGrantBudget) -> OverlayResult<OverlayGrantOutcome> {
+        // Fallback local explícito (§7.2/§9.1): backend indisponível —
+        // o teto de referência vale como limite, marcado como
+        // LOCAL_FALLBACK, nunca como concessão negociada. Uma concessão
+        // negociada vigente nunca é substituída por um fallback. Por
+        // definição não há identidade (o backend está indisponível) —
+        // esta ramificação vem ANTES da exigência de identidade.
+        if budget.local_fallback {
+            let mut inner = self.lock_inner()?;
+            let outcome = inner.resource.apply_local_fallback();
+            drop(inner);
+            return Ok(outcome);
+        }
+        if self.require_full_grant_identity.load(Ordering::SeqCst)
+            && !has_full_grant_identity(&budget)
+        {
+            let reason = "concessão sem identidade completa (exige backend_session_id + sessão com geração, ou tentativa de admissão) — rejeitada.".to_string();
+            let mut inner = self.lock_inner()?;
+            Self::record_error_locked(&mut inner, format!("concessão de orçamento rejeitada: {reason}"));
+            drop(inner);
+            return Ok(OverlayGrantOutcome::Rejected);
+        }
         let mut inner = self.lock_inner()?;
-        inner.resource.set_granted_budget(ram_bytes, vram_bytes);
-        Ok(())
+        // Concessão pré-sessão vinculada a uma tentativa (Fase 08.5,
+        // item 7 — mesmo padrão da captura): NÃO toca na sessão ativa.
+        if let Some(admission_id) = budget.identity.admission_id.clone() {
+            let names_other_session = match &budget.identity.session_id {
+                Some(session_id) => inner
+                    .session
+                    .as_ref()
+                    .is_none_or(|active| active.session_id != *session_id),
+                None => false,
+            };
+            if names_other_session {
+                let reason = format!("concessão vinculada à tentativa {admission_id} nomeia uma sessão inexistente ou diferente da ativa.");
+                Self::record_error_locked(&mut inner, format!("concessão de orçamento rejeitada: {reason}"));
+                drop(inner);
+                return Ok(OverlayGrantOutcome::Rejected);
+            }
+            if budget.identity.session_id.is_none() {
+                let outcome = inner.resource.store_admission_grant(&admission_id, budget);
+                if outcome == OverlayGrantOutcome::Rejected {
+                    Self::record_error_locked(
+                        &mut inner,
+                        format!("concessão vinculada à tentativa {admission_id} desconhecida — rejeitada."),
+                    );
+                }
+                drop(inner);
+                return Ok(outcome);
+            }
+            // Nomeia a tentativa E a sessão ativa: segue o caminho de
+            // sessão abaixo (a tentativa já foi consumida no start).
+        }
+        // Vínculo com a sessão ativa: a concessão tem de nomear a
+        // sessão vigente (id + geração) — concessão de sessão antiga é
+        // descartada, nunca aplicada.
+        if let Some(session_id) = budget.identity.session_id.clone() {
+            let matches_active = inner.session.as_ref().is_some_and(|s| {
+                s.session_id == session_id
+                    && budget.identity.session_generation.is_some_and(|g| g == s.generation)
+            });
+            if !matches_active {
+                let reason = format!("concessão de sessão {session_id} obsoleta (sessão ativa diferente ou inexistente) — descartada.");
+                Self::record_error_locked(&mut inner, format!("concessão de orçamento descartada: {reason}"));
+                drop(inner);
+                return Ok(OverlayGrantOutcome::Discarded);
+            }
+        }
+        // Instância do backend: concessão de uma instância anterior à
+        // vigente é descartada (o backend reiniciou e a concessão
+        // morreu com a instância antiga). Sem bridge/sessão vigente
+        // conhecida, a verificação é ignorada — nunca presumida.
+        if let (Some(current), Some(given)) = (
+            self.sources.current_backend_session_id(),
+            budget.identity.backend_session_id.clone(),
+        ) {
+            if current != given {
+                let reason = format!("concessão de backend anterior ({given}) — a instância vigente é {current}; descartada.");
+                Self::record_error_locked(&mut inner, format!("concessão de orçamento descartada: {reason}"));
+                drop(inner);
+                return Ok(OverlayGrantOutcome::Discarded);
+            }
+        }
+        let outcome = inner.resource.apply_grant(budget);
+        if outcome != OverlayGrantOutcome::Applied {
+            drop(inner);
+            return Ok(outcome);
+        }
+        // Encolhimento (§9.3): concessão vigente abaixo da estimativa
+        // com janela ativa → liberação imediata da janela.
+        let mut events = Vec::new();
+        if inner.window_created && !inner.resource.budget_sufficient() {
+            let granted_mb = inner.resource.operational_ram_limit() / (1024 * 1024);
+            if self
+                .destroy_window_locked(&mut inner, "concessão de orçamento encolhida abaixo da estimativa")
+                .is_ok()
+            {
+                Self::record_error_locked(
+                    &mut inner,
+                    format!("Orçamento concedido ({granted_mb} MiB) abaixo da estimativa do overlay: janela liberada imediatamente."),
+                );
+                let _ = Self::transition_locked(
+                    &mut inner,
+                    OverlayState::Suspended,
+                    "concessão encolhida: janela liberada",
+                    &mut events,
+                );
+            }
+        }
+        drop(inner);
+        self.emit_all(events);
+        Ok(OverlayGrantOutcome::Applied)
     }
 
     /// Evento de origem para a sessão vigente (§10.1). Eventos de sessão
@@ -1829,6 +2240,7 @@ impl OverlayManager {
                     now_str(),
                     hz,
                 );
+                inner.snapshots_built += 1;
                 inner.snapshot_sequence += 1;
                 inner.last_snapshot = Some(snapshot.clone());
                 inner.last_snapshot_at = Some(Instant::now());
@@ -1989,7 +2401,24 @@ mod tests {
         Harness { manager, sources, window, sink }
     }
 
+    /// Concessão simplificada para testes (sem identidade — a flag de
+    /// identidade completa fica desligada nos testes): aplicada direto
+    /// ao controlador, para o próximo `start`.
+    fn grant_budget(ram_mb: u64) -> OverlayGrantBudget {
+        OverlayGrantBudget {
+            ram_bytes: Some(ram_mb * 1024 * 1024),
+            vram_bytes: None,
+            identity: OverlayGrantIdentity::default(),
+            local_fallback: false,
+        }
+    }
+
     fn start(h: &Harness) -> OverlaySession {
+        // Fluxo de teste: concessão negociada ANTES do início — sem
+        // concessão conhecida, o início é recusado (§9.1, Fase 09.2).
+        h.manager
+            .set_granted_budget(grant_budget(80))
+            .expect("concessão");
         h.manager.start("w1", true, None).expect("início com origem válida")
     }
 
@@ -2157,6 +2586,9 @@ mod tests {
             Arc::clone(&window) as Arc<dyn OverlayWindowBackend>,
             Arc::clone(&sink) as Arc<dyn OverlayEventSink>,
         );
+        manager
+            .set_granted_budget(grant_budget(80))
+            .expect("concessão");
         let err = manager.start("w1", true, None).expect_err("criação falha");
         assert_eq!(err.kind, OverlayErrorKind::WindowCreationFailed);
         let status = manager.get_status();
@@ -2388,13 +2820,22 @@ mod tests {
 
     #[test]
     fn snapshot_sequence_is_monotonic() {
+        // §10.2 (Fase 09.2): consultas repetidas usam o cache autorizado
+        // — a segunda consulta imediata devolve o MESMO snapshot (sem
+        // reconstruir); a sequência só avança quando um novo snapshot é
+        // construído (aqui, pelo tick).
         let h = harness();
         start(&h);
         let first = h.manager.get_snapshot().expect("snapshot 1");
-        let second = h.manager.get_snapshot().expect("snapshot 2");
-        assert!(second.sequence > first.sequence);
+        let second = h.manager.get_snapshot().expect("snapshot 2 (cache)");
+        assert_eq!(second.sequence, first.sequence, "cache autorizado: mesma sequência");
         assert_eq!(first.session_id, second.session_id);
         assert_eq!(first.generation, second.generation);
+        assert_eq!(h.manager.get_diagnostics().cache_hits, 1);
+        h.manager.tick();
+        let third = h.manager.get_snapshot().expect("snapshot 3");
+        assert!(third.sequence > first.sequence, "novo snapshot avança a sequência");
+        assert_eq!(third.session_id, first.session_id);
     }
 
     // --- Regressão Fase 09.1 (§20) ---
@@ -2443,7 +2884,9 @@ mod tests {
     fn insufficient_budget_refuses_window_creation() {
         let h = harness();
         // 40 MiB concedidos < 50 MiB estimados (§9.1).
-        h.manager.set_granted_budget(Some(40 * 1024 * 1024), None).expect("concessão");
+        h.manager
+            .set_granted_budget(grant_budget(40))
+            .expect("concessão");
         let err = h.manager.start("w1", true, None).expect_err("orçamento insuficiente");
         assert_eq!(err.kind, OverlayErrorKind::ResourceExhausted);
         assert!(!h.window.created());
@@ -2453,10 +2896,14 @@ mod tests {
     #[test]
     fn old_grant_discarded_by_new_grant() {
         let h = harness();
-        h.manager.set_granted_budget(Some(40 * 1024 * 1024), None).expect("concessão 40 MiB");
+        h.manager
+            .set_granted_budget(grant_budget(40))
+            .expect("concessão 40 MiB");
         assert!(h.manager.start("w1", true, None).is_err(), "concessão antiga insuficiente recusa");
         // Só a concessão vigente conta: 80 MiB admitem a criação.
-        h.manager.set_granted_budget(Some(80 * 1024 * 1024), None).expect("concessão 80 MiB");
+        h.manager
+            .set_granted_budget(grant_budget(80))
+            .expect("concessão 80 MiB");
         let session = start(&h);
         assert_eq!(session.window_id, "w1");
         assert!(h.window.created());
@@ -2637,6 +3084,9 @@ mod tests {
             Arc::clone(&window) as Arc<dyn OverlayWindowBackend>,
             Arc::clone(&sink) as Arc<dyn OverlayEventSink>,
         );
+        manager
+            .set_granted_budget(grant_budget(80))
+            .expect("concessão");
         manager.start("w1", true, None).expect("início");
         let stopped = manager.stop().expect("encerrar");
         assert_eq!(stopped.state, OverlayState::Error, "falha na destruição vai a Error, não a Stopped");
@@ -2667,6 +3117,9 @@ mod tests {
             Arc::clone(&window) as Arc<dyn OverlayWindowBackend>,
             Arc::clone(&sink) as Arc<dyn OverlayEventSink>,
         ));
+        manager
+            .set_granted_budget(grant_budget(80))
+            .expect("concessão");
         manager.start("w1", true, None).expect("início");
         manager.start_background_tasks();
         std::thread::sleep(Duration::from_millis(15));
@@ -2684,5 +3137,286 @@ mod tests {
         assert_eq!(manager.shutdown_state(), OverlayShutdownState::Stopped);
         assert_eq!(manager.get_status().state, OverlayState::Stopped);
         assert!(!window.created());
+    }
+    // --- Regressão Fase 09.2 (§8, §9, §10, §11) ---
+
+    fn session_grant(session: &OverlaySession, ram_mb: u64, revision: u64) -> OverlayGrantBudget {
+        OverlayGrantBudget {
+            ram_bytes: Some(ram_mb * 1024 * 1024),
+            vram_bytes: None,
+            identity: OverlayGrantIdentity {
+                backend_session_id: Some("backend-1".to_string()),
+                budget_revision: Some(revision),
+                admission_id: None,
+                session_id: Some(session.session_id.clone()),
+                session_generation: Some(session.generation),
+            },
+            local_fallback: false,
+        }
+    }
+
+    #[test]
+    fn admission_flow_grants_then_starts() {
+        // §8.2: admissão explícita → concessão pré-sessão na tentativa
+        // → início consome a tentativa e transfere a concessão.
+        let h = harness();
+        let admission = h.manager.request_admission("w1", true).expect("admissão");
+        let grant = OverlayGrantBudget {
+            ram_bytes: Some(80 * 1024 * 1024),
+            vram_bytes: None,
+            identity: OverlayGrantIdentity {
+                backend_session_id: Some("backend-1".to_string()),
+                budget_revision: Some(1),
+                admission_id: Some(admission.clone()),
+                session_id: None,
+                session_generation: None,
+            },
+            local_fallback: false,
+        };
+        assert_eq!(
+            h.manager.set_granted_budget(grant).expect("concessão"),
+            OverlayGrantOutcome::Applied
+        );
+        let session = h
+            .manager
+            .start_with_admission(&admission, "w1", true, None)
+            .expect("início com admissão");
+        assert_eq!(session.window_id, "w1");
+        assert!(h.window.created());
+        assert_eq!(
+            h.manager.get_diagnostics().consumer.grant_state,
+            "NEGOTIATED",
+            "concessão transferida é negociada, não local"
+        );
+        assert!(h.manager.pending_admission_id().is_none(), "tentativa consumida");
+    }
+
+    #[test]
+    fn start_with_admission_rejects_unknown_admission() {
+        let h = harness();
+        let err = h
+            .manager
+            .start_with_admission("ovl-adm-desconhecido", "w1", true, None)
+            .expect_err("admissão desconhecida");
+        assert_eq!(err.kind, OverlayErrorKind::InvalidArgument);
+        assert!(!h.window.created());
+    }
+
+    #[test]
+    fn cancel_admission_invalidates_pre_session_grant() {
+        // §8.2: admissão cancelada → reserva liberada (a concessão
+        // vinculada não pode mais ser transferida).
+        let h = harness();
+        let admission = h.manager.request_admission("w1", true).expect("admissão");
+        let grant = OverlayGrantBudget {
+            ram_bytes: Some(80 * 1024 * 1024),
+            vram_bytes: None,
+            identity: OverlayGrantIdentity {
+                backend_session_id: Some("backend-1".to_string()),
+                budget_revision: Some(1),
+                admission_id: Some(admission.clone()),
+                session_id: None,
+                session_generation: None,
+            },
+            local_fallback: false,
+        };
+        h.manager.set_granted_budget(grant).expect("concessão");
+        h.manager.cancel_admission(&admission).expect("cancelamento");
+        let err = h
+            .manager
+            .start_with_admission(&admission, "w1", true, None)
+            .expect_err("tentativa cancelada não inicia");
+        assert_eq!(err.kind, OverlayErrorKind::InvalidArgument);
+        assert!(!h.window.created());
+    }
+
+    #[test]
+    fn start_without_grant_is_refused_and_local_fallback_admits() {
+        // §9.1: sem concessão conhecida, a criação é recusada; o
+        // fallback local EXPLÍCITO admite (marcado como LOCAL_FALLBACK).
+        let h = harness();
+        let err = h.manager.start("w1", true, None).expect_err("sem concessão, sem criação");
+        assert_eq!(err.kind, OverlayErrorKind::ResourceExhausted);
+        assert!(!h.window.created());
+        let fallback = OverlayGrantBudget {
+            ram_bytes: None,
+            vram_bytes: None,
+            identity: OverlayGrantIdentity::default(),
+            local_fallback: true,
+        };
+        assert_eq!(
+            h.manager.set_granted_budget(fallback).expect("fallback"),
+            OverlayGrantOutcome::Applied
+        );
+        assert_eq!(
+            h.manager.get_diagnostics().consumer.grant_state,
+            "LOCAL_FALLBACK",
+            "fallback local nunca é apresentado como concessão real"
+        );
+        h.manager.start("w1", true, None).expect("início com fallback");
+        assert!(h.window.created());
+    }
+
+    #[test]
+    fn budget_shrink_releases_window_immediately() {
+        // §9.3: concessão encolhida (80 → 30 MiB) com janela ativa →
+        // liberação IMEDIATA (não espera o próximo tick nem a próxima
+        // pressão); a sessão continua suspensa.
+        let h = harness();
+        let session = start(&h);
+        assert!(h.window.created());
+        assert_eq!(
+            h.manager
+                .set_granted_budget(session_grant(&session, 30, 2))
+                .expect("concessão"),
+            OverlayGrantOutcome::Applied
+        );
+        assert!(!h.window.created(), "janela liberada imediatamente no encolhimento");
+        assert_eq!(h.manager.get_status().state, OverlayState::Suspended);
+        assert!(h.manager.get_status().session.is_some(), "sessão continua");
+    }
+
+    #[test]
+    fn hidden_window_is_released_under_critical_pressure() {
+        // §9.4: a liberação sob CRITICAL não depende da visibilidade —
+        // uma janela OCULTA também é liberada; a ocultação manual é
+        // preservada na recuperação (não reaparece sozinha).
+        let h = harness();
+        start(&h);
+        h.manager.hide().expect("ocultar");
+        assert_eq!(h.manager.get_status().state, OverlayState::Hidden);
+        assert!(h.window.created(), "oculta, mas alocada");
+        let status = h
+            .manager
+            .apply_resource_state(ResourcePressure::Critical)
+            .expect("aplica CRITICAL");
+        assert_eq!(status.state, OverlayState::Suspended);
+        assert!(!h.window.created(), "janela oculta também é liberada sob CRITICAL");
+        let status = h
+            .manager
+            .apply_resource_state(ResourcePressure::Normal)
+            .expect("aplica NORMAL");
+        assert_eq!(status.state, OverlayState::Suspended, "ocultação manual preservada");
+        assert!(!h.window.created());
+        assert!(h.manager.get_status().manual_hidden);
+    }
+
+    #[test]
+    fn show_after_release_requires_budget() {
+        // §9.2: show() recria a janela só com admissão (concessão
+        // vigente que cubra a estimativa).
+        let h = harness();
+        let session = start(&h);
+        h.manager
+            .apply_resource_state(ResourcePressure::Critical)
+            .expect("CRITICAL");
+        assert!(!h.window.created());
+        h.manager
+            .set_granted_budget(session_grant(&session, 30, 2))
+            .expect("concessão encolhida");
+        h.manager
+            .apply_resource_state(ResourcePressure::Normal)
+            .expect("NORMAL");
+        let err = h.manager.show().expect_err("sem orçamento, sem recriação");
+        assert_eq!(err.kind, OverlayErrorKind::ResourceExhausted);
+        assert!(!h.window.created());
+        h.manager
+            .set_granted_budget(session_grant(&session, 80, 3))
+            .expect("nova concessão");
+        let status = h.manager.show().expect("show com orçamento");
+        assert_eq!(status.state, OverlayState::Visible);
+        assert!(h.window.created());
+    }
+
+    #[test]
+    fn capture_ended_revokes_capture_bound_authorization() {
+        // §10.1: sessão vinculada cuja captura terminou → autorização
+        // revogada imediatamente (consulta responde "não autorizado"
+        // antes mesmo do tick/evento encerrar a sessão).
+        let h = harness();
+        h.sources.set_capture_session(Some("cap-1".to_string()), 1);
+        h.sources.set_capture_state(CaptureState::Capturing);
+        let session = start(&h);
+        assert_eq!(session.kind, OverlaySessionKind::CaptureBound);
+        let identity = h
+            .manager
+            .current_authorization_identity()
+            .expect("identidade");
+        assert!(identity.authorized);
+        h.sources.set_capture_session(None, 0);
+        h.sources.set_capture_state(CaptureState::Stopped);
+        let identity = h
+            .manager
+            .current_authorization_identity()
+            .expect("identidade");
+        assert!(!identity.authorized, "captura encerrada revoga a autorização");
+        assert!(
+            h.manager.get_snapshot().is_none(),
+            "snapshot indisponível após revogação"
+        );
+    }
+
+    #[test]
+    fn stale_event_from_previous_session_is_discarded() {
+        // §10.3: evento da sessão anterior (mesmo Window ID) é
+        // descartado — nunca associado à sessão nova.
+        let h = harness();
+        let first = start(&h);
+        h.manager.stop().expect("encerrar");
+        let second = start(&h);
+        assert_ne!(first.session_id, second.session_id);
+        let before = h.manager.get_diagnostics().events_discarded;
+        h.manager.on_source_event_for_session(
+            OverlaySourceEvent::SourceClosed,
+            Some(&first.session_id),
+            Some(first.generation),
+        );
+        assert_eq!(
+            h.manager.get_diagnostics().events_discarded,
+            before + 1,
+            "evento defasado descartado"
+        );
+        assert_eq!(
+            h.manager.get_status().state,
+            OverlayState::Visible,
+            "sessão vigente preservada"
+        );
+    }
+
+    #[test]
+    fn diagnostics_reports_scheduler_counters() {
+        // §11: contadores reais — construídos, cache, verificações de
+        // autorização, taxas configurada e observada.
+        let h = harness();
+        start(&h);
+        h.manager.tick();
+        let diagnostics = h.manager.get_diagnostics();
+        assert!(diagnostics.snapshots_built >= 1, "ao menos um snapshot construído");
+        assert!(diagnostics.configured_update_hz > 0.0, "taxa configurada informada");
+        assert!(diagnostics.observed_update_hz >= 0.0, "taxa observada informada (0 sem 2 emissões)");
+        let _ = h.manager.get_snapshot();
+        let diagnostics = h.manager.get_diagnostics();
+        assert_eq!(diagnostics.cache_hits, 1, "consulta repetida usa o cache autorizado");
+        assert!(diagnostics.authorization_checks >= 1, "verificações de autorização contadas");
+    }
+
+    #[test]
+    fn full_identity_is_required_when_flag_is_on() {
+        // §8.2: em produção (flag ligada), concessão sem identidade
+        // completa é REJEITADA e nada é armazenado.
+        let h = harness();
+        h.manager.set_require_full_grant_identity(true);
+        let outcome = h
+            .manager
+            .set_granted_budget(grant_budget(80))
+            .expect("resposta");
+        assert_eq!(outcome, OverlayGrantOutcome::Rejected);
+        assert_eq!(
+            h.manager.get_diagnostics().consumer.grant_state,
+            "UNKNOWN",
+            "nada armazenado sem identidade"
+        );
+        let err = h.manager.start("w1", true, None).expect_err("sem concessão, sem criação");
+        assert_eq!(err.kind, OverlayErrorKind::ResourceExhausted);
     }
 }

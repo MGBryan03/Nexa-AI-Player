@@ -307,6 +307,27 @@ class VisualCaptureStateRequest(BaseModel):
     session_generation: int | None = Field(default=None, ge=0)
 
 
+class FloatingOverlayStateRequest(BaseModel):
+    """Transição de estado da sessão de overlay, enviada pelo frontend
+    quando o estado da sessão muda (Fase 09.2, §8).
+
+    Mesmo formato do contrato da captura: o overlay negocia como
+    consumidor P3 próprio (``floating_overlay``), nunca reutilizando a
+    concessão da captura. ``session_id`` é o ID da sessão de overlay
+    (``ovl-...``) e ``session_generation`` é a geração dessa sessão no
+    Overlay Manager — o backend descarta transições atrasadas de uma
+    sessão anterior. ``vram_estimated`` marca a VRAM informada como
+    estimativa (o frontend não mede VRAM).
+    """
+
+    state: VisualCaptureState
+    ram_mb: float = Field(default=0.0, ge=0.0)
+    vram_mb: float = Field(default=0.0, ge=0.0)
+    session_id: str | None = None
+    vram_estimated: bool = False
+    session_generation: int | None = Field(default=None, ge=0)
+
+
 class ConsumerModuleEntry(BaseModel):
     module_id: str
     display_name: str

@@ -19,6 +19,25 @@ vi.mock("@/shared/backendBridge", () => ({
   isTauriRuntime: () => mocks.isTauri(),
 }));
 
+// Fase 09.2 (§8): a store do overlay importa o backend store (para o id
+// da sessão vigente) e o resourcesApi (para o informe de estado) — ambos
+// precisam de mock aqui, porque o backendBridge mockado não exporta os
+// símbolos que os módulos reais importam.
+vi.mock("@/stores/useBackendStore", () => ({
+  useBackendStore: {
+    getState: () => ({
+      snapshot: { instanceId: "backend-1" },
+      telemetryChain: { backendSessionId: null },
+    }),
+  },
+}));
+
+vi.mock("@/services/resourcesApi", () => ({
+  resourcesApi: {
+    reportFloatingOverlayState: vi.fn().mockResolvedValue(null),
+  },
+}));
+
 vi.mock("@/services/overlayService", () => {
   class OverlayContractError extends Error {
     command: string;

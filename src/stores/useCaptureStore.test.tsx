@@ -2883,7 +2883,10 @@ describe("useCaptureStore — Fase 08.6 (itens 6, 7, 12 e 13)", () => {
     // identificador da nova conexão.
     setBackendSession("backend-B");
     resolvePost(grantEntry({ state: "INITIALIZING", operational: false, budget_revision: 3 }));
-    await expect(promise).rejects.toThrow(/Não foi possível aplicar o orçamento/);
+    // Fase 09.2 (§7.2): a resposta de A é diagnosticada como STALE
+    // (concessão obsoleta), não como falha genérica de aplicação.
+    await expect(promise).rejects.toThrow(/Concessão obsoleta/);
+    expect(useCaptureStore.getState().grantState).toBe("STALE");
     expect(budgetCalls()).toHaveLength(0);
     expect(invoke).not.toHaveBeenCalledWith("capture_start", expect.anything());
     expect(useCaptureStore.getState().session).toBeNull();

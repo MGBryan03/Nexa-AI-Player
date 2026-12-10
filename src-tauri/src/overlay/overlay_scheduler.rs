@@ -38,6 +38,9 @@ pub struct OverlayScheduler {
     /// Slot único de pendência: sempre o snapshot mais recente.
     pending: Option<OverlaySnapshot>,
     last_emit_at: Option<Instant>,
+    /// Instante da PRIMEIRA emissão (Fase 09.2, §11): a taxa observada
+    /// é `emitted / tempo desde a primeira emissão`.
+    first_emit_at: Option<Instant>,
     pub emitted: u64,
     pub coalesced: u64,
 }
@@ -70,7 +73,27 @@ pub fn snapshots_semantically_equal(a: &OverlaySnapshot, b: &OverlaySnapshot) ->
 
 impl OverlayScheduler {
     pub fn new() -> Self {
-        Self { last_emitted: None, pending: None, last_emit_at: None, emitted: 0, coalesced: 0 }
+        Self { last_emitted: None, pending: None, last_emit_at: None, first_emit_at: None, emitted: 0, coalesced: 0 }
+    }
+
+    /// Taxa de atualização OBSERVADA (Fase 09.2, §11): snapshots
+    /// emitidos divididos pelo tempo decorrido desde a primeira emissão.
+    /// `0.0` com menos de duas emissões — uma taxa precisa de um
+    /// intervalo entre duas emissões; um único ponto não mede taxa.
+    /// A frequência configurada (teto) NÃO é a frequência observada: a
+    /// dedução semântica pode emitir menos.
+    pub fn observed_hz(&self, now: Instant) -> f64 {
+        if self.emitted < 2 {
+            return 0.0;
+        }
+        let Some(first) = self.first_emit_at else {
+            return 0.0;
+        };
+        let elapsed = now.duration_since(first).as_secs_f64();
+        if elapsed <= 0.0 {
+            return 0.0;
+        }
+        self.emitted as f64 / elapsed
     }
 
     /// Intervalo mínimo entre emissões para a frequência dada.
@@ -147,6 +170,9 @@ impl OverlayScheduler {
             }
         }
         self.last_emit_at = Some(now);
+        if self.first_emit_at.is_none() {
+            self.first_emit_at = Some(now);
+        }
         self.last_emitted = Some(pending.clone());
         self.emitted += 1;
         Some(pending)
@@ -177,6 +203,7 @@ impl OverlayScheduler {
         self.pending = None;
         self.last_emitted = None;
         self.last_emit_at = None;
+        self.first_emit_at = None;
     }
 }
 

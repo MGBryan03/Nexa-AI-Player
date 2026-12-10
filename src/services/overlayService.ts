@@ -10,8 +10,11 @@ import {
   OverlayDiagnosticsSchema,
   OverlayEventPayloadSchema,
   OverlayGeometrySchema,
+  OverlayGrantOutcomeSchema,
   OverlayPositionRequestSchema,
+  OverlayRequestAdmissionResponseSchema,
   OverlaySessionInfoSchema,
+  OverlaySetResourceBudgetResponseSchema,
   OverlaySnapshotSchema,
   OverlayStatusSchema,
 } from "@/shared/overlayContracts";
@@ -35,10 +38,11 @@ import type {
 /**
  * Fase 09 — Overlay Manager (seção 19).
  *
- * Os doze comandos IPC (`overlay_get_capabilities`, `overlay_start`,
- * `overlay_stop`, `overlay_show`, `overlay_hide`, `overlay_set_mode`,
- * `overlay_get_status`, `overlay_get_config`, `overlay_update_config`,
- * `overlay_set_position`, `overlay_get_snapshot`,
+ * Os comandos IPC (`overlay_get_capabilities`, `overlay_request_admission`,
+ * `overlay_cancel_admission`, `overlay_set_resource_budget`,
+ * `overlay_start`, `overlay_stop`, `overlay_show`, `overlay_hide`,
+ * `overlay_set_mode`, `overlay_get_status`, `overlay_get_config`,
+ * `overlay_update_config`, `overlay_set_position`, `overlay_get_snapshot`,
  * `overlay_get_diagnostics`) são os únicos pontos de entrada do Overlay
  * Manager, mais `overlay_get_authorization_identity` (identidade de
  * autorização vigente, espelho de `vision_get_capture_identity` da Fase
@@ -107,6 +111,71 @@ export const overlayService = {
     invokeOverlayCommand("overlay_get_capabilities", {}, OverlayCapabilitiesSchema),
 
   /**
+   * Solicita uma tentativa de admissão (Fase 09.2, §8.2): o Admission ID
+   * devolvido vincula a concessão pré-sessão (via `setResourceBudget`) e
+   * o início (via `start`). Só existe UMA tentativa pendente por vez.
+   */
+  requestAdmission: (windowId: string, authorized: boolean): Promise<string> => {
+    assertWindowId(windowId);
+    if (!authorized) {
+      return Promise.reject(
+        new OverlayContractError(
+          "overlay_request_admission",
+          "a admissão exige autorização explícita do usuário para a origem",
+        ),
+      );
+    }
+    return invokeOverlayCommand(
+      "overlay_request_admission",
+      { window_id: windowId, authorized },
+      OverlayRequestAdmissionResponseSchema,
+    ).then((res) => res.admission_id);
+  },
+
+  /**
+   * Cancela uma tentativa de admissão pendente (Fase 09.2, §8.2): a
+   * reserva negociada para a tentativa é invalidada.
+   */
+  cancelAdmission: (admissionId: string): Promise<void> =>
+    invokeOverlayCommand(
+      "overlay_cancel_admission",
+      { admission_id: admissionId },
+      NativeAckSchema,
+    ),
+
+  /**
+   * Concessão de recursos do consumidor `floating_overlay` (Fase 09.2,
+   * §8.2): informa ao Rust o orçamento concedido pelo Resource Registry
+   * (ou o fallback local explícito). O resultado é EXPLÍCITO
+   * (`applied` / `discarded` / `rejected`) — descarte ou rejeição nunca
+   * parecem sucesso.
+   */
+  setResourceBudget: (budget: {
+    ram_bytes?: number | null;
+    vram_bytes?: number | null;
+    session_id?: string | null;
+    session_generation?: number | null;
+    budget_revision?: number | null;
+    backend_session_id?: string | null;
+    admission_id?: string | null;
+    local_fallback?: boolean;
+  }): Promise<{ outcome: z.infer<typeof OverlayGrantOutcomeSchema>; grant_state: string }> =>
+    invokeOverlayCommand(
+      "overlay_set_resource_budget",
+      {
+        ram_bytes: budget.ram_bytes ?? null,
+        vram_bytes: budget.vram_bytes ?? null,
+        session_id: budget.session_id ?? null,
+        session_generation: budget.session_generation ?? null,
+        budget_revision: budget.budget_revision ?? null,
+        backend_session_id: budget.backend_session_id ?? null,
+        admission_id: budget.admission_id ?? null,
+        local_fallback: budget.local_fallback ?? false,
+      },
+      OverlaySetResourceBudgetResponseSchema,
+    ),
+
+  /**
    * Inicia uma sessão de overlay associada a uma origem explicitamente
    * autorizada (seção 10). Sem autorização explícita ou sem janela, o
    * início é rejeitado AQUI, antes de qualquer IPC — nunca se cria
@@ -114,17 +183,28 @@ export const overlayService = {
    * do IPC; configuração inválida é rejeitada sem tocar o backend.
    * Dois starts simultâneos são deduplicados na store (single-flight);
    * o Rust é a fonte de verdade e rejeita a segunda sessão ativa.
+   *
+   * Fase 09.2 (§8.2): o início de produção exige o Admission ID da
+   * tentativa registrada por `requestAdmission` — sem ele, o Rust
+   * recusa a criação (a concessão pré-sessão é transferida no início).
    */
   start: async (
     windowId: string,
     config: OverlayConfig | null,
     authorized: boolean,
+    admissionId: string,
   ): Promise<OverlaySessionInfo> => {
     assertWindowId(windowId);
     if (!authorized) {
       throw new OverlayContractError(
         "overlay_start",
         "o overlay exige autorização explícita do usuário para a origem",
+      );
+    }
+    if (typeof admissionId !== "string" || admissionId.trim() === "") {
+      throw new OverlayContractError(
+        "overlay_start",
+        "o início exige admission_id (solicite overlay_request_admission antes)",
       );
     }
     if (config !== null) {
@@ -138,7 +218,7 @@ export const overlayService = {
     }
     return invokeOverlayCommand(
       "overlay_start",
-      { window_id: windowId, config, authorized },
+      { window_id: windowId, config, authorized, admission_id: admissionId },
       OverlaySessionInfoSchema,
     );
   },

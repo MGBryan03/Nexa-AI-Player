@@ -13,6 +13,7 @@ from app.schemas.resources import (
     ResourceProfilesResponse,
     ResourceStatusResponse,
     ResourceWorkloadsResponse,
+    FloatingOverlayStateRequest,
     VisualCaptureStateRequest,
 )
 from app.services.resources import resource_manager
@@ -83,6 +84,33 @@ async def update_visual_capture_state(payload: VisualCaptureStateRequest) -> Con
         session_id=payload.session_id,
         # Fase 08.3 (item 10): VRAM estimada (nunca 0 como "sem consumo")
         # e geração da sessão (descarte de transição atrasada).
+        vram_estimated=payload.vram_estimated,
+        session_generation=payload.session_generation,
+    )
+
+
+@router.post(
+    "/consumers/floating_overlay/state",
+    response_model=ConsumerModuleEntry,
+    dependencies=[Depends(require_session_token)],
+)
+async def update_floating_overlay_state(payload: FloatingOverlayStateRequest) -> ConsumerModuleEntry:
+    """Atualiza o estado do consumidor ``floating_overlay`` (P3) no Resource
+    Registry (Fase 09.2, §8).
+
+    Chamado pelo frontend quando o estado da sessão de overlay muda. As
+    regras são as mesmas da captura (admissão desde INITIALIZING,
+    retenção em SUSPENDED, liberação em ENDED, descarte de transições
+    atrasadas, revisão monotônica da concessão), com rastreador próprio:
+    a concessão da captura NUNCA financia o overlay. Estado inválido
+    retorna 422 (validação Pydantic); sem o token de sessão local
+    (``X-Nexa-Token``) retorna 401.
+    """
+    return await resource_manager.update_floating_overlay(
+        state=payload.state.value,
+        ram_mb=payload.ram_mb,
+        vram_mb=payload.vram_mb,
+        session_id=payload.session_id,
         vram_estimated=payload.vram_estimated,
         session_generation=payload.session_generation,
     )

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod backend_bridge;
+mod benchmark_export;
 use crate::storage::ErrorCode;
 use backend_bridge::{BackendBridge, BackendBridgeSnapshot, BackendLogEntry, ConnectionState};
 mod capture;
@@ -685,27 +686,17 @@ fn capture_set_resource_budget(
     // Fase 08.5 (item 7): `admission_id` vincula a concessão pré-sessão
     // à tentativa única de admissão negociada antes de `capture_start`.
     //
-    // Fase 09.1 (§9) — POR QUE esta concessão NÃO é repassada ao
-    // overlay: ela pertence ao consumidor `visual_capture`, não ao
+    // Fase 09.2 (§8) — esta concessão NÃO é repassada ao overlay:
+    // ela pertence ao consumidor `visual_capture`, não ao
     // `floating_overlay` (estimativa própria de 50 MiB). Repassar o
     // orçamento da captura como se fosse do overlay seria afirmar um
     // orçamento que o Resource Engine nunca concedeu a ele. A entrega
-    // da concessão do overlay está PENDENTE e exige, nesta ordem:
-    // (1) o Resource Engine (Python) conceder orçamento ao consumidor
-    // `overlay` — hoje `PLANNED_NOT_IMPLEMENTED`, `granted_ram_mb=0.0`
-    // (`backend/app/services/resources/resource_registry.py`) — e
-    // resolver a divergência de identidade (Python: `overlay`, P2;
-    // Rust: `floating_overlay`, P3, `overlay_resource.rs`);
-    // (2) o frontend encaminhar essa concessão (hoje só encaminha a
-    // de `visual_capture`, via `toBudgetGrant` em `useCaptureStore.ts`)
-    // por um comando IPC próprio (`overlay_set_resource_budget`),
-    // com as mesmas garantias de identidade da Fase 08.4/08.5
-    // (revisão + sessão do backend) — decisão de protocolo/IPC do
-    // Miguel, NÃO inventada aqui. O lado Rust já está pronto:
-    // `OverlayManager::set_granted_budget` é o receptor e
-    // `try_reserve()` barra a criação quando a concessão conhecida é
-    // insuficiente; sem concessão conhecida, vale o teto de referência
-    // de 100 MiB (mesmo padrão do Capture Manager).
+    // da concessão do overlay tem canal próprio
+    // (`overlay_set_resource_budget`, abaixo), com as mesmas garantias
+    // de identidade da Fase 08.4/08.5 (revisão + sessão do backend +
+    // tentativa de admissão) e identidade definitiva `floating_overlay`
+    // P3 nos dois lados (Python: `resource_registry.py`; Rust:
+    // `overlay_resource.rs`).
     let budget = crate::capture::ResourceBudget {
         ram_bytes,
         vram_bytes,
@@ -875,6 +866,34 @@ fn register_overlay_window_event_listeners(app: &tauri::AppHandle, overlay: Arc<
             manager.on_window_event(event.clone(), window_id);
         });
     }
+    // Captura associada (§10.4, Fase 09.2): pausa/retomada/encerramento
+    // da captura chegam por evento — o tick continua como reconciliação
+    // periódica, não como único caminho. `state-changed` carrega o
+    // estado SCREAMING da captura no payload (`PAUSED`/`CAPTURING`).
+    {
+        let manager = overlay.clone();
+        app.listen("capture://session-ended", move |_ev| {
+            manager.on_capture_event(OverlaySourceEvent::CaptureEnded);
+        });
+    }
+    {
+        let manager = overlay.clone();
+        app.listen("capture://source-lost", move |_ev| {
+            manager.on_capture_event(OverlaySourceEvent::CaptureEnded);
+        });
+    }
+    {
+        let manager = overlay.clone();
+        app.listen("capture://state-changed", move |ev| {
+            let payload: serde_json::Value = serde_json::from_str(ev.payload()).unwrap_or(serde_json::Value::Null);
+            let state = payload.get("state").and_then(|v| v.as_str()).unwrap_or("");
+            match state {
+                "PAUSED" => manager.on_capture_event(OverlaySourceEvent::CapturePaused),
+                "CAPTURING" => manager.on_capture_event(OverlaySourceEvent::CaptureResumed),
+                _ => {}
+            }
+        });
+    }
     // Seleção: só importa quando a seleção SE AFASTA da nossa origem —
     // quando a nova seleção É a nossa janela, nada acontece.
     {
@@ -935,6 +954,7 @@ async fn overlay_start(
     window_id: String,
     authorized: bool,
     config: Option<Value>,
+    admission_id: Option<String>,
 ) -> NativeResult<Value> {
     check_main(&window)?;
     ready(&runtime)?;
@@ -944,13 +964,103 @@ async fn overlay_start(
     if window_id.trim().is_empty() {
         return Err(NativeError::invalid("Identificador da janela não pode estar vazio."));
     }
+    // Fase 09.2 (§8.2): o início de produção exige a tentativa de
+    // admissão registrada por `overlay_request_admission` — sem ela,
+    // não há criação de janela (a concessão pré-sessão é transferida
+    // no início; sem concessão conhecida, a criação é recusada).
+    let admission_id = admission_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| NativeError::invalid("overlay_start exige admission_id (solicite overlay_request_admission antes)."))?;
     let (cur_req, _) = manager.get_config();
     let parsed_cfg = match config {
         Some(v) if !v.is_null() => Some(crate::overlay::overlay_ipc_adapter::config_from_ipc(&v, &cur_req).map_err(overlay_error)?),
         _ => None,
     };
-    let session = manager.start(&window_id, authorized, parsed_cfg).map_err(overlay_error)?;
+    let session = manager
+        .start_with_admission(&admission_id, &window_id, authorized, parsed_cfg)
+        .map_err(overlay_error)?;
     Ok(crate::overlay::overlay_ipc_adapter::session_to_ipc(&session))
+}
+
+/// Solicita uma tentativa de admissão do overlay (Fase 09.2, §8.2).
+/// Devolve o Admission ID a ser usado em `overlay_set_resource_budget`
+/// (concessão pré-sessão) e em `overlay_start`.
+#[tauri::command]
+fn overlay_request_admission(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::overlay::OverlayManager>>,
+    window_id: String,
+    authorized: bool,
+) -> NativeResult<Value> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    let admission_id = manager.request_admission(&window_id, authorized).map_err(overlay_error)?;
+    Ok(json!({ "admission_id": admission_id, "window_id": window_id }))
+}
+
+/// Cancela uma tentativa de admissão pendente (Fase 09.2, §8.2): a
+/// reserva negociada para a tentativa é invalidada.
+#[tauri::command]
+fn overlay_cancel_admission(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::overlay::OverlayManager>>,
+    admission_id: String,
+) -> NativeResult<Value> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    manager.cancel_admission(&admission_id).map_err(overlay_error)?;
+    Ok(json!({ "ok": true, "admission_id": admission_id }))
+}
+
+/// Concessão de recursos do consumidor `floating_overlay` (Fase 09.2,
+/// §8.2 — mesmo padrão de `capture_set_resource_budget`, com as mesmas
+/// garantias de identidade: `backend_session_id` + sessão com geração,
+/// ou tentativa de admissão; revisão ordenada quando presente).
+/// `local_fallback: true` declara o fallback local explícito (backend
+/// indisponível): o teto de referência vale como limite, marcado como
+/// `LOCAL_FALLBACK` — nunca como concessão negociada. O resultado é
+/// EXPLÍCITO (`applied` / `discarded` / `rejected`): descarte ou
+/// rejeição nunca parecem sucesso.
+#[tauri::command]
+fn overlay_set_resource_budget(
+    window: tauri::WebviewWindow,
+    runtime: State<'_, Runtime>,
+    manager: State<'_, Arc<crate::overlay::OverlayManager>>,
+    ram_bytes: Option<u64>,
+    vram_bytes: Option<u64>,
+    session_id: Option<String>,
+    session_generation: Option<u64>,
+    budget_revision: Option<u64>,
+    backend_session_id: Option<String>,
+    admission_id: Option<String>,
+    local_fallback: Option<bool>,
+) -> NativeResult<Value> {
+    check_main(&window)?;
+    ready(&runtime)?;
+    let budget = crate::overlay::overlay_resource::OverlayGrantBudget {
+        ram_bytes,
+        vram_bytes,
+        identity: crate::overlay::overlay_resource::OverlayGrantIdentity {
+            backend_session_id,
+            budget_revision,
+            admission_id,
+            session_id,
+            session_generation,
+        },
+        local_fallback: local_fallback.unwrap_or(false),
+    };
+    let outcome = manager.set_granted_budget(budget).map_err(overlay_error)?;
+    let outcome_str = match outcome {
+        crate::overlay::overlay_resource::OverlayGrantOutcome::Applied => "applied",
+        crate::overlay::overlay_resource::OverlayGrantOutcome::Discarded => "discarded",
+        crate::overlay::overlay_resource::OverlayGrantOutcome::Rejected => "rejected",
+    };
+    Ok(json!({
+        "outcome": outcome_str,
+        "grant_state": manager.get_diagnostics().consumer.grant_state,
+    }))
 }
 
 #[tauri::command]
@@ -1070,7 +1180,10 @@ fn overlay_get_snapshot(
 ) -> NativeResult<Value> {
     check_overlay_reader(&window)?;
     ready(&runtime)?;
-    manager.tick();
+    // Fase 09.2 (§10.2): consulta e produção são separadas — esta
+    // função NUNCA constrói por conta própria nem dispara o tick: serve
+    // o cache autorizado (ou indisponibilidade). A produção de
+    // snapshots é do tick/agendador.
     let snap = manager
         .get_snapshot()
         .ok_or_else(|| NativeError::invalid("Nenhum snapshot de overlay disponível."))?;
@@ -1155,8 +1268,20 @@ fn main() {
                 overlay_manager.set_prefs_path(path);
             }
             overlay_manager.load_prefs();
+            // Fase 09.2 (§8.2): o Overlay Manager valida as concessões
+            // contra a instância do backend VIGENTE e exige identidade
+            // COMPLETA das concessões no caminho de produção — mesmo
+            // padrão do Capture Manager (Fase 08.6, item 7).
+            overlay_manager.set_require_full_grant_identity(true);
             app.manage(overlay_manager.clone());
             overlay_manager.start_background_tasks();
+            // Fase 09.2 (§12.3): exportador local de diagnóstico para o
+            // benchmark — só ativa com NEXA_BENCHMARK_EXPORT=1.
+            benchmark_export::maybe_start_benchmark_export(
+                capture_manager.clone(),
+                overlay_manager.clone(),
+                &app.handle().clone(),
+            );
             // Fase 09.1 (§14): eventos do Window Manager chegam ao
             // overlay em produção — a detecção não depende só do tick.
             register_overlay_window_event_listeners(&app.handle().clone(), overlay_manager.clone());
@@ -1182,6 +1307,9 @@ fn main() {
             vision_commands::vision_apply_resource_state,
             vision_commands::vision_set_resource_budget,
             overlay_get_capabilities,
+            overlay_request_admission,
+            overlay_cancel_admission,
+            overlay_set_resource_budget,
             overlay_start,
             overlay_stop,
             overlay_show,

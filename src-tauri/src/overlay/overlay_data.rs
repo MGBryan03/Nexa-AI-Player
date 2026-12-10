@@ -55,6 +55,19 @@ pub trait OverlaySources: Send + Sync + std::fmt::Debug {
     fn backend_telemetry_stale(&self) -> bool {
         self.telemetry_unavailable()
     }
+    /// ID da sessão vigente do backend (Fase 09.2, §8.2): a instância
+    /// concedente da concessão. `None` sem bridge conectado — sem ele,
+    /// a validação de instância do backend é ignorada (não se pode
+    /// confirmar a instância), nunca presumida. Padrão: `None`.
+    fn current_backend_session_id(&self) -> Option<String> {
+        None
+    }
+    /// Quantas leituras NATIVAS de hardware foram realizadas (Fase 09.2,
+    /// §11): leituras do cache do backend NÃO contam — só a coleta
+    /// nativa (`read_windows_live_hardware`). Padrão: 0.
+    fn native_hardware_reads(&self) -> u64 {
+        0
+    }
 }
 
 /// Fontes vivas: Window Manager + Capture Manager + Backend Bridge.
@@ -72,6 +85,8 @@ pub struct LiveOverlaySources {
     bridge: Option<Arc<BackendBridge>>,
     /// Proveniência da última coleta de hardware (§17).
     last_hardware_provenance: std::sync::Mutex<Option<&'static str>>,
+    /// Leituras nativas de hardware realizadas (Fase 09.2, §11).
+    native_hardware_reads: std::sync::atomic::AtomicU64,
 }
 
 impl LiveOverlaySources {
@@ -80,7 +95,7 @@ impl LiveOverlaySources {
         capture: Arc<CaptureManager>,
         bridge: Option<Arc<BackendBridge>>,
     ) -> Self {
-        Self { windows, capture, bridge, last_hardware_provenance: std::sync::Mutex::new(None) }
+        Self { windows, capture, bridge, last_hardware_provenance: std::sync::Mutex::new(None), native_hardware_reads: std::sync::atomic::AtomicU64::new(0) }
     }
 
     /// Hardware SÓ da telemetria do backend (sem fallback nativo):
@@ -390,6 +405,9 @@ impl OverlaySources for LiveOverlaySources {
             return bridge_hw;
         }
         let native = read_windows_live_hardware();
+        // Fase 09.2 (§11): cada coleta nativa realmente executada conta
+        // — leituras do cache do backend não contam.
+        self.native_hardware_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Proveniência: "native" só quando a coleta nativa realmente
         // forneceu dados; sem ela, os dados são do cache do backend.
         let provenance = match (&bridge_hw, &native) {
@@ -434,6 +452,14 @@ impl OverlaySources for LiveOverlaySources {
             Some(bridge) => bridge.snapshot().telemetry_stale,
             None => true,
         }
+    }
+
+    fn current_backend_session_id(&self) -> Option<String> {
+        self.bridge.as_ref().and_then(|bridge| bridge.current_backend_session_id())
+    }
+
+    fn native_hardware_reads(&self) -> u64 {
+        self.native_hardware_reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

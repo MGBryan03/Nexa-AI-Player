@@ -11,6 +11,7 @@ import {
   ProfileSelectRequestSchema,
   ConsumerModuleEntrySchema,
   VisualCaptureStateRequestSchema,
+  FloatingOverlayStateRequestSchema,
   isTauriRuntime,
 } from "@/shared/backendBridge";
 import type { z } from "zod";
@@ -180,6 +181,38 @@ export const resourcesApi = {
         session_generation: payload.session_generation ?? null,
       },
       VisualCaptureStateRequestSchema,
+      ConsumerModuleEntrySchema,
+    ),
+
+  /**
+   * Fase 09.2 (§8) — informa ao Resource Registry o estado real da
+   * sessão de overlay, para o registro acompanhar a sessão (inativa,
+   * inicializando, ativa, suspensa, encerrada) em vez de ficar fixo em
+   * PLANNED/0 MB. O overlay negocia como consumidor P3 próprio
+   * (`floating_overlay`) — a concessão da captura NUNCA financia o
+   * overlay. O token de sessão nunca sai do Rust: a chamada passa pelo
+   * `backend_post` autenticado. Falha aqui nunca quebra o overlay — quem
+   * chama ignora o erro e cai no fallback local explícito.
+   */
+  reportFloatingOverlayState: (payload: {
+    state: VisualCaptureState;
+    ram_mb?: number;
+    vram_mb?: number;
+    session_id?: string | null;
+    vram_estimated?: boolean;
+    session_generation?: number | null;
+  }): Promise<ConsumerModuleEntry> =>
+    requestPost(
+      `${R}/consumers/floating_overlay/state`,
+      {
+        state: payload.state,
+        ram_mb: payload.ram_mb ?? 0,
+        vram_mb: payload.vram_mb ?? 0,
+        session_id: payload.session_id ?? null,
+        vram_estimated: payload.vram_estimated ?? false,
+        session_generation: payload.session_generation ?? null,
+      },
+      FloatingOverlayStateRequestSchema,
       ConsumerModuleEntrySchema,
     ),
 };

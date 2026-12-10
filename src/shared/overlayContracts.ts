@@ -25,7 +25,7 @@ import type {
   OverlayStatus,
 } from "@/types/overlay";
 
-export const OVERLAY_CONTRACT_VERSION = "0.9.1" as const;
+export const OVERLAY_CONTRACT_VERSION = "0.9.2" as const;
 
 export const OverlayContractVersionSchema = z.literal(OVERLAY_CONTRACT_VERSION);
 
@@ -269,6 +269,18 @@ export const OverlayDiagnosticsSchema = z.object({
   telemetry_stale: z.boolean(),
   snapshot_age_ms: z.number().nonnegative().nullable(),
   events_discarded: z.number().int().nonnegative(),
+  // Fase 09.2 (§11): contadores reais do agendador/consulta — construídos
+  // ≠ emitidos (a dedução semântica pode emitir menos que a frequência
+  // configurada). Opcionais para compatibilidade com fixtures antigas.
+  snapshots_built: z.number().int().nonnegative().optional(),
+  snapshots_emitted: z.number().int().nonnegative().optional(),
+  snapshots_coalesced: z.number().int().nonnegative().optional(),
+  cache_hits: z.number().int().nonnegative().optional(),
+  native_hardware_reads: z.number().int().nonnegative().optional(),
+  rejected_snapshots: z.number().int().nonnegative().optional(),
+  authorization_checks: z.number().int().nonnegative().optional(),
+  configured_update_hz: z.number().nullable().optional(),
+  observed_update_hz: z.number().nullable().optional(),
   // Fase 09.1 (§11, §19): posição validada, estado do encerramento e
   // timeouts de join. Opcionais para compatibilidade com fixtures antigas.
   geometry_validated: z.boolean().optional(),
@@ -280,6 +292,27 @@ export const OverlayDiagnosticsSchema = z.object({
   effective_update_hz: z.number().nullable(),
   revision: z.number().int().nonnegative(),
 });
+
+// Fase 09.2 (§8.2): resultado explícito da aplicação de uma concessão
+// do overlay — descarte ou rejeição nunca parecem sucesso.
+export const OverlayGrantOutcomeSchema = z.enum(["applied", "discarded", "rejected"]);
+export type OverlayGrantOutcome = z.infer<typeof OverlayGrantOutcomeSchema>;
+
+export const OverlaySetResourceBudgetResponseSchema = z.object({
+  outcome: OverlayGrantOutcomeSchema,
+  grant_state: z.enum(["UNKNOWN", "NEGOTIATED", "LOCAL_FALLBACK"]),
+});
+export type OverlaySetResourceBudgetResponse = z.infer<
+  typeof OverlaySetResourceBudgetResponseSchema
+>;
+
+export const OverlayRequestAdmissionResponseSchema = z.object({
+  admission_id: z.string().min(1),
+  window_id: z.string().min(1),
+});
+export type OverlayRequestAdmissionResponse = z.infer<
+  typeof OverlayRequestAdmissionResponseSchema
+>;
 
 export const OverlayAuthorizationIdentitySchema = z.object({
   overlay_session_id: z.string().min(1),

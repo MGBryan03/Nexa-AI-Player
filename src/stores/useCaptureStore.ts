@@ -99,6 +99,25 @@ export interface CaptureStoreState {
    */
   pendingAdmissionId: string | null;
 
+  /**
+   * Fase 09.2 (§7.2) — estado da negociação da concessão da captura:
+   * UNKNOWN (nenhuma negociação), PENDING (negociando), NEGOTIATED
+   * (concessão real aplicada), LOCAL_FALLBACK (backend indisponível —
+   * política local conservadora, nunca apresentada como concessão real),
+   * REJECTED (concessão recusada/descartada), STALE (resposta obsoleta
+   * de backend anterior ou revisão menor), UNAVAILABLE (backend
+   * indisponível e sem fallback aplicável). Um limite local nunca é
+   * apresentado como concessão real.
+   */
+  grantState:
+    | "UNKNOWN"
+    | "PENDING"
+    | "NEGOTIATED"
+    | "LOCAL_FALLBACK"
+    | "REJECTED"
+    | "STALE"
+    | "UNAVAILABLE";
+
   applyCaptureEvent: (payload: CaptureEventPayload) => void;
   refreshAll: () => Promise<void>;
   refreshDiagnostics: () => Promise<void>;
@@ -699,6 +718,9 @@ async function negotiateCaptureStart(
   }
   if (entry === null) {
     // Backend indisponível: política local conservadora, sem concessão.
+    // Estado LOCAL_FALLBACK (§7.2): o limite local nunca é apresentado
+    // como concessão real.
+    useCaptureStore.setState({ grantState: "LOCAL_FALLBACK" });
     return {
       config: degradedCaptureConfig(),
       grant: null,
@@ -708,6 +730,23 @@ async function negotiateCaptureStart(
     };
   }
   const grant = toBudgetGrant(entry, admissionId, originBackendSessionId);
+  // Concessão obsoleta (§7.2): de backend anterior (a instância corrente
+  // mudou depois do envio) ou com revisão menor que a última aplicada do
+  // mesmo backend — resposta atrasada, nunca aplicada.
+  if (
+    isGrantFromStaleBackend(grant, backendSessionId()) ||
+    isStaleBudgetGrant(grant, lastAppliedBudgetIdentity)
+  ) {
+    useCaptureStore.setState({ grantState: "STALE" });
+    return {
+      config: null,
+      grant: null,
+      reserved: true,
+      admissionId,
+      refusedReason:
+        "Concessão obsoleta: o backend reiniciou ou a revisão é menor que a última aplicada — negociação recusada.",
+    };
+  }
   if (grantCovers(grant, estimate)) {
     return { config: requested, grant, refusedReason: null, reserved: true, admissionId };
   }
@@ -731,6 +770,7 @@ async function negotiateCaptureStart(
   if (degradedEntry === null) {
     // O backend caiu no meio da negociação: política local conservadora.
     // A primeira reserva (INITIALIZING) continua valendo — há reserva.
+    useCaptureStore.setState({ grantState: "LOCAL_FALLBACK" });
     return {
       config: degraded,
       grant: null,
@@ -740,6 +780,20 @@ async function negotiateCaptureStart(
     };
   }
   const degradedGrant = toBudgetGrant(degradedEntry, admissionId, degradedOriginBackendSessionId);
+  if (
+    isGrantFromStaleBackend(degradedGrant, backendSessionId()) ||
+    isStaleBudgetGrant(degradedGrant, lastAppliedBudgetIdentity)
+  ) {
+    useCaptureStore.setState({ grantState: "STALE" });
+    return {
+      config: null,
+      grant: null,
+      reserved: true,
+      admissionId,
+      refusedReason:
+        "Concessão obsoleta: o backend reiniciou ou a revisão é menor que a última aplicada — negociação recusada.",
+    };
+  }
   if (grantCovers(degradedGrant, degradedEstimate)) {
     return {
       config: degraded,
@@ -872,7 +926,11 @@ function applyGrantedBudget(
       now.session.session_id === expectedSessionId &&
       now.session.generation === expectedGeneration
     );
-  }).catch(() => {});
+  })
+    .then((applied) => {
+      if (applied) useCaptureStore.setState({ grantState: "NEGOTIATED" });
+    })
+    .catch(() => {});
 }
 
 /**
@@ -977,6 +1035,7 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
   error: null,
   revision: 0,
   pendingAdmissionId: null,
+  grantState: "UNKNOWN",
 
   applyCaptureEvent: (payload) => {
     const state = get();
@@ -1227,6 +1286,7 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
         // nativas da janela selecionada; (2) estimativa do Rust; (3)
         // INITIALIZING no Resource Registry com a estimativa; (4) concessão
         // aplicada ao Rust com identidade; (5) SÓ ENTÃO o IPC de início.
+        set({ grantState: "PENDING" });
         const negotiation = await negotiateCaptureStart(requested, native, admissionId as string);
         reservationMade = negotiation.reserved;
         // Início cancelado durante a negociação (o usuário chamou
@@ -1240,7 +1300,13 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
         if (negotiation.config === null) {
           const reason =
             negotiation.refusedReason ?? "Orçamento insuficiente para iniciar a captura.";
-          set({ actionBusy: false, error: reason });
+          // A negociação já marcou STALE quando a recusa foi por
+          // concessão obsoleta; nos demais casos, a recusa é REJECTED.
+          set((prev) => ({
+            actionBusy: false,
+            error: reason,
+            grantState: prev.grantState === "STALE" ? "STALE" : "REJECTED",
+          }));
           throw new Error(reason);
         }
         admittedConfig = negotiation.config;
@@ -1252,9 +1318,10 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
             // segura — recusa o início e libera a reserva.
             const reason =
               "Não foi possível aplicar o orçamento concedido ao Capture Manager; início recusado.";
-            set({ actionBusy: false, error: reason });
+            set({ actionBusy: false, error: reason, grantState: "REJECTED" });
             throw new Error(reason);
           }
+          set({ grantState: "NEGOTIATED" });
         }
         // Fase 08.6 (item 6) — re-verificação do cancelamento no
         // intervalo entre a aplicação da concessão e a chamada de início:
@@ -1366,6 +1433,7 @@ export const useCaptureStore = create<CaptureStoreState>((set, get) => ({
         previewSequence: 0,
         previewConfigGeneration: 0,
         actionBusy: false,
+        grantState: "UNKNOWN",
       });
       // Encerrou: libera a reserva no registro (ENDED). Se o evento
       // `session-ended` já reportou, a chave dedupada evita o POST duplo.

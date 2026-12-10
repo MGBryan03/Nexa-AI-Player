@@ -336,6 +336,18 @@ export interface OverlayDiagnostics {
   scale_factor: number | null;
   /** Frequência efetiva de atualização (Hz); `null` quando indisponível. */
   effective_update_hz: number | null;
+  /** Fase 09.2 (§11): contadores reais do agendador/consulta. */
+  snapshots_built?: number | undefined;
+  snapshots_emitted?: number | undefined;
+  snapshots_coalesced?: number | undefined;
+  cache_hits?: number | undefined;
+  native_hardware_reads?: number | undefined;
+  rejected_snapshots?: number | undefined;
+  authorization_checks?: number | undefined;
+  /** Fase 09.2 (§11): taxa CONFIGURADA (teto efetivo) em Hz. */
+  configured_update_hz?: number | null | undefined;
+  /** Fase 09.2 (§11): taxa OBSERVADA (emitidos/tempo) em Hz. */
+  observed_update_hz?: number | null | undefined;
   revision: number;
 }
 

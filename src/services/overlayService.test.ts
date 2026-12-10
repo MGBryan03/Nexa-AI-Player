@@ -107,7 +107,7 @@ describe("overlayService", () => {
   it("falha explicitamente fora do runtime Tauri — nunca simula sessão operacional", async () => {
     isTauriMock.mockReturnValue(false);
     await expect(overlayService.getCapabilities()).rejects.toBeInstanceOf(OverlayUnavailableError);
-    await expect(overlayService.start("win-1", null, true)).rejects.toBeInstanceOf(
+    await expect(overlayService.start("win-1", null, true, "ovl-adm-1")).rejects.toBeInstanceOf(
       OverlayUnavailableError,
     );
     await expect(overlayService.getStatus()).rejects.toBeInstanceOf(OverlayUnavailableError);
@@ -116,20 +116,69 @@ describe("overlayService", () => {
   });
 
   it("start exige autorização explícita antes de qualquer IPC", async () => {
-    await expect(overlayService.start("win-1", null, false)).rejects.toBeInstanceOf(
+    await expect(overlayService.start("win-1", null, false, "ovl-adm-1")).rejects.toBeInstanceOf(
       OverlayContractError,
     );
-    await expect(overlayService.start("", null, true)).rejects.toBeInstanceOf(OverlayContractError);
+    await expect(overlayService.start("", null, true, "ovl-adm-1")).rejects.toBeInstanceOf(OverlayContractError);
     expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it("start exige admission_id válido antes de qualquer IPC", async () => {
+    // Fase 09.2 (§8): sem tentativa de admissão não há início — o
+    // Admission ID vincula a concessão pré-sessão ao início.
+    await expect(
+      overlayService.start("win-1", null, true, undefined as unknown as string),
+    ).rejects.toBeInstanceOf(OverlayContractError);
+    await expect(overlayService.start("win-1", null, true, "")).rejects.toBeInstanceOf(
+      OverlayContractError,
+    );
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it("requestAdmission valida e cancela a tentativa", async () => {
+    invokeMock.mockResolvedValueOnce({ admission_id: "ovl-adm-1", window_id: "win-1" });
+    await expect(overlayService.requestAdmission("win-1", true)).resolves.toBe("ovl-adm-1");
+    expect(invokeMock).toHaveBeenCalledWith("overlay_request_admission", {
+      window_id: "win-1",
+      authorized: true,
+    });
+    invokeMock.mockResolvedValueOnce({ ok: true, admission_id: "ovl-adm-1" });
+    await expect(overlayService.cancelAdmission("ovl-adm-1")).resolves.toBeUndefined();
+    expect(invokeMock).toHaveBeenCalledWith("overlay_cancel_admission", {
+      admission_id: "ovl-adm-1",
+    });
+    await expect(overlayService.requestAdmission("win-1", false)).rejects.toBeInstanceOf(
+      OverlayContractError,
+    );
+    await expect(overlayService.cancelAdmission("")).rejects.toBeInstanceOf(OverlayContractError);
+  });
+
+  it("setResourceBudget valida o resultado da concessão", async () => {
+    invokeMock.mockResolvedValueOnce({ outcome: "applied", grant_state: "NEGOTIATED" });
+    await expect(
+      overlayService.setResourceBudget({ ram_bytes: 50 * 1024 * 1024, vram_bytes: 0 }),
+    ).resolves.toEqual({ outcome: "applied", grant_state: "NEGOTIATED" });
+    invokeMock.mockResolvedValueOnce({ outcome: "rejected", grant_state: "UNKNOWN" });
+    await expect(
+      overlayService.setResourceBudget({ ram_bytes: 50 * 1024 * 1024, vram_bytes: 0 }),
+    ).resolves.toEqual({ outcome: "rejected", grant_state: "UNKNOWN" });
+    invokeMock.mockResolvedValueOnce({ outcome: "invalid", grant_state: "UNKNOWN" });
+    await expect(
+      overlayService.setResourceBudget({ ram_bytes: 50 * 1024 * 1024, vram_bytes: 0 }),
+    ).rejects.toBeInstanceOf(OverlayContractError);
+    await expect(overlayService.setResourceBudget({ ram_bytes: -1, vram_bytes: 0 })).rejects.toBeInstanceOf(
+      OverlayContractError,
+    );
   });
 
   it("start com origem válida cria sessão via overlay_start", async () => {
     invokeMock.mockResolvedValueOnce(sampleSession);
-    const res = await overlayService.start("win-1", null, true);
+    const res = await overlayService.start("win-1", null, true, "ovl-adm-1");
     expect(invokeMock).toHaveBeenCalledWith("overlay_start", {
       window_id: "win-1",
       config: null,
       authorized: true,
+      admission_id: "ovl-adm-1",
     });
     expect(res.session_id).toBe("ovl-1");
     expect(res.window_id).toBe("win-1");
@@ -139,7 +188,7 @@ describe("overlayService", () => {
     invokeMock.mockResolvedValueOnce({ state: "INVALID_STATE" });
     await expect(overlayService.getStatus()).rejects.toBeInstanceOf(OverlayContractError);
     invokeMock.mockResolvedValueOnce({ ...sampleSession, generation: -1 });
-    await expect(overlayService.start("win-1", null, true)).rejects.toBeInstanceOf(
+    await expect(overlayService.start("win-1", null, true, "ovl-adm-1")).rejects.toBeInstanceOf(
       OverlayContractError,
     );
   });

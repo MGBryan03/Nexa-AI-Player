@@ -15,6 +15,10 @@ import type {
 const mocks = vi.hoisted(() => ({
   isTauri: vi.fn(() => true),
   getCapabilities: vi.fn(),
+  requestAdmission: vi.fn(),
+  cancelAdmission: vi.fn(),
+  setResourceBudget: vi.fn(),
+  reportFloatingOverlayState: vi.fn(),
   start: vi.fn(),
   stop: vi.fn(),
   show: vi.fn(),
@@ -36,6 +40,21 @@ vi.mock("@/shared/backendBridge", () => ({
   isTauriRuntime: () => mocks.isTauri(),
 }));
 
+vi.mock("@/services/resourcesApi", () => ({
+  resourcesApi: {
+    reportFloatingOverlayState: mocks.reportFloatingOverlayState,
+  },
+}));
+
+vi.mock("@/stores/useBackendStore", () => ({
+  useBackendStore: {
+    getState: () => ({
+      snapshot: { instanceId: "backend-1" },
+      telemetryChain: { backendSessionId: null },
+    }),
+  },
+}));
+
 vi.mock("@/services/overlayService", () => {
   class OverlayContractError extends Error {
     command: string;
@@ -49,6 +68,9 @@ vi.mock("@/services/overlayService", () => {
     OverlayContractError,
     overlayService: {
       getCapabilities: mocks.getCapabilities,
+      requestAdmission: mocks.requestAdmission,
+      cancelAdmission: mocks.cancelAdmission,
+      setResourceBudget: mocks.setResourceBudget,
       start: mocks.start,
       stop: mocks.stop,
       show: mocks.show,
@@ -209,6 +231,10 @@ describe("useOverlayStore", () => {
     mocks.unlisten.mockClear();
     for (const fn of [
       mocks.getCapabilities,
+      mocks.requestAdmission,
+      mocks.cancelAdmission,
+      mocks.setResourceBudget,
+      mocks.reportFloatingOverlayState,
       mocks.start,
       mocks.stop,
       mocks.show,
@@ -233,6 +259,25 @@ describe("useOverlayStore", () => {
       transparent_window: true,
       max_update_hz: 10,
       vision_manager_enabled: false,
+    });
+    mocks.requestAdmission.mockResolvedValue("ovl-adm-1");
+    mocks.cancelAdmission.mockResolvedValue(undefined);
+    mocks.setResourceBudget.mockResolvedValue({ outcome: "applied", grant_state: "NEGOTIATED" });
+    mocks.reportFloatingOverlayState.mockResolvedValue({
+      module_id: "floating_overlay",
+      display_name: "Overlay",
+      planned_phase: "09",
+      implemented: true,
+      operational: false,
+      priority: "P3",
+      state: "INITIALIZING",
+      requested_ram_mb: 50,
+      granted_ram_mb: 50,
+      requested_vram_mb: 0,
+      granted_vram_mb: 0,
+      vram_estimated: false,
+      session_generation: null,
+      budget_revision: 1,
     });
     mocks.start.mockResolvedValue(sampleSession);
     mocks.stop.mockResolvedValue(undefined);
@@ -298,7 +343,102 @@ describe("useOverlayStore", () => {
     expect(state.overlayState).toBe("VISIBLE");
     expect(state.visible).toBe(true);
     expect(state.sourceAvailable).toBe(true);
-    expect(mocks.start).toHaveBeenCalledWith("win-1", defaultOverlayConfig(), true);
+    expect(mocks.requestAdmission).toHaveBeenCalledWith("win-1", true);
+    expect(mocks.start).toHaveBeenCalledWith("win-1", defaultOverlayConfig(), true, "ovl-adm-1");
+    expect(useOverlayStore.getState().grantState).toBe("NEGOTIATED");
+  });
+
+  it("backend indisponível usa o fallback local explícito (LOCAL_FALLBACK)", async () => {
+    // §7.2/§8: o informe INITIALIZING falha → fallback local explícito
+    // é aplicado e o início segue com o teto de referência — nunca
+    // apresentado como concessão real.
+    mocks.reportFloatingOverlayState.mockRejectedValue(new Error("backend fora do ar"));
+    await startSession();
+    const state = useOverlayStore.getState();
+    expect(state.session?.session_id).toBe("ovl-1");
+    expect(state.grantState).toBe("LOCAL_FALLBACK");
+    expect(mocks.setResourceBudget).toHaveBeenCalledWith(
+      expect.objectContaining({ local_fallback: true }),
+    );
+  });
+
+  it("concessão insuficiente recusa o início e invalida a tentativa", async () => {
+    mocks.reportFloatingOverlayState.mockResolvedValue({
+      module_id: "floating_overlay",
+      display_name: "Overlay",
+      planned_phase: "09",
+      implemented: true,
+      operational: false,
+      priority: "P3",
+      state: "INITIALIZING",
+      requested_ram_mb: 50,
+      granted_ram_mb: 30,
+      requested_vram_mb: 0,
+      granted_vram_mb: 0,
+      vram_estimated: false,
+      session_generation: null,
+      budget_revision: 1,
+    });
+    await expect(useOverlayStore.getState().startOverlay("win-1", null, true)).rejects.toThrow(
+      /Orçamento insuficiente/,
+    );
+    expect(mocks.start).not.toHaveBeenCalled();
+    expect(mocks.cancelAdmission).toHaveBeenCalledWith("ovl-adm-1");
+    expect(useOverlayStore.getState().grantState).toBe("REJECTED");
+    expect(useOverlayStore.getState().session).toBeNull();
+  });
+
+  it("concessão obsoleta (revisão menor) recusa o início", async () => {
+    // Primeira negociação aplica a revisão 5; a segunda, com revisão 3
+    // do mesmo backend, é obsoleta (STALE).
+    mocks.reportFloatingOverlayState.mockResolvedValue({
+      module_id: "floating_overlay",
+      display_name: "Overlay",
+      planned_phase: "09",
+      implemented: true,
+      operational: false,
+      priority: "P3",
+      state: "INITIALIZING",
+      requested_ram_mb: 50,
+      granted_ram_mb: 50,
+      requested_vram_mb: 0,
+      granted_vram_mb: 0,
+      vram_estimated: false,
+      session_generation: null,
+      budget_revision: 5,
+    });
+    await startSession();
+    expect(useOverlayStore.getState().grantState).toBe("NEGOTIATED");
+    await useOverlayStore.getState().stopOverlay();
+    mocks.reportFloatingOverlayState.mockResolvedValue({
+      module_id: "floating_overlay",
+      display_name: "Overlay",
+      planned_phase: "09",
+      implemented: true,
+      operational: false,
+      priority: "P3",
+      state: "INITIALIZING",
+      requested_ram_mb: 50,
+      granted_ram_mb: 50,
+      requested_vram_mb: 0,
+      granted_vram_mb: 0,
+      vram_estimated: false,
+      session_generation: null,
+      budget_revision: 3,
+    });
+    await expect(useOverlayStore.getState().startOverlay("win-1", null, true)).rejects.toThrow(
+      /obsoleta/,
+    );
+    expect(useOverlayStore.getState().grantState).toBe("STALE");
+  });
+
+  it("encerrar reporta ENDED ao registro e volta a concessão para UNKNOWN", async () => {
+    await startSession();
+    await useOverlayStore.getState().stopOverlay();
+    expect(mocks.reportFloatingOverlayState).toHaveBeenCalledWith(
+      expect.objectContaining({ state: "ENDED", session_id: "ovl-1", session_generation: 1 }),
+    );
+    expect(useOverlayStore.getState().grantState).toBe("UNKNOWN");
   });
 
   it("dois starts simultâneos criam uma única sessão", async () => {

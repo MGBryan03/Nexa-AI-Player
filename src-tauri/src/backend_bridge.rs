@@ -671,6 +671,19 @@ pub struct ConsumerModuleEntry {
     pub supports_load_reduction: bool,
     #[serde(default = "default_true")]
     pub supports_cancellation: bool,
+    // Fase 09.2 (§7/§8): identidade da concessão, cunhada pelo Resource
+    // Management Engine (Fase 08.4, item 7.2). Sem estes campos o bridge
+    // desserializava a entrada do consumidor e a re-serializava sem
+    // eles — `budget_revision`, `session_generation` e `vram_estimated`
+    // nunca chegavam ao frontend, que precisa deles para ordenar
+    // concessões e descartar transições atrasadas. Todos com `default`
+    // para compatibilidade com respostas antigas.
+    #[serde(default)]
+    pub vram_estimated: bool,
+    #[serde(default)]
+    pub session_generation: Option<u64>,
+    #[serde(default)]
+    pub budget_revision: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -801,6 +814,30 @@ pub struct ResourceStreamSummary {
     #[serde(default)]
     pub scheduler: Option<SchedulerStatsSnapshot>,
 }
+
+/// Corpo de POST /consumers/visual_capture/state (Fase 09.2, §7).
+/// Validado antes do envio: o estado tem de ser um dos cinco do ciclo
+/// de vida da captura; RAM/VRAM nunca negativas; a geração da sessão,
+/// quando informada, ordena transições (descarte de atrasadas).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VisualCaptureStateRequest {
+    pub state: String,
+    #[serde(default)]
+    pub ram_mb: f64,
+    #[serde(default)]
+    pub vram_mb: f64,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub vram_estimated: bool,
+    #[serde(default)]
+    pub session_generation: Option<u64>,
+}
+
+/// Corpo de POST /consumers/floating_overlay/state (Fase 09.2, §8).
+/// Mesmo formato do contrato da captura: o overlay negocia como
+/// consumidor P3 próprio, nunca reutilizando a concessão da captura.
+pub type FloatingOverlayStateRequest = VisualCaptureStateRequest;
 
 /// Corpo de POST /profile/select (e /profile). Validado antes do envio.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2265,7 +2302,7 @@ impl BackendBridge {
             });
         }
         match path {
-            "/api/v1/resources/profile" | "/api/v1/resources/profile/select" | "/api/v1/resources/policies" | "/api/v1/resources/pause" | "/api/v1/resources/resume" => Ok(()),
+            "/api/v1/resources/profile" | "/api/v1/resources/profile/select" | "/api/v1/resources/policies" | "/api/v1/resources/pause" | "/api/v1/resources/resume" | "/api/v1/resources/consumers/visual_capture/state" | "/api/v1/resources/consumers/floating_overlay/state" => Ok(()),
             _ => Err(BackendDiagnosticIssue {
                 code: "ENDPOINT_NOT_ALLOWED".into(),
                 severity: "error".into(),
@@ -2425,6 +2462,36 @@ impl BackendBridge {
                 }
                 Ok(())
             }
+            // Fase 09.2 (§7/§8): o contrato da negociação de estado de
+            // consumidor é validado AQUI, antes do envio — estado do
+            // ciclo de vida, valores não negativos e geração presente
+            // quando informada. Sem esta validação, um corpo inválido
+            // chegaria ao Python (422) ou, pior, uma transição
+            // malformada seria aceita.
+            "/api/v1/resources/consumers/visual_capture/state"
+            | "/api/v1/resources/consumers/floating_overlay/state" => {
+                let Some(payload) = body else {
+                    return Err(invalid(
+                        "POST de estado de consumidor exige corpo JSON com 'state'.".into(),
+                    ));
+                };
+                let req: VisualCaptureStateRequest = serde_json::from_value(payload.clone())
+                    .map_err(|e| invalid(format!("Corpo de estado de consumidor inválido: {e}")))?;
+                if !["INACTIVE", "INITIALIZING", "ACTIVE", "SUSPENDED", "ENDED"]
+                    .contains(&req.state.as_str())
+                {
+                    return Err(invalid(format!(
+                        "'state' deve ser INACTIVE, INITIALIZING, ACTIVE, SUSPENDED ou ENDED, recebido '{}'.",
+                        req.state
+                    )));
+                }
+                if req.ram_mb < 0.0 || req.vram_mb < 0.0 {
+                    return Err(invalid(
+                        "'ram_mb' e 'vram_mb' devem ser maiores ou iguais a zero.".into(),
+                    ));
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -2485,6 +2552,17 @@ impl BackendBridge {
             }
             "/api/v1/resources/policies" => {
                 serde_json::to_value(resp.json::<ResourcePolicyConfig>().await.map_err(contract_err)?)
+            }
+            // Fase 09.2 (§7/§8): a resposta da negociação de estado de
+            // consumidor é a entrada do consumidor no registro —
+            // desserializada como `ConsumerModuleEntry` (com
+            // `budget_revision`, geração e VRAM estimada preservadas,
+            // ver o struct). Antes, este braço não existia e o
+            // `_ => unreachable!()` abaixo interrompia o processo se a
+            // rota chegasse até aqui.
+            "/api/v1/resources/consumers/visual_capture/state"
+            | "/api/v1/resources/consumers/floating_overlay/state" => {
+                serde_json::to_value(resp.json::<ConsumerModuleEntry>().await.map_err(contract_err)?)
             }
             _ => unreachable!(),
         };
@@ -3070,6 +3148,111 @@ mod tests {
         assert!(BackendBridge::validate_post_body("/api/v1/resources/resume", &None).is_ok());
         assert!(BackendBridge::validate_post_body("/api/v1/resources/pause", &Some(serde_json::Value::Null))
             .is_ok());
+    }
+
+    #[test]
+    fn test_consumer_state_negotiation_endpoints() {
+        // Fase 09.2 (§7/§16): as rotas de negociação de estado de
+        // consumidor estão na allowlist POST — antes, o POST da captura
+        // era rejeitado com ENDPOINT_NOT_ALLOWED.
+        assert!(BackendBridge::validate_post_endpoint(
+            "/api/v1/resources/consumers/visual_capture/state"
+        )
+        .is_ok());
+        assert!(BackendBridge::validate_post_endpoint(
+            "/api/v1/resources/consumers/floating_overlay/state"
+        )
+        .is_ok());
+        // Rota genérica de consumidor NÃO é homologada: sem POST
+        // genérico para qualquer endereço (§7.1).
+        assert!(BackendBridge::validate_post_endpoint(
+            "/api/v1/resources/consumers/other_consumer/state"
+        )
+        .is_err());
+        assert!(BackendBridge::validate_post_endpoint(
+            "/api/v1/resources/consumers/visual_capture/state?x=1"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_consumer_state_post_body_validation() {
+        // Fase 09.2 (§7/§16): contrato POST validado pelo Rust — estado
+        // do ciclo de vida, valores não negativos, corpo obrigatório.
+        for route in [
+            "/api/v1/resources/consumers/visual_capture/state",
+            "/api/v1/resources/consumers/floating_overlay/state",
+        ] {
+            let valid = serde_json::json!({
+                "state": "INITIALIZING",
+                "ram_mb": 50.0,
+                "vram_mb": 0.0,
+                "session_id": null,
+                "vram_estimated": false,
+                "session_generation": null,
+            });
+            assert!(BackendBridge::validate_post_body(route, &Some(valid)).is_ok(), "{route} válido");
+            assert!(BackendBridge::validate_post_body(route, &None).is_err(), "{route} sem corpo");
+            let bad_state = serde_json::json!({"state": "RUNNING", "ram_mb": 50.0});
+            assert!(
+                BackendBridge::validate_post_body(route, &Some(bad_state)).is_err(),
+                "{route} com estado inválido"
+            );
+            let negative = serde_json::json!({"state": "ACTIVE", "ram_mb": -1.0});
+            assert!(
+                BackendBridge::validate_post_body(route, &Some(negative)).is_err(),
+                "{route} com RAM negativa"
+            );
+        }
+    }
+
+    #[test]
+    fn test_consumer_entry_preserves_grant_identity() {
+        // Fase 09.2 (§7/§8): a entrada do consumidor desserializada do
+        // Python preserva `budget_revision`, `session_generation` e
+        // `vram_estimated` — antes, o struct Rust os descartava e o
+        // frontend nunca os recebia (revisão 0 = sem concessão cunhada).
+        let entry: ConsumerModuleEntry = serde_json::from_value(serde_json::json!({
+            "module_id": "visual_capture",
+            "display_name": "Captura visual",
+            "planned_phase": "08",
+            "implemented": true,
+            "operational": true,
+            "priority": "P2",
+            "state": "ACTIVE",
+            "requested_ram_mb": 120.0,
+            "granted_ram_mb": 100.0,
+            "requested_vram_mb": 50.0,
+            "granted_vram_mb": 40.0,
+            "vram_estimated": true,
+            "session_generation": 3,
+            "budget_revision": 7,
+            "supports_load_reduction": true,
+            "supports_cancellation": true
+        }))
+        .expect("entrada do consumidor válida");
+        assert_eq!(entry.budget_revision, 7);
+        assert_eq!(entry.session_generation, Some(3));
+        assert!(entry.vram_estimated);
+        // Compatibilidade: respostas antigas sem os campos usam os
+        // padrões (revisão 0, sem geração, VRAM não estimada).
+        let legacy: ConsumerModuleEntry = serde_json::from_value(serde_json::json!({
+            "module_id": "overlay",
+            "display_name": "Overlay",
+            "planned_phase": "09",
+            "implemented": false,
+            "operational": false,
+            "priority": "P2",
+            "state": "PLANNED_NOT_IMPLEMENTED",
+            "requested_ram_mb": 0.0,
+            "granted_ram_mb": 0.0,
+            "requested_vram_mb": 0.0,
+            "granted_vram_mb": 0.0
+        }))
+        .expect("entrada legada válida");
+        assert_eq!(legacy.budget_revision, 0);
+        assert_eq!(legacy.session_generation, None);
+        assert!(!legacy.vram_estimated);
     }
 
     #[test]

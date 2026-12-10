@@ -14,7 +14,7 @@ class ResourceRegistry:
         planned = [
             ("window_manager", "Gerenciamento de janelas", "07", TaskPriority.P1),
             ("visual_capture", "Captura visual", "08", TaskPriority.P2),
-            ("overlay", "Overlay", "09", TaskPriority.P2),
+            ("floating_overlay", "Overlay", "09", TaskPriority.P3),
             ("preprocessing", "Pré-processamento", "10", TaskPriority.P2),
             ("computer_vision", "Visão computacional", "11", TaskPriority.P2),
             ("tracking", "Rastreamento", "14", TaskPriority.P2),

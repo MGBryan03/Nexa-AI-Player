@@ -1,5 +1,9 @@
 import { create } from "zustand";
 import { isTauriRuntime } from "@/shared/backendBridge";
+import { resourcesApi } from "@/services/resourcesApi";
+import { useBackendStore } from "@/stores/useBackendStore";
+import type { VisualCaptureState } from "@/shared/backendBridge";
+import type { ConsumerModuleEntry } from "@/types/resources";
 import {
   OverlayContractError,
   overlayService,
@@ -26,6 +30,149 @@ import type {
   OverlayStatus,
 } from "@/types/overlay";
 import { defaultOverlayConfig } from "@/types/overlay";
+
+/**
+ * Fase 09.2 (§8) — estimativa de RAM do overlay (50 MiB): a mesma do
+ * Rust (`ESTIMATED_OVERLAY_RAM_BYTES`). É estimativa, não medição — o
+ * coletor corrigido (§12) deve confirmar se ela corresponde ao custo
+ * real da segunda janela WebView.
+ */
+const ESTIMATED_OVERLAY_RAM_MB = 50;
+const BYTES_PER_MIB = 1024 * 1024;
+
+/** ID da sessão vigente do backend (mesma fonte da store de captura). */
+function backendSessionId(): string | null {
+  const backend = useBackendStore.getState();
+  return backend.snapshot.instanceId ?? backend.telemetryChain.backendSessionId ?? null;
+}
+
+/** Última concessão aplicada (ordenação por revisão, §8.2). */
+let lastOverlayBudgetRevision: number | null = null;
+let lastOverlayBackendSessionId: string | null = null;
+
+/**
+ * Fase 09.2 (§8) — informa ao Resource Registry o estado real da sessão
+ * de overlay (`POST /consumers/floating_overlay/state`). Fire-and-forget:
+ * falha (backend fora do ar, web) nunca quebra o overlay. Só envia quando
+ * o quarteto (estado, sessão, geração, valores) muda. A resposta é a
+ * entrada do consumidor `floating_overlay` — com a concessão do engine
+ * (`granted_ram_mb`, `budget_revision`).
+ */
+let lastReportedFloatingOverlayKey = "";
+function reportFloatingOverlayState(
+  state: VisualCaptureState,
+  sessionId: string | null,
+  sessionGeneration: number | null,
+): void {
+  const key = `${state}:${sessionId ?? ""}:${sessionGeneration ?? ""}`;
+  if (key === lastReportedFloatingOverlayKey) return;
+  lastReportedFloatingOverlayKey = key;
+  void resourcesApi
+    .reportFloatingOverlayState({
+      state,
+      ram_mb: ESTIMATED_OVERLAY_RAM_MB,
+      vram_mb: 0,
+      session_id: sessionId,
+      vram_estimated: false,
+      session_generation: sessionGeneration,
+    })
+    .catch(() => {});
+}
+
+/**
+ * Fase 09.2 (§8) — negociação da concessão do overlay ANTES do início:
+ * (1) INITIALIZING no Resource Registry com a estimativa (50 MiB);
+ * (2) concessão aplicada ao Rust com identidade completa
+ * (`backend_session_id` + `budget_revision` + `admission_id`);
+ * (3) SÓ ENTÃO o IPC de início. Sem concessão conhecida que cubra a
+ * estimativa, o início é recusado — nunca se cria janela sem orçamento
+ * confiável. Backend indisponível → fallback local EXPLÍCITO (teto de
+ * referência, marcado como LOCAL_FALLBACK, nunca como concessão real).
+ */
+async function negotiateOverlayStart(
+  admissionId: string,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const originBackendSessionId = backendSessionId();
+  let entry: ConsumerModuleEntry | null = null;
+  try {
+    entry = await resourcesApi.reportFloatingOverlayState({
+      state: "INITIALIZING",
+      ram_mb: ESTIMATED_OVERLAY_RAM_MB,
+      vram_mb: 0,
+      session_id: null,
+      vram_estimated: false,
+      session_generation: null,
+    });
+  } catch {
+    entry = null;
+  }
+  if (entry === null) {
+    // Backend indisponível: fallback local explícito (§7.2).
+    try {
+      const res = await overlayService.setResourceBudget({ local_fallback: true });
+      if (res.outcome === "applied") {
+        useOverlayStore.setState({ grantState: "LOCAL_FALLBACK" });
+        return { ok: true };
+      }
+      useOverlayStore.setState({ grantState: "UNAVAILABLE" });
+      return { ok: false, reason: "Backend indisponível e o fallback local não foi aplicado." };
+    } catch (err) {
+      useOverlayStore.setState({ grantState: "UNAVAILABLE" });
+      return { ok: false, reason: extractErrorMessage(err, "Backend indisponível.") };
+    }
+  }
+  const entryRevision =
+    typeof entry.budget_revision === "number" && entry.budget_revision > 0
+      ? entry.budget_revision
+      : null;
+  // Concessão obsoleta (§7.2): revisão menor que a última aplicada do
+  // MESMO backend é resposta atrasada; de instância NOVA, a sequência
+  // recomeçou e a revisão menor é aceita (mesmo padrão de
+  // `isStaleBudgetGrant` da captura).
+  const stale =
+    lastOverlayBudgetRevision !== null &&
+    entryRevision !== null &&
+    !(
+      originBackendSessionId !== null &&
+      lastOverlayBackendSessionId !== null &&
+      originBackendSessionId !== lastOverlayBackendSessionId
+    ) &&
+    entryRevision < lastOverlayBudgetRevision;
+  if (stale) {
+    useOverlayStore.setState({ grantState: "STALE" });
+    return {
+      ok: false,
+      reason: "Concessão obsoleta: o backend reiniciou ou a revisão é menor que a última aplicada — negociação recusada.",
+    };
+  }
+  if (entry.granted_ram_mb < ESTIMATED_OVERLAY_RAM_MB) {
+    useOverlayStore.setState({ grantState: "REJECTED" });
+    return {
+      ok: false,
+      reason:
+        `Orçamento insuficiente para iniciar o overlay: estimados ${ESTIMATED_OVERLAY_RAM_MB} MiB de RAM, ` +
+        `concedidos ${entry.granted_ram_mb} MiB.`,
+    };
+  }
+  const res = await overlayService.setResourceBudget({
+    ram_bytes: Math.round(entry.granted_ram_mb * BYTES_PER_MIB),
+    vram_bytes: Math.round(entry.granted_vram_mb * BYTES_PER_MIB),
+    budget_revision: entryRevision,
+    backend_session_id: originBackendSessionId,
+    admission_id: admissionId,
+  });
+  if (res.outcome !== "applied") {
+    useOverlayStore.setState({ grantState: "REJECTED" });
+    return {
+      ok: false,
+      reason: `Não foi possível aplicar o orçamento concedido ao Overlay Manager (resultado: ${res.outcome}); início recusado.`,
+    };
+  }
+  lastOverlayBudgetRevision = entryRevision;
+  lastOverlayBackendSessionId = originBackendSessionId;
+  useOverlayStore.setState({ grantState: "NEGOTIATED" });
+  return { ok: true };
+}
 
 function extractErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof Error && err.message) return err.message;
@@ -77,6 +224,23 @@ export interface OverlayStoreState {
   revision: number;
   /** Eventos descartados por sessão/generation/sequência antiga. */
   discardedEvents: number;
+  /**
+   * Fase 09.2 (§7.2/§8) — estado da negociação da concessão do overlay:
+   * UNKNOWN (nenhuma negociação), PENDING (negociando), NEGOTIATED
+   * (concessão real aplicada), LOCAL_FALLBACK (backend indisponível —
+   * teto de referência local, nunca apresentado como concessão real),
+   * REJECTED (concessão recusada/descartada ou insuficiente),
+   * STALE (resposta obsoleta de backend anterior ou revisão menor),
+   * UNAVAILABLE (backend indisponível e sem fallback aplicável).
+   */
+  grantState:
+    | "UNKNOWN"
+    | "PENDING"
+    | "NEGOTIATED"
+    | "LOCAL_FALLBACK"
+    | "REJECTED"
+    | "STALE"
+    | "UNAVAILABLE";
   /** Snapshots repetidos coalescidos (nunca republicados). */
   coalescedSnapshots: number;
   /** Telemetria defasada/indisponível → indicador de indisponibilidade, nunca 0%. */
@@ -168,6 +332,7 @@ function initialState(): Omit<
     lastError: null,
     revision: 0,
     discardedEvents: 0,
+    grantState: "UNKNOWN",
     coalescedSnapshots: 0,
     telemetryUnavailable: false,
     backendUnavailable: false,
@@ -553,8 +718,36 @@ export const useOverlayStore = create<OverlayStoreState>((set, get) => ({
         throw err;
       }
       const requested = config ?? defaultOverlayConfig();
+      // Fase 09.2 (§8): admissão explícita ANTES de qualquer negociação
+      // — o Admission ID é cunhado pelo Rust e vincula a concessão
+      // pré-sessão e o início. Falha no registro aborta o início.
+      let admissionId: string | null = null;
       try {
-        const session = await overlayService.start(windowId, requested, authorized);
+        set({ grantState: "PENDING" });
+        admissionId = await overlayService.requestAdmission(windowId, authorized);
+        const negotiation = await negotiateOverlayStart(admissionId);
+        if (!negotiation.ok) {
+          // Negociação recusada: invalida a tentativa (a reserva não
+          // pode ser transferida) e recusa o início.
+          await overlayService.cancelAdmission(admissionId).catch(() => {});
+          throw new Error(negotiation.reason);
+        }
+        if (opGen !== operationGeneration) {
+          await overlayService.cancelAdmission(admissionId).catch(() => {});
+          return;
+        }
+      } catch (err) {
+        if (opGen !== operationGeneration) return;
+        set({
+          actionBusy: false,
+          overlayState: "ERROR",
+          error: extractErrorMessage(err, "Erro ao negociar o overlay."),
+          lastError: extractErrorMessage(err, "Erro ao negociar o overlay."),
+        });
+        throw err;
+      }
+      try {
+        const session = await overlayService.start(windowId, requested, authorized, admissionId);
         // Outra operação (stop/start) aconteceu no meio: o resultado é
         // antigo e não pode ser aplicado à sessão vigente.
         if (opGen !== operationGeneration) return;
@@ -568,6 +761,9 @@ export const useOverlayStore = create<OverlayStoreState>((set, get) => ({
           sourceAvailable: true,
           actionBusy: false,
         }));
+        // Sessão criada: a reserva é vinculada à sessão real (id +
+        // geração) no registro.
+        reportFloatingOverlayState("ACTIVE", session.session_id, session.generation);
         // Sincroniza status/config/geometria confirmados pelo Rust.
         await get().refreshAll();
         if (opGen !== operationGeneration) return;
@@ -575,7 +771,12 @@ export const useOverlayStore = create<OverlayStoreState>((set, get) => ({
       } catch (err) {
         if (opGen !== operationGeneration) return;
         // Falha de criação da janela → limpeza completa (seção 26.1):
-        // sem sessão parcial, sem snapshot, sem geometria.
+        // sem sessão parcial, sem snapshot, sem geometria. A tentativa
+        // é invalidada e a reserva liberada (ENDED) — uma só vez.
+        if (admissionId !== null) {
+          await overlayService.cancelAdmission(admissionId).catch(() => {});
+          reportFloatingOverlayState("ENDED", null, null);
+        }
         set({
           actionBusy: false,
           session: null,
@@ -604,6 +805,7 @@ export const useOverlayStore = create<OverlayStoreState>((set, get) => ({
     if (get().actionBusy) return;
     set({ actionBusy: true, error: null, overlayState: "STOPPING" });
     const opGen = ++operationGeneration;
+    const stopping = get().session;
     try {
       await overlayService.stop();
       if (opGen !== operationGeneration) return;
@@ -621,6 +823,11 @@ export const useOverlayStore = create<OverlayStoreState>((set, get) => ({
         revision: prev.revision,
         actionBusy: false,
       }));
+      // Encerrou: libera a reserva no registro (ENDED) e volta o estado
+      // da concessão para UNKNOWN.
+      if (stopping !== null) {
+        reportFloatingOverlayState("ENDED", stopping.session_id, stopping.generation);
+      }
     } catch (err) {
       if (opGen !== operationGeneration) return;
       set({
@@ -953,5 +1160,11 @@ export function resetOverlayStoreForTests(): void {
   loadInFlight = false;
   operationGeneration = 0;
   startInFlight = null;
+  // Fase 09.2 (§8): rastreamento da concessão negociada — sem reset, um
+  // teste herdaria a revisão do anterior e a negociação seguinte seria
+  // marcada como obsoleta.
+  lastOverlayBudgetRevision = null;
+  lastOverlayBackendSessionId = null;
+  lastReportedFloatingOverlayKey = "";
   useOverlayStore.setState(initialState());
 }

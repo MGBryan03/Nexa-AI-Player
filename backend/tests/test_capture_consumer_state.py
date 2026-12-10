@@ -282,13 +282,13 @@ def _singleton_inactive():
     INATIVO) e sem orçamento calculado, para a concessão ser determinística
     (sem teto de orçamento, concede o valor pedido)."""
     prev_budget = singleton_manager._last_budget
-    prev_session = singleton_manager._visual_capture_session_id
-    prev_generation = singleton_manager._visual_capture_session_generation
-    prev_revision = singleton_manager._visual_capture_budget_revision
+    prev_session = singleton_manager._visual_capture_tracker.session_id
+    prev_generation = singleton_manager._visual_capture_tracker.session_generation
+    prev_revision = singleton_manager._visual_capture_tracker.budget_revision
     singleton_manager._last_budget = None
-    singleton_manager._visual_capture_session_id = None
-    singleton_manager._visual_capture_session_generation = None
-    singleton_manager._visual_capture_budget_revision = 0
+    singleton_manager._visual_capture_tracker.session_id = None
+    singleton_manager._visual_capture_tracker.session_generation = None
+    singleton_manager._visual_capture_tracker.budget_revision = 0
     singleton_manager.registry.reset()
     singleton_manager.registry.update_consumer(
         "visual_capture",
@@ -304,9 +304,9 @@ def _singleton_inactive():
     yield
     singleton_manager.registry.reset()
     singleton_manager._last_budget = prev_budget
-    singleton_manager._visual_capture_session_id = prev_session
-    singleton_manager._visual_capture_session_generation = prev_generation
-    singleton_manager._visual_capture_budget_revision = prev_revision
+    singleton_manager._visual_capture_tracker.session_id = prev_session
+    singleton_manager._visual_capture_tracker.session_generation = prev_generation
+    singleton_manager._visual_capture_tracker.budget_revision = prev_revision
 
 
 @pytest.mark.anyio

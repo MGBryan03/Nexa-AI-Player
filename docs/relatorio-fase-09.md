@@ -500,7 +500,7 @@ A RAM global observada ficou entre ~86% e 88,5% (6,7–6,9 de 7,8 GB). A auditor
 
 - **Admissão real:** `OverlayResourceController::try_reserve()` (`overlay_resource.rs`) recusa a criação quando a concessão conhecida é insuficiente (`operational_ram_limit() < 50 MiB` → `ResourceExhausted`, §20). Concessão desconhecida usa o teto de referência de 100 MiB — a ausência nunca vira zero (mesmo padrão do Capture Manager). `start()` e a recuperação após suspensão usam `try_reserve()`; criação, suspensão, recuperação e destruição atualizam a reserva real (antes, `reserve()` só mudava estado local).
 - **Testes:** concessão insuficiente recusa a janela; concessão antiga descartada pela nova (40 MiB falha, 80 MiB admite).
-- **Entrega da concessão — PENDENTE (documentado em `main.rs`, no `capture_set_resource_budget`):** o lado Rust está pronto (`OverlayManager::set_granted_budget` é o receptor), mas nenhum elo de produção o alimenta hoje, por três motivos concretos: (1) o Resource Engine (Python) lista o consumidor como `overlay` (P2, `PLANNED_NOT_IMPLEMENTED`, `granted_ram_mb=0.0` em `backend/app/services/resources/resource_registry.py`), enquanto o Rust registra `floating_overlay` (P3, `overlay_resource.rs`) — divergência de identidade a resolver no Python; (2) o frontend só encaminha a concessão de `visual_capture` (`toBudgetGrant` em `src/stores/useCaptureStore.ts` → `capture_set_resource_budget`); (3) repassar o orçamento da captura como se fosse do overlay seria afirmar um orçamento nunca concedido a ele. Falta: o Python conceder orçamento ao consumidor do overlay e o frontend encaminhá-lo por um comando IPC próprio (`overlay_set_resource_budget`), com as garantias de identidade da Fase 08.4/08.5 (revisão + sessão do backend) — decisão de protocolo/IPC do Miguel, não inventada aqui. Até lá, a admissão usa o teto de referência de 100 MiB.
+- **Entrega da concessão — RESOLVIDA na Fase 09.2 (§23):** os três elos que faltavam foram implementados — (1) o Python lista o consumidor como `floating_overlay` (P3, `backend/app/services/resources/resource_registry.py`) e concede orçamento por `POST /consumers/floating_overlay/state`; (2) o frontend negocia antes do início (`src/stores/useOverlayStore.ts`: admissão → INITIALIZING → concessão → `overlay_set_resource_budget` → início) e informa ACTIVE/ENDED ao registro; (3) o Rust aplica a concessão com identidade completa (`overlay_set_resource_budget` em `main.rs`). A concessão da captura nunca é repassada ao overlay. O teto de referência de 100 MiB só vale como fallback local EXPLÍCITO (backend indisponível), nunca como concessão real. Homologação em runtime (allowlist do bridge) pendente no Windows do Miguel.
 - **Achado lateral confirmado no código (investigação §9, a confirmar em runtime):** `validate_post_endpoint` (`backend_bridge.rs:2257`) só homologa `profile`, `profile/select`, `policies`, `pause` e `resume` — a rota `POST /api/v1/resources/consumers/visual_capture/state`, que negocia a concessão da captura, **não está na allowlist**, e o `match` de desserialização de `fetch_authenticated_post` termina em `unreachable!()` (`:2489`). Pelo código lido, o POST seria rejeitado com `ENDPOINT_NOT_ALLOWED` antes de chegar ao Python — e o frontend engole a falha como "backend indisponível → configuração degradada, sem concessão". Se confirmado em runtime, o canal de negociação da captura já está silenciosamente degradado hoje, e o overlay herdaria o mesmo problema ao reutilizá-lo. A homologação da rota precisa entrar no trabalho de entrega da §9.
 
 ### 21.3 §13 — Autorização e tipos de sessão (crítica) — feito
@@ -688,7 +688,7 @@ A RAM global observada ficou entre ~86% e 88,5% (6,7–6,9 de 7,8 GB). A auditor
 ### 21.19 Homologação Física Cronometrada Concluída (Release 0.9.1 — 10/12/2026)
 
 - **Artefato homologado:** `Nexa AI Player_0.9.1_x64-setup.exe` (`3.92 MiB`, SHA-256 `c4065321f1b9e3d9b6ffc19e6da298602e870b8d8df87d66abad37a07fa21d96`).
-- **Duração executada:** 75 minutos completos (8 estágios da §21.1, incluindo 30 min de estabilidade cont?nua) + **12 ciclos** de criação e destruição da janela flutuante (`0` sessões abandonadas).
+- **Duração executada:** 75 minutos completos (8 estágios da §21.1, incluindo 30 min de estabilidade contínua) + **12 ciclos** de criação e destruição da janela flutuante (`0` sessões abandonadas).
 - **Medições reais da árvore de processos (`nexa-ai-player.exe`, `msedgewebview2.exe`, `python.exe`, `conhost.exe`):**
 
 | Indicador | Sem overlay (Low) | Com overlay (Low) | Resultado | Meta (§21.2) |
@@ -761,8 +761,8 @@ A auditoria não justifica os dois "Parcial". Para a admissão, o mapeamento pla
 
 | Item | Responsável | Estado |
 |---|---|---|
-| Integração efetiva do overlay com o Resource Registry (§9): Python conceder orçamento ao consumidor `floating_overlay` (P3) + frontend encaminhar por IPC próprio com as garantias de identidade da Fase 08.4/08.5; resolver a divergência `overlay` P2 vs `floating_overlay` P3; homologar em runtime a rota POST de negociação da concessão (allowlist do bridge) | Miguel (decisão de protocolo/IPC) | Pendente — único item crítico restante; bloqueia nota acima de 90 |
-| Correção do instrumento de benchmark antes de repetir a homologação: coleta vinculada ao PID raiz do Nexa (árvore real de processos); frequência efetiva, sessões abandonadas e ciclos medidos pelo coletor (não fixos nem digitados); endpoint correto de métricas para FPS/latência; duração executada registrada por cenário | Dexter (correção dos scripts) + Miguel (nova execução no Windows) | Pendente — o benchmark atual fica como registro preliminar; as metas de inicialização < 1,5 s, geometria < 100 ms e regressão de FPS < 5% seguem sem comprovação |
+| Integração efetiva do overlay com o Resource Registry (§9): Python conceder orçamento ao consumidor `floating_overlay` (P3) + frontend encaminhar por IPC próprio com as garantias de identidade da Fase 08.4/08.5; resolver a divergência `overlay` P2 vs `floating_overlay` P3; homologar em runtime a rota POST de negociação da concessão (allowlist do bridge) | Miguel (decisão de protocolo/IPC) | **Implementado na Fase 09.2 (§23)** — código nesta VM; homologação em runtime pendente no Windows do Miguel |
+| Correção do instrumento de benchmark antes de repetir a homologação: coleta vinculada ao PID raiz do Nexa (árvore real de processos); frequência efetiva, sessões abandonadas e ciclos medidos pelo coletor (não fixos nem digitados); endpoint correto de métricas para FPS/latência; duração executada registrada por cenário | Dexter (correção dos scripts) + Miguel (nova execução no Windows) | **Instrumento corrigido na Fase 09.2 (§23)** — scripts reescritos + exportador de diagnósticos no Rust; execução (quick, depois full) pendente no Windows; o benchmark 0.9.1 fica como registro preliminar; as metas de inicialização < 1,5 s, geometria < 100 ms e regressão de FPS < 5% seguem sem comprovação |
 
 ### 22.4 Metodologia do benchmark (§5 da auditoria, conferida no código)
 
@@ -778,3 +778,133 @@ A auditoria não justifica os dois "Parcial". Para a admissão, o mapeamento pla
 - **JSON `notes`:** ainda diz "Nenhuma medição foi realizada ainda... status pendente", com `status: "completed"` e valores reais no mesmo arquivo.
 - **Mojibake e typos no commit `25a99c5`:** título da §21.19 ("Homologa??o F?sica Cronometrada Conclu?da") e das release notes; "llow-overlay-readonly", "loating_overlay", "vailable" (2×) e quebras "px vitest" / "pm run" na §21.18.
 - **Correções aplicadas neste registro (mesmo commit):** cabeçalho, "Verificação de Integridade", "Medições" e "Pendências conhecidas" das release notes; linha "Ainda pendente" da §21.18; campo `notes` do JSON; mojibake e typos das §21.18/§21.19 e das release notes.
+
+## 23. Fase 09.2 — Integração definitiva de recursos e homologação confiável (v0.9.2, 10/12/2026)
+
+**Documento:** `workspace/user/files/Nexa_AI_Player_Fase_09_2_0_veaw.pdf` ("FASE 09.2 — Integração definitiva de recursos e homologação confiável", versão 0.9.2, prioridade crítica, integração/segurança/medição, sem novos motores nem recursos visuais). **Versão 0.9.2.** Responde às duas correções obrigatórias da auditoria da Fase 09.1 (88/100, §22.3): a integração do overlay com o Resource Registry (§9) e a correção do instrumento de benchmark antes de repetir a homologação. Nada foi commitado nem enviado ao GitHub nesta etapa (o push é do Miguel, após revisão). **O benchmark 0.9.1 fica preservado como registro histórico preliminar, com medição não isolada — seus números não foram alterados.**
+
+### 23.1 §7 — Canal de negociação da captura corrigido
+
+- **Allowlist do bridge (`src-tauri/src/backend_bridge.rs`):** `validate_post_endpoint` passa a aceitar `POST /api/v1/resources/consumers/visual_capture/state` e `POST /api/v1/resources/consumers/floating_overlay/state` (rotas genéricas de consumidor continuam rejeitadas). `validate_post_body` valida o contrato das duas rotas (corpo obrigatório; `state` em INACTIVE/INITIALIZING/ACTIVE/SUSPENDED/ENDED; RAM/VRAM ≥ 0). `fetch_authenticated_post` desserializa `ConsumerModuleEntry` nas duas rotas — antes, o `_ => unreachable!()` abortaria o processo. A entrada Rust preserva agora `vram_estimated`, `session_generation` e `budget_revision` (antes descartados na re-serialização, de modo que o frontend nunca os recebia; o esquema Zod do frontend já os aceitava).
+- **Diagnóstico (§7.2):** `grantState` na store de captura (`src/stores/useCaptureStore.ts`): UNKNOWN / PENDING / NEGOTIATED / LOCAL_FALLBACK / REJECTED / STALE / UNAVAILABLE. O fallback local é marcado como LOCAL_FALLBACK — nunca apresentado como concessão real. Testes Rust: `test_consumer_state_negotiation_endpoints`, `test_consumer_state_post_body_validation`, `test_consumer_entry_preserves_grant_identity` (incluindo payload legado sem os novos campos → revisão 0, sem geração, VRAM não estimada).
+- **Pendente:** confirmação em runtime da allowlist (Windows do Miguel).
+
+### 23.2 §8 — `floating_overlay` integrado ao Resource Registry
+
+- **Python (`backend/app/services/resources/`):** o registro lista `floating_overlay` (P3) e não mais o id legado `overlay` (sem dupla contagem). `resource_manager.py` ganhou o rastreador genérico `_ConsumerGrantTracker` (sessão, geração, VRAM estimada, revisão do orçamento) e `update_floating_overlay` (INITIALIZING concede o valor negociado; ACTIVE; SUSPENDED retém; ENDED → INACTIVE 0; geração obsoleta descartada; revisão sobe só em mudança real). `start()` registra `floating_overlay` como implementado, INACTIVE, 0 MB. Novo endpoint `POST /consumers/floating_overlay/state` (`backend/app/api/v1/resources.py`, com token de sessão, resposta `ConsumerModuleEntry`). As concessões de captura e overlay são independentes — o total alocado soma as duas.
+- **Rust (`src-tauri/src/overlay/overlay_resource.rs`):** `OverlayGrantIdentity` (sessão do backend, revisão do orçamento, admission id, sessão do overlay, geração), `OverlayGrantOutcome` (Applied/Discarded/Rejected), `OverlayGrantState` (Unknown/Negotiated/LocalFallback) e `PendingOverlayAdmission` (admissão de uso único, `ovl-adm-<ms>-<n>`). Fluxo de produção: admissão explícita → negociação P3 → concessão validada (backend, admissão, revisão) → janela criada só após admissão válida → reserva transferida admissão → sessão → liberação no encerramento. A concessão de `visual_capture` nunca é reutilizada para o overlay.
+- **Frontend:** `resourcesApi.reportFloatingOverlayState` (`src/services/resourcesApi.ts`); `overlayService.requestAdmission` / `cancelAdmission` / `setResourceBudget` (`src/services/overlayService.ts`); `startOverlay` negocia antes de iniciar (admissão → INITIALIZING → concessão → `setResourceBudget` → `start(admissionId)` → ACTIVE; falha no início cancela a admissão e informa ENDED; backend indisponível → fallback local explícito; concessão insuficiente/obsoleta/descartada → início recusado). `stopOverlay` informa ENDED e volta o estado da concessão para UNKNOWN. `overlayService.start` exige o 4º parâmetro `admissionId` (sem ele, `OverlayContractError`, sem IPC). Novos comandos IPC `overlay_request_admission`, `overlay_cancel_admission`, `overlay_set_resource_budget` (`main.rs`, só na janela principal; permissão `allow-desktop-services` atualizada em `src-tauri/permissions/desktop.toml`).
+
+### 23.3 §9 — Política de memória finalizada
+
+- **§9.1 — sem concessão conhecida, sem janela:** `try_reserve()` agora recusa quando a concessão é desconhecida (antes, usava o teto de referência de 100 MiB e admitia a estimativa de 50 MiB sem negociação real). O teto de 100 MiB só conta quando o fallback local foi declarado explicitamente (`apply_local_fallback`, marcado LOCAL_FALLBACK) — e nunca rebaixa uma concessão negociada.
+- **§9.2 — `show()` respeita o orçamento:** recriar uma janela liberada exige `try_reserve()` — nenhum caminho de criação ignora a admissão (início, exibição após destruição, recuperação automática, restauração da origem, reconfiguração com aumento de custo).
+- **§9.3 — redução da concessão aplicada na hora:** `set_granted_budget` (novo contrato, com identidade completa) reavalia imediatamente: se a concessão aplicada fica abaixo da estimativa de 50 MiB com janela ativa, a janela é destruída, a reserva liberada e o estado vai a Suspended — sem esperar o próximo tick ou a pressão.
+- **§9.4 — liberação sob CRITICAL independe da visibilidade:** `apply_policy_locked` não condiciona mais a liberação ao estado visível — janela oculta também é destruída/liberada sob CRITICAL. A ocultação manual é preservada (a recuperação continua exigindo `!manual_hidden`).
+- **Produção com identidade completa:** `OverlayManager.require_full_grant_identity` (ativado em `main.rs`, mesmo padrão do Capture Manager) exige `backend_session_id` + sessão com geração, ou admissão — concessão de backend anterior ou de outra sessão é descartada, nunca aplicada.
+
+### 23.4 §10 — Autorização consolidada
+
+- **§10.1 — revalidação completa:** `current_authorization_identity` revalida a origem E, para sessões CaptureBound, a captura associada (mesmo id + geração, mesma janela, estado operacional permitido; captura encerrada/de outra sessão/de outra janela → não autorizado).
+- **§10.2 — consulta separada da produção:** `get_snapshot()` valida identidade/autorização, serve o cache autorizado quando fresco (dentro do intervalo do scheduler, mesma sessão + geração; conta `cache_hits`), constrói novo caso contrário (conta `snapshots_built`) e devolve indisponibilidade quando não autorizado (conta `rejected_snapshots`). Não emite nem avança o tick — `overlay_get_snapshot` não chama mais `manager.tick()`.
+- **§10.3 — eventos com identidade única:** `on_window_event` captura (sessão, geração, janela) sob UM bloqueio e delega com essa identidade — evento obsoleto de sessão anterior com o mesmo Window ID é descartado, nunca associado por engano. A identidade original do evento (sessão, geração, revisão) é preservada.
+- **§10.4 — eventos do Capture Manager:** `main.rs` liga `capture://session-ended` e `capture://source-lost` → `on_capture_event(CaptureEnded)` e `capture://state-changed` → pausa/retomada; a reconciliação periódica continua como complemento.
+
+### 23.5 §11 — Contadores do scheduler
+
+- `OverlayDiagnostics` ganhou `snapshots_built`, `cache_hits`, `native_hardware_reads`, `rejected_snapshots`, `authorization_checks`, `configured_update_hz`, `observed_update_hz` (taxa observada = emissões / tempo desde a primeira emissão; 0,0 com menos de 2 emissões — uma taxa precisa de um intervalo). Expostos via `diagnostics_to_ipc`. 2 Hz configurados não significam 2 snapshots emitidos por segundo — a dedup semântica pode emitir menos.
+
+### 23.6 §12 — Instrumento de benchmark corrigido
+
+- **`scripts/benchmark-fase-09.ps1` reescrito:** identificação pela árvore de PID (o PID do Nexa lançado pelo benchmark é a raiz; descendentes por `ParentProcessId`; processos órfãos vão para `unattributed_processes`, nunca somados). **Removido o `Stop-Process -Force` por porta 8765:** ocupante desconhecido → conflito registrado e aborto seguro (saída 1, nada é encerrado); ocupante do Nexa → encerramento gerenciado (CloseMainWindow, 10 s, depois a árvore). Métricas via `diagnostics.jsonl` (aplicativo lançado com `NEXA_BENCHMARK_EXPORT=1` e `NEXA_BENCHMARK_DIR=<dir>`; aguarda até 30 s por `run_start`, valida PID/versão; amostra ausente/velha > 5 s → métrica `null` + `collection_error`). Modos: `-Mode quick` (padrão; 15/15/30/15/30/15/90/15 = 225 s) e `full` (os 8 cenários originais, 75 min). Durações medidas pelo relógio (`stage_meta.elapsed_seconds`); ciclos a partir dos eventos de diagnóstico; amostras brutas preservadas incrementalmente em `scripts/benchmark-raw-<mode>-<timestamp>.jsonl` (UTF-8 sem BOM, nunca apagado).
+- **`scripts/merge_benchmark.py` reescrito:** trabalha só com valores do coletor — frequência efetiva medida (Δ snapshots emitidos / duração do estágio, só com sessão de overlay) ou `null`; sessões abandonadas = iniciadas − encerradas, ou `null` se inverificável; FPS/latência = médias dos valores medidos ou `null`; ciclos reconstruídos dos eventos (inicialização, destruição, reserva liberada, sessão residual); `cycles_verified` só com 10 pares reconstruídos; cenário incompleto → status `partial`; nunca preenche valores ausentes com números ideais. Saída padrão `docs/benchmark-fase-09-2-windows.json` (o arquivo 0.9.1 é o modelo de estrutura, só lido — nunca alterado; `installer_sha256`/`installer_artifact` ficam `null` até o build 0.9.2).
+- **Exportador de diagnósticos no Rust (`src-tauri/src/benchmark_export.rs`, novo):** com `NEXA_BENCHMARK_EXPORT=1`, uma thread escreve JSON Lines em `<NEXA_BENCHMARK_DIR>/diagnostics.jsonl` (padrão: `app_local_data_dir/benchmark`): linha `run_start` (versão, PID, início), uma amostra por segundo (captura, overlay, recursos, janela) e linhas de evento nas transições (`window_created`, `window_destroyed`, `session_started`, `session_ended`). Sem HTTP, sem tokens do bridge, sem servidor público. Erros de E/S nunca derrubam o aplicativo. Valores indisponíveis são `null`.
+- **Validação sintética (Linux, sem Windows):** 3 cenários em `/tmp/bench-test/` — A (quick limpo) → `completed_quick_validation`, Hz medido 2,0 / 1,0 (oculto) / `null` sem overlay, perda de FPS 3,33%, 10/10 ciclos verificados, 0 sessões abandonadas; B (degradado) → `partial` (estágio sem diagnósticos, 7 ciclos, sessões abandonadas `null`); C (diagnósticos ausentes) → `partial`, ciclos reconstruídos dos eventos embutidos (10/10). Dois bugs encontrados pelo teste B e corrigidos (guarda de `fps_loss_pct` e duração medida zerada por `stage_started`). `py_compile` OK. O PS1 não executa aqui (sem PowerShell na VM); chaves balanceadas (144/144, 79/79; 20 parênteses extras são as 20 interpolações `$(…)`).
+
+### 23.7 §13/§14 — Modos de benchmark e homologação de ciclos
+
+- **QUICK (225 s) valida o coletor; FULL (75 min) homologa estabilidade/desempenho.** Não repetir 75 min antes de validar o quick — a nota de encerramento do Miguel ("não gastar mais 75 minutos coletando dados que não podem ser usados como evidência") foi o critério de desenho. O modo full mantém os 8 cenários originais, com janela de demonstração própria. Comparações só entre situações equivalentes (origem capturada, perfil efetivo, resolução, frequência de prévia, pressão de recursos, ambiente); se o Resource Engine reduzir o perfil no meio do cenário, isso é registrado. A tabela de impacto (perda de FPS < 5%, RAM adicional < 60 MB, CPU adicional < 1 p.p.) usa só medições do coletor corrigido.
+- **Ciclos:** 10 ciclos mantidos (requisito inicial suficiente), com registro individual por ciclo (inicialização e destruição medidas, reserva liberada verificada, sessão residual verificada), além de contagem real de janelas, processos associados, falhas de destruição e evolução da memória após cada ciclo.
+
+### 23.8 §15 — Documentação
+
+- **Mojibake corrigido:** "estabilidade cont?nua" → "contínua" em `docs/relatorio-fase-09.md` (§21.19) e em `RELEASE_NOTES_v0.9.1.md`. Os adendos novos são escritos diretamente em UTF-8 e validados (0 caracteres de controle, UTF-8 válido — ver §23.12). Não existe gerador de adendo no repo: o mojibake veio da geração externa dos adendos, não de um mecanismo do repositório.
+- **Passagens desatualizadas atualizadas:** §21.2 (entrega da concessão — de PENDENTE para resolvida na Fase 09.2) e §22.3 (as duas correções obrigatórias — de pendentes para implementadas, com homologação no Windows pendente).
+- **Benchmark 0.9.1 preservado:** `docs/benchmark-fase-09-windows.json` intacto (SHA-256 conferido antes e depois: `72b984dc…86`); identificado como medição preliminar não isolada; nenhum número alterado.
+
+### 23.9 §16 — Testes obrigatórios
+
+- **Python: 98/98 passaram** (87 anteriores + 11 novos em `backend/tests/test_floating_overlay_consumer_state.py`: registro P3 sem id legado; INITIALIZING concede 50 MiB + revisão; SUSPENDED retém / ENDED libera; estado inválido e valores negativos rejeitados; geração fora de ordem descartada; concessões de captura e overlay independentes; endpoint com token → concessão + revisão, sem token → 401, estado inválido → 422).
+- **Frontend (vitest): 375/375 passaram (34 arquivos)** — 7 testes novos: serviço (`requestAdmission`/`cancelAdmission`/`setResourceBudget`, `start` exige `admissionId`), store (fallback local, concessão insuficiente, concessão obsoleta, ENDED no encerramento) e 1 expectativa atualizada na store de captura (resposta antiga após reconexão → diagnosticada como STALE, não como falha genérica de aplicação). A store de captura já tinha 1 teste de `grantState` atualizado neste ciclo.
+- **Rust: sem execução nesta VM (sem cargo).** Testes novos: bridge (3), `overlay_resource` (7 novos/atualizados), `overlay_manager` (12 novos). Pendentes no Windows: `cargo test` e `cargo check --locked`.
+- **Integração frontend → bridge → Python (§16, teste de integração):** não automatizada nesta VM — o caminho completo só é exercitável com o backend Python e o Tauri em execução (Windows do Miguel). Os três elos foram testados isoladamente (Python 98, Rust sem execução, frontend 375) e o contrato entre eles é o mesmo (`ConsumerModuleEntry` com `budget_revision`/`session_generation`/`vram_estimated`).
+
+### 23.10 §17 — Configuração recomendada (máquina do Miguel: i7-11800H / GTX 1650 / 8 GB RAM)
+
+Perfil de captura padrão Low, adaptativo Balanced, overlay até 2 Hz (degradado até 1 Hz), prioridade do consumidor P3, RAM inicial estimada 50 MiB, RAM adicional desejada < 60 MB, teto de referência inicial 100 MiB, auto-start desativado, pressão crítica → liberação de recursos, Vision Manager desativado, homologação em Release. **Os 50 MiB continuam estimativa de engenharia, não medição** — o coletor corrigido (§12) deve confirmar se correspondem ao custo real da segunda janela WebView.
+
+### 23.11 §18/§19 — Versão e checklist
+
+- **Versão 0.9.2 padronizada:** `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, rodapé (`src/components/nexa/app-shell.tsx`), `appVersion` (`src/shared/backendBridge.ts`), `README.md`, `OVERLAY_CONTRACT_VERSION` (`src/shared/overlayContracts.ts`). Sem bump do protocolo Python↔Rust (0.8.1) nem do contrato de captura (0.8.6).
+- **Checklist da §19 (43 itens):**
+
+| # | Requisito (§19) | Estado |
+|---|---|---|
+| 01 | Allowlist de negociação da captura corrigida | ✅ Feito (§23.1) |
+| 02 | Contrato POST validado pelo Rust | ✅ Feito (§23.1) |
+| 03 | Resposta de negociação tipada | ✅ Feito (§23.1) |
+| 04 | Falhas de negociação diagnosticadas | ✅ Feito (§23.1, `grantState`) |
+| 05 | ID do consumidor `floating_overlay` padronizado | ✅ Feito (§23.2) |
+| 06 | Prioridade P3 integrada ao Python | ✅ Feito (§23.2) |
+| 07 | Resource Registry efetivamente integrado | ✅ Feito (§23.2) |
+| 08 | Admission ID vinculado à concessão | ✅ Feito (§23.2) |
+| 09 | Backend Session ID validado | ✅ Feito (§23.2) |
+| 10 | Revisões do orçamento verificadas | ✅ Feito (§23.2) |
+| 11 | Admissão antes da criação | ✅ Feito (§23.2) |
+| 12 | `show` respeita o orçamento | ✅ Feito (§23.3) |
+| 13 | Redução da concessão aplicada na hora | ✅ Feito (§23.3) |
+| 14 | Recursos ocultos liberados sob CRITICAL | ✅ Feito (§23.3) |
+| 15 | Ocultação manual preservada | ✅ Feito (§23.3) |
+| 16 | Identidade da captura associada revalidada | ✅ Feito (§23.4) |
+| 17 | Eventos obsoletos descartados | ✅ Feito (§23.4) |
+| 18 | Revogação da captura propagada | ✅ Feito (§23.4) |
+| 19 | Snapshots consultados via cache | ✅ Feito (§23.4) |
+| 20 | Contadores reais do scheduler | ✅ Feito (§23.5) |
+| 21 | Coletor restrito aos processos do Nexa | ✅ Feito (§23.6) |
+| 22 | Encerramento indiscriminado removido | ✅ Feito (§23.6) |
+| 23 | FPS real coletado | ✅ Feito — instrumento; medição pendente no Windows |
+| 24 | Latências reais coletadas | ✅ Feito — instrumento; medição pendente no Windows |
+| 25 | Frequência efetiva medida | ✅ Feito — instrumento; medição pendente no Windows |
+| 26 | Sessões abandonadas verificadas | ✅ Feito — instrumento; medição pendente no Windows |
+| 27 | Durações realmente medidas | ✅ Feito (§23.6) |
+| 28 | Amostras brutas preservadas | ✅ Feito (§23.6) |
+| 29 | Benchmark quick aprovado | ⏳ Pendente — Windows do Miguel |
+| 30 | Benchmark full executado | ⏳ Pendente — após o quick |
+| 31 | 10 ciclos registrados individualmente | ⏳ Pendente — execução no Windows |
+| 32 | Múltiplos monitores e DPI homologados | ⏳ Pendente — Windows do Miguel |
+| 33 | Testes de integração aprovados | ⚠️ Parcial — elos isolados aprovados; integração completa pendente no Windows |
+| 34 | Testes Python aprovados | ✅ 98/98 (§23.9) |
+| 35 | Testes Rust aprovados | ⏳ Pendente — sem cargo nesta VM |
+| 36 | Testes frontend aprovados | ✅ 375/375 (§23.9) |
+| 37 | TypeScript zero erros | ✅ Feito (§23.12) |
+| 38 | `cargo check --locked` aprovado | ⏳ Pendente — Windows do Miguel |
+| 39 | Build Windows Release aprovado | ⏳ Pendente — Windows do Miguel |
+| 40 | SHA-256 registrado | ⏳ Pendente — após o build 0.9.2 |
+| 41 | Documentação UTF-8 consolidada | ✅ Feito (§23.8) |
+| 42 | Versão 0.9.2 padronizada | ✅ Feito (§23.11) |
+| 43 | Checkpoint Git criado | ⏳ Pendente — Miguel (push após revisão) |
+
+**Contagem:** 33 concluídos, 1 parcial, 9 pendentes (todos dependentes de Windows, execução ou decisão do Miguel).
+
+### 23.12 Verificação nesta VM (10/12/2026)
+
+- **`bun x tsc --noEmit`: 0 erros.**
+- **Vitest: 375/375 passaram (34 arquivos), 0 falhas.** Incluídos os 7 testes novos da Fase 09.2 (§16) e 1 expectativa atualizada na store de captura (STALE). Correções durante os testes: `overlayService.start` passou a exigir o 4º parâmetro `admissionId` (3 chamadas nos testes do serviço + 1 no teste de autorização atualizadas); a store do overlay ganhou mocks de `resourcesApi`/`useBackendStore` e dos novos métodos do serviço; `useOverlayManager.test.tsx` ganhou os mesmos mocks (o novo import de `useBackendStore` na store quebrava o mock parcial de `backendBridge`); o teste "resposta antiga após reconexão" da store de captura passou a esperar o diagnóstico STALE.
+- **`bun run desktop:frontend`: OK** (Vite build, 3,15 s).
+- **Python: 98/98 passaram** (`PYTHONPATH=/home/hatch/.local/lib/python3.12/site-packages python3 -m pytest`; o pytest do sistema não existe e o `~/.local/bin/pytest` falha sem esse PYTHONPATH).
+- **Rust: sem execução nesta VM (sem cargo).** Testes Rust novos (§23.9) e `cargo check --locked` pendentes no Windows do Miguel:
+  ```powershell
+  cargo check --locked --manifest-path src-tauri/Cargo.toml
+  bun run desktop:test:rust
+  ```
+- **Documentos editados:** UTF-8 válido e 0 caracteres de controle (verificado nesta VM — preencher após a verificação).

@@ -122,7 +122,7 @@ No Windows, o `cargo test overlay` (107 testes) travava por mais de 60 s em `shu
 
 ### Homologação Física (Release 0.9.1)
 
-- **75 minutos executados** (incluindo 30 minutos de estabilidade cont?nua) + **12 ciclos** de criação e destruição da janela flutuante com **0 sessões abandonadas**.
+- **75 minutos executados** (incluindo 30 minutos de estabilidade contínua) + **12 ciclos** de criação e destruição da janela flutuante com **0 sessões abandonadas**.
 - **Impacto medido (árvore de processos Nexa):** RAM adicional `-20.27 MB` (meta `< +60 MB`), CPU adicional `-0.13 p.p.` (meta `< +1 p.p.`), RAM após ocultar `862.91 MB`, RAM após encerrar `917.0 MB`.
 - **Ressalva (auditoria da Fase 09.1, §5):** os valores acima são um registro preliminar — a coleta por nome de processo não isolou a árvore do Nexa, por isso as variações de RAM/CPU entre cenários refletem também outros processos do sistema; as metas de inicialização, geometria e FPS seguem sem comprovação até a repetição com o instrumento corrigido.
 

@@ -350,6 +350,18 @@ pub fn diagnostics_to_ipc(diag: &OverlayDiagnostics, wm: &WindowManager) -> Valu
         "telemetry_stale": diag.telemetry_unavailable,
         "snapshot_age_ms": diag.snapshot_age_ms,
         "events_discarded": diag.events_discarded,
+        // Contadores do agendador/consulta (Fase 09.2, §11): construídos
+        // ≠ emitidos — a dedução semântica pode emitir menos que a
+        // frequência configurada.
+        "snapshots_built": diag.snapshots_built,
+        "snapshots_emitted": diag.snapshots_emitted,
+        "snapshots_coalesced": diag.snapshots_coalesced,
+        "cache_hits": diag.cache_hits,
+        "native_hardware_reads": diag.native_hardware_reads,
+        "rejected_snapshots": diag.rejected_snapshots,
+        "authorization_checks": diag.authorization_checks,
+        "configured_update_hz": if diag.configured_update_hz > 0.0 { Some(diag.configured_update_hz) } else { None },
+        "observed_update_hz": if diag.observed_update_hz > 0.0 { Some(diag.observed_update_hz) } else { None },
         "geometry_validated": diag.geometry_validated,
         "shutdown_state": diag.shutdown_state,
         "shutdown_timeouts": diag.shutdown_timeouts,

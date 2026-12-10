@@ -41,6 +41,98 @@ pub const ESTIMATED_OVERLAY_RAM_BYTES: u64 = 50 * 1024 * 1024;
 /// Teto inicial de referência de RAM adicional (§25).
 pub const MAX_OVERLAY_RAM_BYTES: u64 = 100 * 1024 * 1024;
 
+/// Estado da concessão conhecida pelo overlay (Fase 09.2, §7.2/§8.2).
+///
+/// A distinção é diagnóstica e de admissão: um limite LOCAL nunca pode
+/// ser apresentado como concessão real do backend. `Unknown` = nenhuma
+/// concessão recebida; `Negotiated` = concessão real do Resource
+/// Registry, com identidade e revisão; `LocalFallback` = teto de
+/// referência local (100 MiB) usado porque o backend estava indisponível
+/// — admissão conservadora, nunca confundida com concessão negociada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayGrantState {
+    Unknown,
+    Negotiated,
+    LocalFallback,
+}
+
+impl OverlayGrantState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OverlayGrantState::Unknown => "UNKNOWN",
+            OverlayGrantState::Negotiated => "NEGOTIATED",
+            OverlayGrantState::LocalFallback => "LOCAL_FALLBACK",
+        }
+    }
+}
+
+/// Identidade de uma concessão do Resource Registry (Fase 09.2, §8.2).
+///
+/// A concessão é vinculada a quem concedeu (`backend_session_id`), a
+/// quem (`admission_id` pré-sessão ou `session_id` + `session_generation`
+/// da sessão ativa) e ordenada por `budget_revision`. A revisão é
+/// ordenada quando presente, mas NÃO é exigida: o backend pode conceder
+/// legitimamente sem revisão (primeira concessão), e a ausência de
+/// revisão só desliga a ordenação — nunca a validação de instância e de
+/// vínculo (mesmo padrão do Capture Manager, Fase 08.6, item 7).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayGrantIdentity {
+    pub backend_session_id: Option<String>,
+    pub budget_revision: Option<u64>,
+    pub admission_id: Option<String>,
+    pub session_id: Option<String>,
+    pub session_generation: Option<u64>,
+}
+
+/// Resultado da aplicação de uma concessão (Fase 09.2, §8.2 — mesmo
+/// vocabulário do `GrantOutcomeKind` da captura).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayGrantOutcome {
+    /// Concessão aplicada (valores, identidade e revisão armazenados).
+    Applied,
+    /// Concessão descartada (obsoleta — revisão menor que a vigente,
+    /// sessão diferente da ativa, backend anterior); nada é armazenado.
+    Discarded,
+    /// Concessão rejeitada (sem identidade completa, ou vinculada a
+    /// tentativa desconhecida); nada é armazenado.
+    Rejected,
+}
+
+/// Concessão de orçamento informada ao overlay (Fase 09.2, §8.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OverlayGrantBudget {
+    pub ram_bytes: Option<u64>,
+    pub vram_bytes: Option<u64>,
+    pub identity: OverlayGrantIdentity,
+    /// `true` = fallback local explícito (backend indisponível): o
+    /// teto de referência passa a valer como limite, marcado como
+    /// `LocalFallback` — nunca como concessão negociada.
+    pub local_fallback: bool,
+}
+
+/// Tentativa de admissão pendente do overlay (Fase 09.2, §8.2 — mesmo
+/// padrão da captura, Fase 08.5, item 7). Só existe UMA tentativa
+/// pendente por vez; uma tentativa é UMA tentativa, nunca reutilizada.
+/// A concessão pré-sessão fica armazenada aqui até o `start_with_admission`
+/// (transferência) ou o `cancel_admission` (invalidação).
+#[derive(Debug, Clone)]
+pub struct PendingOverlayAdmission {
+    pub admission_id: String,
+    pub window_id: String,
+    pub budget: Option<OverlayGrantBudget>,
+}
+
+/// Novo ID de tentativa de admissão do overlay (`ovl-adm-<ms>-<n>`).
+pub fn new_overlay_admission_id(counter: u64) -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("ovl-adm-{millis}-{counter}")
+}
+
 /// Estado do consumidor no Resource Management Engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -172,6 +264,14 @@ pub struct OverlayResourceController {
     pub state: OverlayConsumerState,
     /// Reserva ativa (a janela existe e consome a estimativa).
     pub reserved: bool,
+    /// Tentativa de admissão pendente (Fase 09.2, §8.2).
+    pub pending_admission: Option<PendingOverlayAdmission>,
+    /// Estado da concessão conhecida (Fase 09.2, §7.2/§8.2).
+    pub grant_state: OverlayGrantState,
+    /// Identidade da concessão vigente (Fase 09.2, §8.2).
+    pub grant_identity: OverlayGrantIdentity,
+    /// Contador monotônico dos IDs de admissão.
+    pub admission_counter: u64,
 }
 
 impl Default for OverlayResourceController {
@@ -191,10 +291,150 @@ impl OverlayResourceController {
                 granted_ram_bytes: None,
                 requested_vram_bytes: None,
                 granted_vram_bytes: None,
+                grant_state: OverlayGrantState::Unknown.as_str().to_string(),
             },
             state: OverlayConsumerState::Inactive,
             reserved: false,
+            pending_admission: None,
+            grant_state: OverlayGrantState::Unknown,
+            grant_identity: OverlayGrantIdentity::default(),
+            admission_counter: 0,
         }
+    }
+
+    /// Cria uma tentativa de admissão (Fase 09.2, §8.2 — mesmo padrão
+    /// da captura). Só existe UMA tentativa pendente por vez: uma nova
+    /// tentativa SUBSTITUI a anterior (que fica invalidada) e devolve o
+    /// novo Admission ID. O chamador registra a substituição como erro
+    /// de diagnóstico.
+    pub fn request_admission(&mut self, window_id: &str) -> String {
+        self.admission_counter += 1;
+        let admission_id = new_overlay_admission_id(self.admission_counter);
+        self.pending_admission = Some(PendingOverlayAdmission {
+            admission_id: admission_id.clone(),
+            window_id: window_id.to_string(),
+            budget: None,
+        });
+        admission_id
+    }
+
+    /// Admission ID da tentativa pendente, quando existe.
+    pub fn pending_admission_id(&self) -> Option<String> {
+        self.pending_admission.as_ref().map(|p| p.admission_id.clone())
+    }
+
+    /// Consome a tentativa pendente quando o id confere (Fase 09.2,
+    /// §8.2): a tentativa é retirada — sucesso ou falha do início, uma
+    /// tentativa é UMA tentativa, nunca reutilizada. `None` quando não
+    /// há tentativa pendente com esse id (desconhecida, cancelada ou
+    /// consumida).
+    pub fn take_pending_admission(&mut self, admission_id: &str) -> Option<PendingOverlayAdmission> {
+        match &self.pending_admission {
+            Some(pending) if pending.admission_id == admission_id => self.pending_admission.take(),
+            _ => None,
+        }
+    }
+
+    /// Cancela uma tentativa de admissão pendente (Fase 09.2, §8.2): a
+    /// reserva negociada para a tentativa é INVALIDADA — a concessão
+    /// vinculada não pode mais ser transferida para nenhuma sessão.
+    /// `false` = tentativa desconhecida ou já consumida/invalidada.
+    pub fn cancel_admission(&mut self, admission_id: &str) -> bool {
+        match &self.pending_admission {
+            Some(pending) if pending.admission_id == admission_id => {
+                self.pending_admission = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Armazena uma concessão pré-sessão vinculada a uma tentativa de
+    /// admissão (Fase 09.2, §8.2 — mesmo padrão da captura, Fase 08.6,
+    /// item 6). A concessão NÃO toca na sessão ativa nem no orçamento
+    /// dela — fica pendente até o `start_with_admission`
+    /// (transferência) ou o `cancel_admission` (invalidação).
+    ///
+    /// Ordenação por revisão DENTRO da tentativa (a mesma regra do
+    /// item 6, no escopo da tentativa): revisão menor ou igual à última
+    /// da tentativa → `Discarded`; troca de instância do backend
+    /// reinicia a ordenação da tentativa. Tentativa desconhecida →
+    /// `Rejected` e nada é armazenado.
+    pub fn store_admission_grant(&mut self, admission_id: &str, budget: OverlayGrantBudget) -> OverlayGrantOutcome {
+        let Some(pending) = self.pending_admission.as_mut() else {
+            return OverlayGrantOutcome::Rejected;
+        };
+        if pending.admission_id != admission_id {
+            return OverlayGrantOutcome::Rejected;
+        }
+        if let Some(previous) = &pending.budget {
+            let same_backend = previous.identity.backend_session_id == budget.identity.backend_session_id;
+            if same_backend {
+                if let (Some(prev_rev), Some(new_rev)) =
+                    (previous.identity.budget_revision, budget.identity.budget_revision)
+                {
+                    if new_rev <= prev_rev {
+                        return OverlayGrantOutcome::Discarded;
+                    }
+                }
+            }
+        }
+        pending.budget = Some(budget);
+        OverlayGrantOutcome::Applied
+    }
+
+    /// Aplica uma concessão vinculada à sessão ativa (Fase 09.2, §8.2).
+    /// A validação de identidade completa (backend + vínculo com a
+    /// sessão) é feita pelo manager, que conhece a sessão ativa; aqui
+    /// só vale a ordenação por revisão: dentro da mesma instância do
+    /// backend, revisão menor que a vigente → `Discarded`; troca de
+    /// instância do backend aceita a concessão nova e reinicia a
+    /// ordenação.
+    pub fn apply_grant(&mut self, budget: OverlayGrantBudget) -> OverlayGrantOutcome {
+        let same_backend = self.grant_identity.backend_session_id == budget.identity.backend_session_id
+            && budget.identity.backend_session_id.is_some();
+        if same_backend {
+            if let (Some(prev_rev), Some(new_rev)) =
+                (self.grant_identity.budget_revision, budget.identity.budget_revision)
+            {
+                if new_rev < prev_rev {
+                    return OverlayGrantOutcome::Discarded;
+                }
+            }
+        }
+        self.set_granted_budget(budget.ram_bytes, budget.vram_bytes);
+        self.grant_identity = budget.identity;
+        self.grant_state = OverlayGrantState::Negotiated;
+        self.registration.grant_state = self.grant_state.as_str().to_string();
+        OverlayGrantOutcome::Applied
+    }
+
+    /// Aplica o fallback local explícito (Fase 09.2, §7.2/§9.1): o teto
+    /// de referência (100 MiB) passa a valer como limite operacional,
+    /// marcado como `LocalFallback` — nunca como concessão negociada.
+    /// Uma concessão negociada vigente NUNCA é substituída por um
+    /// fallback (um fallback atrasado não pode rebaixar um grant real):
+    /// nesse caso devolve `Discarded` e nada muda.
+    pub fn apply_local_fallback(&mut self) -> OverlayGrantOutcome {
+        if self.grant_state == OverlayGrantState::Negotiated {
+            return OverlayGrantOutcome::Discarded;
+        }
+        self.registration.granted_ram_bytes = Some(MAX_OVERLAY_RAM_BYTES);
+        self.registration.granted_vram_bytes = None;
+        self.grant_identity = OverlayGrantIdentity::default();
+        self.grant_state = OverlayGrantState::LocalFallback;
+        self.registration.grant_state = self.grant_state.as_str().to_string();
+        OverlayGrantOutcome::Applied
+    }
+
+    /// Estado da concessão conhecida (diagnóstico / admissão).
+    pub fn grant_state(&self) -> OverlayGrantState {
+        self.grant_state
+    }
+
+    /// Identidade da concessão vigente (diagnóstico / ordenação).
+    pub fn grant_identity(&self) -> &OverlayGrantIdentity {
+        &self.grant_identity
     }
 
     /// Reserva estimada antes da criação da janela (§17).
@@ -204,16 +444,24 @@ impl OverlayResourceController {
         self.reserved = true;
     }
 
-    /// Admissão REAL antes da criação (§9.1, Fase 09.1): a janela só é
-    /// criada quando o limite operacional vigente cobre a estimativa
-    /// (50 MiB). Concessão conhecida e insuficiente → recusada
-    /// (`ResourceExhausted`, §20); concessão desconhecida → vale o teto
-    /// de referência (100 MiB), mesmo padrão do Capture Manager — a
-    /// ausência de concessão nunca vira zero. A entrega da concessão
-    /// pelo canal de estado de recursos (`set_granted_budget`) é o elo
-    /// pendente da §9 (ver relatório): sem ela, o limite é sempre o
-    /// teto de referência.
+    /// Admissão REAL antes da criação (§9.1, Fase 09.2): a janela só é
+    /// criada quando há uma concessão CONHECIDA (negociada ou fallback
+    /// local explícito) que cobre a estimativa (50 MiB). Concessão
+    /// conhecida e insuficiente → recusada (`ResourceExhausted`, §20).
+    /// Concessão DESCONHECIDA → recusada: para um componente opcional
+    /// P3, a regra preferencial é NÃO criar uma nova janela sem
+    /// orçamento confiável — o teto de referência (100 MiB) só vale
+    /// como limite quando o fallback local foi declarado explicitamente
+    /// (`apply_local_fallback`), nunca como presunção silenciosa.
+    /// O estado da concessão é distinguível no diagnóstico
+    /// (`grant_state`: UNKNOWN / NEGOTIATED / LOCAL_FALLBACK).
     pub fn try_reserve(&mut self) -> OverlayResult<()> {
+        if self.grant_state == OverlayGrantState::Unknown {
+            return Err(OverlayError::new(
+                crate::overlay::overlay_errors::OverlayErrorKind::ResourceExhausted,
+                "Orçamento do overlay desconhecido: nenhuma concessão negociada nem fallback local declarado — criação recusada sem orçamento confiável.".to_string(),
+            ));
+        }
         if self.operational_ram_limit() < ESTIMATED_OVERLAY_RAM_BYTES {
             return Err(OverlayError::new(
                 crate::overlay::overlay_errors::OverlayErrorKind::ResourceExhausted,
@@ -229,21 +477,28 @@ impl OverlayResourceController {
     }
 
     /// O limite operacional vigente cobre a estimativa de consumo?
+    /// Exige concessão CONHECIDA (Fase 09.2, §9.1): sem concessão,
+    /// o teto de referência não conta como cobertura.
     pub fn budget_sufficient(&self) -> bool {
-        self.operational_ram_limit() >= ESTIMATED_OVERLAY_RAM_BYTES
+        self.grant_state != OverlayGrantState::Unknown
+            && self.operational_ram_limit() >= ESTIMATED_OVERLAY_RAM_BYTES
     }
 
-    /// Concessão informada pelo canal de estado de recursos (§17): a RAM
-    /// concedida passa a ser o limite operacional. `None` = concessão
-    /// desconhecida (nunca zero — sem concessão conhecida, só o teto
-    /// global limita, mesmo padrão do Capture Manager).
+    /// Concessão informada pelo canal de estado de recursos (§17):
+    /// a RAM concedida passa a ser o limite operacional. `None` =
+    /// concessão desconhecida (nunca zero). Setter de baixo nível,
+    /// usado por `apply_grant`/`apply_local_fallback` — o caminho de
+    /// produção é `OverlayManager::set_granted_budget`, que valida a
+    /// identidade completa antes de aplicar.
     pub fn set_granted_budget(&mut self, ram_bytes: Option<u64>, vram_bytes: Option<u64>) {
         self.registration.granted_ram_bytes = ram_bytes;
         self.registration.granted_vram_bytes = vram_bytes;
     }
 
     /// Limite operacional de RAM: concessão conhecida, senão o teto de
-    /// referência (§25).
+    /// referência (§25). Só é usado como limite quando `grant_state`
+    /// não é `Unknown` — `try_reserve` recusa a criação sem concessão
+    /// conhecida antes de consultar este valor.
     pub fn operational_ram_limit(&self) -> u64 {
         self.registration.granted_ram_bytes.unwrap_or(MAX_OVERLAY_RAM_BYTES)
     }
@@ -326,11 +581,26 @@ mod tests {
         assert_eq!(ctrl.state, OverlayConsumerState::Released);
     }
 
+    fn grant(ram_mb: u64, revision: u64) -> OverlayGrantBudget {
+        OverlayGrantBudget {
+            ram_bytes: Some(ram_mb * 1024 * 1024),
+            vram_bytes: None,
+            identity: OverlayGrantIdentity {
+                backend_session_id: Some("backend-1".to_string()),
+                budget_revision: Some(revision),
+                admission_id: None,
+                session_id: Some("ovl-1".to_string()),
+                session_generation: Some(1),
+            },
+            local_fallback: false,
+        }
+    }
+
     #[test]
     fn insufficient_known_grant_refuses_reservation() {
         // §9.2 / §20: concedidos 40 MiB < estimados 50 MiB → recusa.
         let mut ctrl = OverlayResourceController::new();
-        ctrl.set_granted_budget(Some(40 * 1024 * 1024), None);
+        assert_eq!(ctrl.apply_grant(grant(40, 1)), OverlayGrantOutcome::Applied);
         let err = ctrl.try_reserve().expect_err("40 MiB não cobre 50 MiB");
         assert_eq!(err.kind, crate::overlay::overlay_errors::OverlayErrorKind::ResourceExhausted);
         assert!(!ctrl.reserved, "sem reserva sem orçamento");
@@ -341,20 +611,98 @@ mod tests {
         // §20: a concessão antiga (insuficiente) é substituída pela
         // nova — só a vigente vale para a tentativa.
         let mut ctrl = OverlayResourceController::new();
-        ctrl.set_granted_budget(Some(40 * 1024 * 1024), None);
+        assert_eq!(ctrl.apply_grant(grant(40, 1)), OverlayGrantOutcome::Applied);
         assert!(ctrl.try_reserve().is_err());
-        ctrl.set_granted_budget(Some(80 * 1024 * 1024), None);
+        assert_eq!(ctrl.apply_grant(grant(80, 2)), OverlayGrantOutcome::Applied);
         assert!(ctrl.try_reserve().is_ok());
         assert!(ctrl.reserved);
         assert_eq!(ctrl.operational_ram_limit(), 80 * 1024 * 1024);
     }
 
     #[test]
-    fn unknown_grant_uses_reference_cap() {
-        // Sem concessão conhecida, o teto de referência (100 MiB) cobre
-        // a estimativa — a ausência nunca vira zero.
+    fn unknown_grant_refuses_reservation() {
+        // Fase 09.2 (§9.1): sem concessão conhecida, a criação é
+        // RECUSADA — para um componente opcional P3, não se cria janela
+        // sem orçamento confiável; o teto de referência só vale quando
+        // o fallback local foi declarado explicitamente.
         let mut ctrl = OverlayResourceController::new();
-        assert!(ctrl.budget_sufficient());
+        assert_eq!(ctrl.grant_state(), OverlayGrantState::Unknown);
+        let err = ctrl.try_reserve().expect_err("sem concessão, sem criação");
+        assert_eq!(err.kind, crate::overlay::overlay_errors::OverlayErrorKind::ResourceExhausted);
+        assert!(!ctrl.reserved);
+    }
+
+    #[test]
+    fn explicit_local_fallback_reserves_with_reference_cap() {
+        // Fallback local EXPLÍCITO (backend indisponível): o teto de
+        // referência (100 MiB) cobre a estimativa e a reserva acontece
+        // — marcada como LOCAL_FALLBACK, nunca como concessão real.
+        let mut ctrl = OverlayResourceController::new();
+        assert_eq!(ctrl.apply_local_fallback(), OverlayGrantOutcome::Applied);
+        assert_eq!(ctrl.grant_state(), OverlayGrantState::LocalFallback);
+        assert_eq!(ctrl.registration.grant_state, "LOCAL_FALLBACK");
         assert!(ctrl.try_reserve().is_ok());
+        assert!(ctrl.reserved);
+    }
+
+    #[test]
+    fn local_fallback_never_downgrades_negotiated_grant() {
+        // Um fallback atrasado não pode rebaixar uma concessão real.
+        let mut ctrl = OverlayResourceController::new();
+        assert_eq!(ctrl.apply_grant(grant(80, 1)), OverlayGrantOutcome::Applied);
+        assert_eq!(ctrl.apply_local_fallback(), OverlayGrantOutcome::Discarded);
+        assert_eq!(ctrl.grant_state(), OverlayGrantState::Negotiated);
+        assert_eq!(ctrl.operational_ram_limit(), 80 * 1024 * 1024);
+    }
+
+    #[test]
+    fn stale_revision_is_discarded_and_new_backend_restarts_ordering() {
+        // Mesma instância do backend: revisão menor → Discarded, nada
+        // muda. Nova instância: a concessão nova é aceita e a ordenação
+        // reinicia.
+        let mut ctrl = OverlayResourceController::new();
+        assert_eq!(ctrl.apply_grant(grant(80, 5)), OverlayGrantOutcome::Applied);
+        assert_eq!(ctrl.apply_grant(grant(90, 3)), OverlayGrantOutcome::Discarded);
+        assert_eq!(ctrl.operational_ram_limit(), 80 * 1024 * 1024);
+        let mut fresh = grant(50, 1);
+        fresh.identity.backend_session_id = Some("backend-2".to_string());
+        assert_eq!(ctrl.apply_grant(fresh), OverlayGrantOutcome::Applied);
+        assert_eq!(ctrl.operational_ram_limit(), 50 * 1024 * 1024);
+    }
+
+    #[test]
+    fn admission_is_single_use_and_cancel_invalidates_it() {
+        // Uma tentativa é UMA tentativa: consumo e cancelamento
+        // invalidam; tentativa desconhecida não pode armazenar grant.
+        let mut ctrl = OverlayResourceController::new();
+        let admission = ctrl.request_admission("win-1");
+        assert_eq!(ctrl.pending_admission_id().as_deref(), Some(admission.as_str()));
+        assert_eq!(
+            ctrl.store_admission_grant("ovl-adm-desconhecido", grant(50, 1)),
+            OverlayGrantOutcome::Rejected
+        );
+        assert_eq!(ctrl.store_admission_grant(&admission, grant(50, 1)), OverlayGrantOutcome::Applied);
+        let taken = ctrl.take_pending_admission(&admission).expect("tentativa pendente");
+        assert_eq!(taken.window_id, "win-1");
+        assert!(taken.budget.is_some());
+        assert!(ctrl.take_pending_admission(&admission).is_none());
+        let second = ctrl.request_admission("win-1");
+        assert!(ctrl.cancel_admission(&second));
+        assert!(!ctrl.cancel_admission(&second));
+        assert!(ctrl.pending_admission_id().is_none());
+    }
+
+    #[test]
+    fn admission_grant_revision_orders_within_attempt() {
+        // Dentro da tentativa: revisão menor ou igual → Discarded;
+        // troca de instância do backend reinicia a ordenação.
+        let mut ctrl = OverlayResourceController::new();
+        let admission = ctrl.request_admission("win-1");
+        assert_eq!(ctrl.store_admission_grant(&admission, grant(50, 2)), OverlayGrantOutcome::Applied);
+        assert_eq!(ctrl.store_admission_grant(&admission, grant(60, 2)), OverlayGrantOutcome::Discarded);
+        assert_eq!(ctrl.store_admission_grant(&admission, grant(60, 1)), OverlayGrantOutcome::Discarded);
+        let mut fresh = grant(60, 1);
+        fresh.identity.backend_session_id = Some("backend-2".to_string());
+        assert_eq!(ctrl.store_admission_grant(&admission, fresh), OverlayGrantOutcome::Applied);
     }
 }

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import contextlib
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import time
 from typing import Protocol
@@ -46,6 +47,24 @@ class MetricsSourceProvider(Protocol):
     async def get_hardware_metrics(self) -> HardwareMetricsResponse: ...
 
 
+@dataclass
+class _ConsumerGrantTracker:
+    """Estado de concessão de um consumidor negociado (Fase 09.2, §8).
+
+    Espelha, por consumidor, o que antes existia só para o
+    ``visual_capture`` como campos soltos no motor: a sessão que originou
+    a transição corrente, a geração aceita por último (marca d'água
+    contra transições atrasadas), se a VRAM registrada é estimativa
+    (não medida) e a revisão monotônica da concessão cunhada aqui
+    (0 = nenhuma concessão cunhada ainda).
+    """
+
+    session_id: str | None = None
+    session_generation: int | None = None
+    vram_estimated: bool = False
+    budget_revision: int = 0
+
+
 class ResourceManagementEngine:
     """Orquestrador central de recursos locais (Fase 06 - v0.6.2; contrato v0.8.0 na Fase 08)."""
 
@@ -74,22 +93,13 @@ class ResourceManagementEngine:
         self._controller = AdaptiveResourceController(clock=self._clock)
         self._last_analysis: ResourcePressureAnalysis | None = None
         self._last_budget: ResourceBudgetResponse | None = None
-        # Fase 08.1 (item 11): sessão de captura visual que originou a
-        # transição corrente do consumidor ``visual_capture`` (informativo;
-        # não é persistido na entrada do registro).
-        self._visual_capture_session_id: str | None = None
-        # Fase 08.3 (item 10): geração da sessão de captura aceita por
-        # último (marca d'água contra transições atrasadas) e marca de
-        # que a VRAM registrada é estimada, não medida.
-        self._visual_capture_session_generation: int | None = None
-        self._visual_capture_vram_estimated: bool = False
-        # Fase 08.4 (item 7.2): revisão da concessão de orçamento do
-        # ``visual_capture``, cunhada aqui e devolvida na entrada do
-        # consumidor (``budget_revision``). Começa em 0 (nenhuma concessão
-        # cunhada) e só é incrementada quando a concessão muda (valores
-        # concedidos ou sessão) — re-informes idênticos mantêm a revisão,
-        # para o frontend/Rust ordenarem concessões sem ruído.
-        self._visual_capture_budget_revision: int = 0
+        # Fase 08.1 (item 11) + Fase 09.2 (§8): rastreadores de concessão
+        # dos consumidores negociados — ``visual_capture`` (P2) e
+        # ``floating_overlay`` (P3). Cada um tem sessão, geração, marca
+        # de VRAM estimada e revisão próprias; as concessões nunca se
+        # misturam (a concessão da captura NÃO financia o overlay).
+        self._visual_capture_tracker = _ConsumerGrantTracker()
+        self._floating_overlay_tracker = _ConsumerGrantTracker()
         # Fase 08.3 (item 7): indicadores da cadeia de telemetria.
         self._last_evaluation_at: str | None = None
         self._last_hardware_sample_sequence: int | None = None
@@ -149,6 +159,21 @@ class ResourceManagementEngine:
         # faz uma segunda captura independente.
         self._registry.update_consumer(
             "visual_capture",
+            implemented=True,
+            operational=False,
+            state="INACTIVE",
+            requested_ram_mb=0.0,
+            granted_ram_mb=0.0,
+            requested_vram_mb=0.0,
+            granted_vram_mb=0.0,
+        )
+        # Fase 09.2 (§8.1): o consumidor do overlay nasce implementado e
+        # INATIVO (operational=False, 0 MB) — o registro só passa a
+        # INITIALIZING/ACTIVE quando uma sessão real de overlay negocia,
+        # via ``update_floating_overlay`` (endpoint POST
+        # /api/v1/resources/consumers/floating_overlay/state).
+        self._registry.update_consumer(
+            "floating_overlay",
             implemented=True,
             operational=False,
             state="INACTIVE",
@@ -386,25 +411,47 @@ class ResourceManagementEngine:
     @property
     def visual_capture_session_id(self) -> str | None:
         """Sessão de captura visual corrente (None sem sessão ativa)."""
-        return self._visual_capture_session_id
+        return self._visual_capture_tracker.session_id
 
     @property
     def visual_capture_session_generation(self) -> int | None:
         """Geração da sessão de captura aceita por último (Fase 08.3)."""
-        return self._visual_capture_session_generation
+        return self._visual_capture_tracker.session_generation
 
     @property
     def visual_capture_vram_estimated(self) -> bool:
         """A VRAM registrada é estimativa (não medida) — Fase 08.3."""
-        return self._visual_capture_vram_estimated
+        return self._visual_capture_tracker.vram_estimated
 
     @property
     def visual_capture_budget_revision(self) -> int:
         """Revisão da concessão de orçamento do ``visual_capture`` (Fase 08.4, item 7.2)."""
-        return self._visual_capture_budget_revision
+        return self._visual_capture_tracker.budget_revision
 
-    def _bump_visual_capture_budget_revision(
+    @property
+    def floating_overlay_session_id(self) -> str | None:
+        """Sessão de overlay corrente (None sem sessão ativa) — Fase 09.2 (§8)."""
+        return self._floating_overlay_tracker.session_id
+
+    @property
+    def floating_overlay_session_generation(self) -> int | None:
+        """Geração da sessão de overlay aceita por último — Fase 09.2 (§8)."""
+        return self._floating_overlay_tracker.session_generation
+
+    @property
+    def floating_overlay_vram_estimated(self) -> bool:
+        """A VRAM registrada do overlay é estimativa (não medida) — Fase 09.2 (§8)."""
+        return self._floating_overlay_tracker.vram_estimated
+
+    @property
+    def floating_overlay_budget_revision(self) -> int:
+        """Revisão da concessão de orçamento do ``floating_overlay`` — Fase 09.2 (§8)."""
+        return self._floating_overlay_tracker.budget_revision
+
+    def _bump_grant_revision(
         self,
+        module_id: str,
+        tracker: _ConsumerGrantTracker,
         granted_ram_mb: float,
         granted_vram_mb: float,
         session_id: str | None,
@@ -419,19 +466,36 @@ class ResourceManagementEngine:
         corrente do registro e a sessão rastreada.
         """
         current = next(
-            c for c in self._registry.list_consumers() if c.module_id == "visual_capture"
+            c for c in self._registry.list_consumers() if c.module_id == module_id
         )
         changed = (
             round(granted_ram_mb, 2) != round(current.granted_ram_mb, 2)
             or round(granted_vram_mb, 2) != round(current.granted_vram_mb, 2)
-            or session_id != self._visual_capture_session_id
-            or session_generation != self._visual_capture_session_generation
+            or session_id != tracker.session_id
+            or session_generation != tracker.session_generation
         )
         if changed:
-            self._visual_capture_budget_revision += 1
-        return self._visual_capture_budget_revision
+            tracker.budget_revision += 1
+        return tracker.budget_revision
 
-    def _cap_visual_capture_grant(
+    def _bump_visual_capture_budget_revision(
+        self,
+        granted_ram_mb: float,
+        granted_vram_mb: float,
+        session_id: str | None,
+        session_generation: int | None,
+    ) -> int:
+        """Compatibilidade: revisão da concessão do ``visual_capture``."""
+        return self._bump_grant_revision(
+            "visual_capture",
+            self._visual_capture_tracker,
+            granted_ram_mb,
+            granted_vram_mb,
+            session_id,
+            session_generation,
+        )
+
+    def _cap_consumer_grant(
         self,
         requested_mb: float,
         current_granted_mb: float,
@@ -457,8 +521,10 @@ class ResourceManagementEngine:
         ceiling = additional_budget_mb - (total_allocated_mb - current_granted_mb)
         return round(min(max(0.0, requested_mb), max(0.0, ceiling)), 2)
 
-    async def update_visual_capture(
+    async def _update_consumer_state(
         self,
+        module_id: str,
+        tracker: _ConsumerGrantTracker,
         state: str,
         ram_mb: float = 0.0,
         vram_mb: float = 0.0,
@@ -466,8 +532,9 @@ class ResourceManagementEngine:
         vram_estimated: bool = False,
         session_generation: int | None = None,
     ) -> ConsumerModuleEntry:
-        """Atualiza o registro do consumidor ``visual_capture`` conforme o
-        estado real da sessão de captura (Fase 08.1, item 11).
+        """Núcleo compartilhado da negociação de estado de um consumidor
+        (Fase 09.2, §8): ``visual_capture`` e ``floating_overlay`` seguem
+        as mesmas regras — só mudam o identificador e o rastreador.
 
         Estados aceitos: ``INACTIVE``, ``INITIALIZING``, ``ACTIVE``,
         ``SUSPENDED`` e ``ENDED`` (``ENDED`` volta o registro para
@@ -478,23 +545,23 @@ class ResourceManagementEngine:
           ao orçamento interno restante do último ``evaluate_once``.
         - ``SUSPENDED``: mantém o registro visível com operational=False,
           mas RETÉM a RAM/VRAM concedida (buffers e sessão seguem alocados
-          enquanto a captura está pausada; a retomada não realoca).
-        - ``INITIALIZING``: operacional=False (a sessão ainda não está
-          capturando), mas CONCEDE a RAM/VRAM negociada, limitada ao
+          enquanto a sessão está pausada; a retomada não realoca).
+        - ``INITIALIZING``: operational=False (a sessão ainda não está
+          ativa), mas CONCEDE a RAM/VRAM negociada, limitada ao
           orçamento restante — a concessão negociada vale como condição de
           admissão desde INITIALIZING até ACTIVE (Fase 08.4, item 7). Um
           ``INITIALIZING`` com concessão zero NÃO é "sem concessão": é o
           orçamento esgotado (limite real de 0 MB).
         - ``INACTIVE``/``ENDED``: operational=False e 0 MB concedidos.
 
-        Fase 08.4 (item 7.2) — ordenação por revisão: cada mudança da
+        Ordenação por revisão (Fase 08.4, item 7.2): cada mudança da
         concessão (valores ou sessão) incrementa ``budget_revision``,
         devolvido na entrada do consumidor para o frontend repassar ao
         Rust (junto com ``session_id``/``session_generation``); re-informes
         idênticos mantêm a revisão. O protocolo Python–Rust permanece
         0.8.1 — nenhum envelope mudou.
 
-        Fase 08.3 (item 10) — descarte de transição atrasada: uma
+        Descarte de transição atrasada (Fase 08.3, item 10): uma
         transição de sessão anterior nunca modifica o estado de uma
         sessão mais recente. É descartada (devolve a entrada corrente
         sem alterá-la) quando (a) a geração informada é menor que a
@@ -512,7 +579,7 @@ class ResourceManagementEngine:
             parsed_state = VisualCaptureState(state)
         except ValueError:
             raise ValueError(
-                f"estado de captura visual inválido: {state!r} "
+                f"estado de consumidor inválido: {state!r} "
                 f"(esperado um de: {', '.join(s.value for s in VisualCaptureState)})"
             ) from None
         if ram_mb < 0 or vram_mb < 0:
@@ -522,46 +589,46 @@ class ResourceManagementEngine:
 
         async with self._lock:
             current = next(
-                c for c in self._registry.list_consumers() if c.module_id == "visual_capture"
+                c for c in self._registry.list_consumers() if c.module_id == module_id
             )
             # Transição atrasada de sessão anterior: descarta sem tocar
             # no registro da sessão mais recente.
             if (
                 session_generation is not None
-                and self._visual_capture_session_generation is not None
-                and session_generation < self._visual_capture_session_generation
+                and tracker.session_generation is not None
+                and session_generation < tracker.session_generation
             ):
                 return current.model_copy()
             if (
                 parsed_state in (VisualCaptureState.ENDED, VisualCaptureState.INACTIVE)
                 and session_id is not None
-                and self._visual_capture_session_id is not None
-                and session_id != self._visual_capture_session_id
+                and tracker.session_id is not None
+                and session_id != tracker.session_id
             ):
                 return current.model_copy()
             if parsed_state is VisualCaptureState.ACTIVE:
                 last_budget = self._last_budget
-                granted_ram = self._cap_visual_capture_grant(
+                granted_ram = self._cap_consumer_grant(
                     ram_mb,
                     current.granted_ram_mb,
                     self._registry.total_allocated_ram_mb(),
                     last_budget.ram.nexa_additional_budget_mb if last_budget else None,
                 )
-                granted_vram = self._cap_visual_capture_grant(
+                granted_vram = self._cap_consumer_grant(
                     vram_mb,
                     current.granted_vram_mb,
                     self._registry.total_allocated_vram_mb(),
                     last_budget.vram.nexa_additional_budget_mb if last_budget else None,
                 )
-                revision = self._bump_visual_capture_budget_revision(
-                    granted_ram, granted_vram, session_id, session_generation
+                revision = self._bump_grant_revision(
+                    module_id, tracker, granted_ram, granted_vram, session_id, session_generation
                 )
-                self._visual_capture_session_id = session_id
+                tracker.session_id = session_id
                 if session_generation is not None:
-                    self._visual_capture_session_generation = session_generation
-                self._visual_capture_vram_estimated = vram_estimated
+                    tracker.session_generation = session_generation
+                tracker.vram_estimated = vram_estimated
                 return self._registry.update_consumer(
-                    "visual_capture",
+                    module_id,
                     implemented=True,
                     operational=True,
                     state="ACTIVE",
@@ -575,18 +642,20 @@ class ResourceManagementEngine:
                 )
             if parsed_state is VisualCaptureState.SUSPENDED:
                 # RAM/VRAM retidas: a sessão pausada segue alocada.
-                revision = self._bump_visual_capture_budget_revision(
+                revision = self._bump_grant_revision(
+                    module_id,
+                    tracker,
                     current.granted_ram_mb,
                     current.granted_vram_mb,
                     session_id,
                     session_generation,
                 )
-                self._visual_capture_session_id = session_id
+                tracker.session_id = session_id
                 if session_generation is not None:
-                    self._visual_capture_session_generation = session_generation
-                self._visual_capture_vram_estimated = vram_estimated
+                    tracker.session_generation = session_generation
+                tracker.vram_estimated = vram_estimated
                 return self._registry.update_consumer(
-                    "visual_capture",
+                    module_id,
                     implemented=True,
                     operational=False,
                     state="SUSPENDED",
@@ -599,33 +668,33 @@ class ResourceManagementEngine:
                     budget_revision=revision,
                 )
             if parsed_state is VisualCaptureState.INITIALIZING:
-                # Fase 08.4 (item 7): a concessão negociada é a condição de
-                # admissão — INITIALIZING CONCEDE (limitado ao orçamento
-                # restante), com operational=False; só vira ACTIVE quando a
-                # sessão começa a capturar. O pedido é registrado e a
-                # concessão é reservada desde já.
+                # A concessão negociada é a condição de admissão —
+                # INITIALIZING CONCEDE (limitado ao orçamento restante),
+                # com operational=False; só vira ACTIVE quando a sessão
+                # começa. O pedido é registrado e a concessão é reservada
+                # desde já.
                 last_budget = self._last_budget
-                granted_ram = self._cap_visual_capture_grant(
+                granted_ram = self._cap_consumer_grant(
                     ram_mb,
                     current.granted_ram_mb,
                     self._registry.total_allocated_ram_mb(),
                     last_budget.ram.nexa_additional_budget_mb if last_budget else None,
                 )
-                granted_vram = self._cap_visual_capture_grant(
+                granted_vram = self._cap_consumer_grant(
                     vram_mb,
                     current.granted_vram_mb,
                     self._registry.total_allocated_vram_mb(),
                     last_budget.vram.nexa_additional_budget_mb if last_budget else None,
                 )
-                revision = self._bump_visual_capture_budget_revision(
-                    granted_ram, granted_vram, session_id, session_generation
+                revision = self._bump_grant_revision(
+                    module_id, tracker, granted_ram, granted_vram, session_id, session_generation
                 )
-                self._visual_capture_session_id = session_id
+                tracker.session_id = session_id
                 if session_generation is not None:
-                    self._visual_capture_session_generation = session_generation
-                self._visual_capture_vram_estimated = vram_estimated
+                    tracker.session_generation = session_generation
+                tracker.vram_estimated = vram_estimated
                 return self._registry.update_consumer(
-                    "visual_capture",
+                    module_id,
                     implemented=True,
                     operational=False,
                     state="INITIALIZING",
@@ -638,12 +707,12 @@ class ResourceManagementEngine:
                     budget_revision=revision,
                 )
             # INACTIVE e ENDED: sem sessão ativa, sem concessão.
-            revision = self._bump_visual_capture_budget_revision(0.0, 0.0, None, None)
-            self._visual_capture_session_id = None
-            self._visual_capture_session_generation = None
-            self._visual_capture_vram_estimated = False
+            revision = self._bump_grant_revision(module_id, tracker, 0.0, 0.0, None, None)
+            tracker.session_id = None
+            tracker.session_generation = None
+            tracker.vram_estimated = False
             return self._registry.update_consumer(
-                "visual_capture",
+                module_id,
                 implemented=True,
                 operational=False,
                 state="INACTIVE",
@@ -655,6 +724,65 @@ class ResourceManagementEngine:
                 session_generation=None,
                 budget_revision=revision,
             )
+
+    async def update_visual_capture(
+        self,
+        state: str,
+        ram_mb: float = 0.0,
+        vram_mb: float = 0.0,
+        session_id: str | None = None,
+        vram_estimated: bool = False,
+        session_generation: int | None = None,
+    ) -> ConsumerModuleEntry:
+        """Atualiza o registro do consumidor ``visual_capture`` conforme o
+        estado real da sessão de captura (Fase 08.1, item 11).
+
+        Delega ao núcleo compartilhado (Fase 09.2, §8) — o comportamento
+        é o documentado em ``_update_consumer_state``.
+        """
+        return await self._update_consumer_state(
+            "visual_capture",
+            self._visual_capture_tracker,
+            state,
+            ram_mb,
+            vram_mb,
+            session_id,
+            vram_estimated,
+            session_generation,
+        )
+
+    async def update_floating_overlay(
+        self,
+        state: str,
+        ram_mb: float = 0.0,
+        vram_mb: float = 0.0,
+        session_id: str | None = None,
+        vram_estimated: bool = False,
+        session_generation: int | None = None,
+    ) -> ConsumerModuleEntry:
+        """Atualiza o registro do consumidor ``floating_overlay`` (P3)
+        conforme o estado real da sessão de overlay (Fase 09.2, §8).
+
+        Mesmas regras do ``visual_capture`` (admissão desde INITIALIZING,
+        retenção em SUSPENDED, liberação em ENDED/INACTIVE, descarte de
+        transições atrasadas, revisão monotônica da concessão), com um
+        rastreador próprio: as concessões dos dois consumidores nunca se
+        misturam — a concessão da captura NÃO financia o overlay.
+
+        O ``session_id`` aqui é o ID da sessão de overlay (``ovl-...``);
+        a ``session_generation`` é a geração dessa sessão no Overlay
+        Manager.
+        """
+        return await self._update_consumer_state(
+            "floating_overlay",
+            self._floating_overlay_tracker,
+            state,
+            ram_mb,
+            vram_mb,
+            session_id,
+            vram_estimated,
+            session_generation,
+        )
 
     def _build_status_unlocked(self) -> ResourceStatusResponse:
         assert self._last_analysis is not None and self._last_budget is not None

@@ -362,6 +362,22 @@ export const VisualCaptureStateRequestSchema = z.object({
   session_generation: z.number().int().nonnegative().nullable().optional().default(null),
 });
 
+/**
+ * Fase 09.2 (§8) — mesmo formato do contrato da captura: o overlay
+ * negocia como consumidor P3 próprio (`floating_overlay`), nunca
+ * reutilizando a concessão da captura. `session_id` é o ID da sessão de
+ * overlay (`ovl-...`) e `session_generation` é a geração dessa sessão —
+ * o backend descarta transições atrasadas de uma sessão anterior.
+ */
+export const FloatingOverlayStateRequestSchema = z.object({
+  state: VisualCaptureStateSchema,
+  ram_mb: z.number().nonnegative().default(0),
+  vram_mb: z.number().nonnegative().default(0),
+  session_id: z.string().nullable().default(null),
+  vram_estimated: z.boolean().optional().default(false),
+  session_generation: z.number().int().nonnegative().nullable().optional().default(null),
+});
+
 export const SchedulerStatsSnapshotSchema = z.object({
   lifecycle_state: SchedulerLifecycleStateSchema,
   max_queue_size: z.number().int(),
@@ -831,7 +847,7 @@ export function buildSanitizedDiagnosticsReport(params: {
 }): string {
   const report = {
     generatedAt: new Date().toISOString(),
-    appVersion: "0.9.1",
+    appVersion: "0.9.2",
     runtime: isTauriRuntime() ? "tauri-desktop" : "browser-preview",
     connection: {
       state: params.snapshot.state,

@@ -542,6 +542,25 @@ pub struct OverlayDiagnostics {
     pub snapshot_age_ms: Option<u64>,
     pub snapshots_emitted: u64,
     pub snapshots_coalesced: u64,
+    /// Snapshots CONSTRUÍDOS (Fase 09.2, §11): construídos ≠ emitidos —
+    /// a dedução semântica pode emitir menos que a frequência
+    /// configurada (2 Hz configurados não significam 2 snapshots
+    /// emitidos por segundo).
+    pub snapshots_built: u64,
+    /// Consultas servidas pelo cache autorizado (Fase 09.2, §10.2/§11).
+    pub cache_hits: u64,
+    /// Leituras nativas de hardware realizadas (Fase 09.2, §11).
+    pub native_hardware_reads: u64,
+    /// Snapshots rejeitados (identidade/autorização inválida — Fase 09.2, §11).
+    pub rejected_snapshots: u64,
+    /// Verificações de autorização realizadas (Fase 09.2, §11).
+    pub authorization_checks: u64,
+    /// Taxa de atualização CONFIGURADA (teto efetivo — perfil ×
+    /// configuração × política) em Hz (Fase 09.2, §11).
+    pub configured_update_hz: f64,
+    /// Taxa de atualização OBSERVADA (snapshots emitidos / tempo desde
+    /// a primeira emissão) em Hz; `0.0` sem emissões (Fase 09.2, §11).
+    pub observed_update_hz: f64,
     pub events_discarded: u64,
     pub restarts: u64,
     pub window_created: bool,
@@ -585,6 +604,10 @@ pub struct OverlayConsumerRegistration {
     pub granted_ram_bytes: Option<u64>,
     pub requested_vram_bytes: Option<u64>,
     pub granted_vram_bytes: Option<u64>,
+    /// Estado da concessão conhecida: "UNKNOWN" | "NEGOTIATED" |
+    /// "LOCAL_FALLBACK" (Fase 09.2, §7.2/§8.2) — um limite local nunca
+    /// pode ser apresentado como concessão real do backend.
+    pub grant_state: String,
 }
 
 /// Payload de um evento `overlay://*` (§20).
