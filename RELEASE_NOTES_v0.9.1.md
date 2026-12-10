@@ -103,3 +103,7 @@ Ver `docs/relatorio-fase-09.md` (seções 10, 14 e 21) e `docs/benchmark-fase-09
 * **Homologação física da Fase 09/09.1** — cenários da seção 27 do PDF (Low e Balanced com/sem overlay, overlay oculto, estabilidade de 30 min, após encerramento, 10 ciclos), consumo real do WebView, impacto sobre FPS, múltiplos monitores e DPI — só no Windows do Miguel.
 * **SHA-256 do instalador 0.8.5 a recalcular** sobre o instalador real (herdado da Fase 08.6).
 * O checklist da §26 da especificação (44 requisitos) está em `docs/relatorio-fase-09.md`, seção 21.15: 41 concluídos, 1 pendente (entrega da concessão §9), 2 dependentes do Windows do Miguel (homologação física §21 e SHA-256 do instalador).
+
+## Fase 09.1.1 — correção do travamento do teste de encerramento
+
+No Windows, o `cargo test overlay` (107 testes) travava por mais de 60 s em `shutdown_with_blocked_thread_is_bounded`; os outros 106 passavam. Causa: o `shutdown()` usava um `lock()` bloqueante no bloqueio interno após o join — e o teste segura esse bloqueio durante a chamada, o que travava para sempre (o `Mutex` não é reentrante). Correção em `src-tauri/src/overlay/overlay_manager.rs`: aquisição do bloqueio com prazo de 500 ms (`StopFailed` + nova tentativa, sem travar) e o `tick()` re-verifica `stopping` logo após adquirir o bloqueio, saindo prontamente no encerramento. Detalhes em `docs/relatorio-fase-09.md`, seção 21.17. **Pendente o re-teste no Windows do Miguel** (Rust não executa nesta VM): esperado ~5–6 s para a suíte `overlay`.

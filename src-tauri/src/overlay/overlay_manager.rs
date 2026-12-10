@@ -61,6 +61,12 @@ use std::time::{Duration, Instant, SystemTime};
 /// mesmo padrão do Capture Manager, `SHUTDOWN_JOIN_TIMEOUT_SECS`).
 const SHUTDOWN_JOIN_TIMEOUT_SECS: u64 = 5;
 
+/// Prazo para adquirir o bloqueio interno durante o encerramento
+/// (§19.1, Fase 09.1.1): o `shutdown()` nunca espera o bloqueio
+/// indefinidamente — mesmo prazo do intervalo de nova tentativa do
+/// `main.rs` (500 ms).
+const SHUTDOWN_LOCK_TIMEOUT_MS: u64 = 500;
+
 /// Estado do encerramento do overlay (§19.1). `StopTimeout` mantém o
 /// handle da thread de fundo para nova tentativa — nunca é registrado
 /// como limpo.
@@ -306,6 +312,34 @@ impl OverlayManager {
 
     fn lock_inner(&self) -> OverlayResult<MutexGuard<'_, OverlayInner>> {
         self.inner.lock().map_err(|_| OverlayError::internal("Estado do overlay indisponível."))
+    }
+
+    /// Aquisição do bloqueio interno com prazo (§19.1, Fase 09.1.1):
+    /// o encerramento nunca pode travar esperando o bloqueio. O
+    /// `Mutex` padrão não é reentrante — um `lock()` bloqueante aqui
+    /// travaria para sempre se o chamador já segurasse o bloqueio,
+    /// que é exatamente o que o teste
+    /// `shutdown_with_blocked_thread_is_bounded` faz (segura o
+    /// bloqueio e chama `shutdown()` na mesma thread). Se o prazo
+    /// vencer, a limpeza fica para a próxima chamada de `shutdown()`.
+    fn lock_inner_timeout(&self, timeout: Duration) -> OverlayResult<MutexGuard<'_, OverlayInner>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.inner.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(OverlayError::internal("Estado do overlay indisponível."))
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(OverlayError::internal(
+                            "Estado do overlay ocupado durante o encerramento.",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
     }
 
     fn record_error_locked(inner: &mut OverlayInner, message: String) {
@@ -1636,6 +1670,14 @@ impl OverlayManager {
             Ok(inner) => inner,
             Err(_) => return,
         };
+        // O tick pode ter esperado pelo bloqueio enquanto o
+        // encerramento começava: com `stopping` ligado, não executa
+        // o corpo — senão a thread de fundo demoraria um ciclo
+        // inteiro para sair e o segundo `shutdown()` esperaria à toa
+        // (§19.1, Fase 09.1.1).
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
         let Some(session) = inner.session.clone() else {
             return; // Overlay inativo: sem atualizações contínuas (§26).
         };
@@ -1856,6 +1898,15 @@ impl OverlayManager {
     /// `StopTimeout` — nunca registrado como limpo. Falha na
     /// destruição da janela deixa o estado em `StopFailed`, com a
     /// referência preservada.
+    ///
+    /// Fase 09.1.1: a aquisição do bloqueio interno aqui também tem
+    /// prazo (500 ms, `SHUTDOWN_LOCK_TIMEOUT_MS`) — um `lock()`
+    /// bloqueante travava para sempre quando o chamador já segurava
+    /// o bloqueio (o teste `shutdown_with_blocked_thread_is_bounded`
+    /// segura o bloqueio e chama `shutdown()` na mesma thread, e o
+    /// `cargo test overlay` ficava preso por mais de 60 s). Se o
+    /// prazo vencer, o estado fica `StopFailed` e a limpeza é
+    /// retomada na próxima chamada.
     pub fn shutdown(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         self.set_shutdown_state(OverlayShutdownState::Stopping);
@@ -1881,7 +1932,12 @@ impl OverlayManager {
         }
         let mut events = Vec::new();
         let mut stopped = false;
-        if let Ok(mut inner) = self.inner.lock() {
+        // Aquisição com prazo (§19.1, Fase 09.1.1): nunca bloquear
+        // indefinidamente esperando o bloqueio interno. Se um tick o
+        // estiver segurando, a limpeza fica para a próxima chamada de
+        // `shutdown()` — o estado fica `StopFailed` e o `main.rs`
+        // registra o encerramento como não confirmado.
+        if let Ok(mut inner) = self.lock_inner_timeout(Duration::from_millis(SHUTDOWN_LOCK_TIMEOUT_MS)) {
             if inner.session.is_some() {
                 self.end_session_locked(&mut inner, &mut events, "encerramento do aplicativo", false);
             }

@@ -662,3 +662,12 @@ A RAM global observada ficou entre ~86% e 88,5% (6,7–6,9 de 7,8 GB). A auditor
   bun run desktop:test:rust
   ```
 - **Python: sem execução (backend inalterado nesta fase, exceto documentação).**
+
+### 21.17 Adendo Fase 09.1.1 — travamento do teste de encerramento (09/12/2026, Windows)
+
+- **Sintoma (Miguel, 09/12 ~20:56):** `cargo test --manifest-path .\src-tauri\Cargo.toml overlay` (107 testes) travava por mais de 60 s no último teste, `overlay::overlay_manager::tests::shutdown_with_blocked_thread_is_bounded`. Os outros 106 passavam. O Miguel tentou reordenar o teste (travar o bloqueio interno ANTES de `start_background_tasks()`, commit `504dd18`) e subiu ao git com o erro — o travamento persistiu.
+- **Causa encontrada na revisão do Dexter:** o `shutdown()` usava um `self.inner.lock()` BLOQUEANTE no caminho de sucesso, após o join. O teste segura o bloqueio interno (`lock_inner()`) durante a chamada a `shutdown()` na mesma thread — e o `Mutex` padrão não é reentrante: se o `wait_background_thread` retornasse `true` com o bloqueio segurado pelo chamador, o `shutdown()` travava para sempre esperando um bloqueio que ele mesmo segurava. Além disso, o `tick()` só verificava `stopping` ANTES de adquirir o bloqueio — um tick enfileirado no bloqueio executaria o corpo inteiro depois do encerramento ter começado.
+- **Correção (só `src-tauri/src/overlay/overlay_manager.rs`):**
+  - Novo `lock_inner_timeout()` (prazo de 500 ms, `SHUTDOWN_LOCK_TIMEOUT_MS`, mesmo intervalo da nova tentativa do `main.rs`): o `shutdown()` nunca mais espera o bloqueio indefinidamente — se o prazo vencer, o estado fica `StopFailed` e a limpeza é retomada na próxima chamada (o `main.rs` já registra `StopFailed` como não confirmado e tenta de novo após `StopTimeout`).
+  - O `tick()` agora verifica `stopping` novamente logo após adquirir o bloqueio e retorna sem executar o corpo — a thread de fundo sai prontamente quando o bloqueio libera.
+- **Verificação:** Rust sem execução nesta VM (sem cargo) — pendente o re-teste do Miguel no Windows. Esperado: a suíte `overlay` completa em ~5–6 s (primeiro `shutdown()` ~5 s de timeout → `StopTimeout`; segundo → `Stopped`). Se ainda travar, o próximo passo é rodar com `-- --nocapture` e capturar o backtrace do teste parado.
